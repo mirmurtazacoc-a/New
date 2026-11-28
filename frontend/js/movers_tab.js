@@ -88,7 +88,47 @@
       setTxt('mov-kpi-igniting', sum.igniting_now_count ?? 0);
       setTxt('mov-kpi-coiling', sum.coiling_ready_count ?? 0);
 
+      this._renderRecentAlerts(data.recent_ignitions || []);
       this.render();
+    }
+
+    _renderRecentAlerts(items) {
+      const wrap = document.getElementById('mov-recent-pills');
+      if (!wrap) return;
+      if (!items.length) return;
+      wrap.innerHTML = items
+        .slice(0, 12)
+        .map((it) => {
+          const isL = it.direction === 'LONG';
+          const mv = Number(it.move_since_alert_pct || 0);
+          const tm = new Date(it.triggered_ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+          return `<button class="qw-pill mono" data-hist-sym="${it.symbol}" data-hist-side="${it.direction}" style="border-color:${isL ? 'rgba(14,203,129,0.5)' : 'rgba(246,70,93,0.5)'};white-space:nowrap" title="${it.reason}">
+            <span class="${isL ? 'bull-txt' : 'bear-txt'}">${isL ? '🟢' : '🔴'} ${it.symbol.replace('USDT', '')}</span>
+            <span class="muted">${tm}</span>
+            <strong class="${mv >= 0 ? 'bull-txt' : 'bear-txt'}">${mv >= 0 ? '+' : ''}${mv.toFixed(2)}%</strong>
+          </button>`;
+        })
+        .join('');
+      wrap.querySelectorAll('[data-hist-sym]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const sym = btn.dataset.histSym;
+          const row = (this.payload?.rows || []).find((x) => x.symbol === sym);
+          if (row && this.onOpenSetup) {
+            this.onOpenSetup({
+              symbol: row.symbol,
+              side: row.direction,
+              tab_target: 'scalp',
+              entry_price: row.entry_price,
+              stop_loss: row.stop_loss,
+              tp1: row.tp1,
+              tp2: row.tp2,
+            });
+          } else if (window.PerpPulse) {
+            window.PerpPulse.switchWorkspaceTab('scalp');
+            window.PerpPulse.switchSymbol(sym);
+          }
+        });
+      });
     }
 
     _matchesFilter(r) {

@@ -83,3 +83,38 @@ def test_pre_breakout_stealth_coil_long_and_breakdown_short():
     assert res_s["direction"] == "SHORT"
     assert res_s["stage"] == "IGNITING_NOW"
     assert res_s["score"] >= 80
+
+
+def test_idol_usdt_multi_wave_leader_above_28pct_24h_and_bull_flag_caught():
+    """Verify IDOL/USDT (+29.1% 24h, $52M vol, -4.7% flag pullback, +2.79% 5m impulse bar) is caught Going LONG!"""
+    idol_state = {
+        "symbol": "IDOLUSDT",
+        "last_price": 0.020642,
+        "high_24h": 0.021660,
+        "low_24h": 0.014394,
+        "vwap_24h": 0.018285,
+        "change_1m_pct": 0.0,
+        "change_5m_pct": -0.05,  # Ring buffer quiet right after 5m bar rollover
+        "change_15m_pct": 3.10,
+        "change_24h_pct": 29.12,
+        "quote_volume_24h": 52_490_465.0,
+        "vol_pace_5m_mult": 1.8,
+        "funding_rate_pct": 0.005,
+    }
+    idol_micro = {
+        "rvol_5m": 2.1,
+        "k_chg_5m_cur": -0.05,
+        "k_chg_5m_impulse": 2.79,  # Just-closed +2.79% 5m breakout bar!
+        "k_chg_15m": 3.25,
+        "taker_buy_pct": 51.2,
+        "impulse_taker_buy_pct": 56.4,
+        "compression_ratio": 0.78,
+        "breakout_up_12": False,
+        "ema_bull_stack": True,
+        "rsi_5m": 66.0,
+    }
+    res = evaluate_directional_mover(idol_state, micro=idol_micro, min_vol_usdt=1_500_000.0)
+    assert res["direction"] == "LONG"
+    assert res["stage"] in ("IGNITING_NOW", "GETTING_READY")
+    assert res["score"] >= 75
+

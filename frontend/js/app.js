@@ -746,9 +746,13 @@
       if (this._cooldowns.has(key) && now - this._cooldowns.get(key) < 180000) return;
       this._cooldowns.set(key, now);
 
-      const text = `${alert.symbol} — ${alert.alert_type.replace('_', ' ')} (${alert.change_24h_pct >= 0 ? '+' : ''}${Number(alert.change_24h_pct).toFixed(1)}%)`;
+      const detail = alert.reason ? ` • ${alert.reason}` : ` (${alert.change_24h_pct >= 0 ? '+' : ''}${Number(alert.change_24h_pct).toFixed(1)}% 24h)`;
+      const text = `${alert.symbol} — ${alert.alert_type.replace(/_/g, ' ')}${detail}`;
       this._showToast(text, alert.symbol);
-      if (this.audioEnabled) this._playTone(alert.alert_type);
+      if (this.audioEnabled) {
+        const toneType = alert.alert_type === 'IGNITING_LONG' ? 'SHORT_SQUEEZE' : alert.alert_type === 'DUMPING_SHORT' ? 'LONG_SQUEEZE' : alert.alert_type;
+        this._playTone(toneType);
+      }
       if (this.notifEnabled && 'Notification' in window && Notification.permission === 'granted') {
         const n = new Notification(`PerpPulse Alert: ${alert.symbol}`, { body: text });
         n.onclick = () => {

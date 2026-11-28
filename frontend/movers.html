@@ -81,6 +81,15 @@
         </div>
       </section>
 
+      <section class="sidebar-card" style="padding:7px 10px">
+        <div style="display:flex;align-items:center;gap:8px;overflow-x:auto">
+          <span class="mono accent-txt" style="font-size:11px;font-weight:700;white-space:nowrap">🔔 RECENT LIVE IGNITIONS (45m):</span>
+          <div id="m-recent-strip" style="display:flex;align-items:center;gap:6px;overflow-x:auto">
+            <span class="muted mono" style="font-size:11px">Scanning 522 USDT Perps for breakouts &amp; bull-flags...</span>
+          </div>
+        </div>
+      </section>
+
       <section class="mov-dual-board">
         <div class="sidebar-card" id="m-col-long">
           <div class="card-hdr">
@@ -166,6 +175,20 @@
         document.getElementById('m-kpi-coiling').textContent = s.coiling_ready_count ?? 0;
         document.getElementById('mov-live-clock').textContent =
           `Live: ${s.tracked_perps || 522} Perps • Updated ${new Date().toLocaleTimeString()}`;
+        const recEl = document.getElementById('m-recent-strip');
+        const recs = data.recent_ignitions || [];
+        if (recEl && recs.length) {
+          recEl.innerHTML = recs.slice(0, 14).map((it) => {
+            const isL = it.direction === 'LONG';
+            const mv = Number(it.move_since_alert_pct || 0);
+            const tm = new Date(it.triggered_ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            return `<a href="/?symbol=${it.symbol}&tab=scalp" class="qw-pill mono" style="text-decoration:none;border-color:${isL ? 'rgba(14,203,129,0.5)' : 'rgba(246,70,93,0.5)'};white-space:nowrap">
+              <span class="${isL ? 'bull-txt' : 'bear-txt'}">${isL ? '🟢' : '🔴'} ${it.symbol.replace('USDT', '')}</span>
+              <span class="muted">${tm}</span>
+              <strong class="${mv >= 0 ? 'bull-txt' : 'bear-txt'}">${mv >= 0 ? '+' : ''}${mv.toFixed(2)}%</strong>
+            </a>`;
+          }).join('');
+        }
         renderAll();
       }
 

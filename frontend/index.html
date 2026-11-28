@@ -937,7 +937,7 @@
         </div>
 
         <div class="overlay-toggles">
-          <input id="mov-tab-search" type="text" placeholder="Search coin (e.g. TAG)..." class="mono sqz-search-input" />
+          <input id="mov-tab-search" type="text" placeholder="Search coin (e.g. TAG, IDOL)..." class="mono sqz-search-input" />
           <select id="mov-tab-minvol" class="calc-select mono" style="height:28px;font-size:11.5px">
             <option value="1500000" selected>Vol: $1.5M+ (All Gems)</option>
             <option value="5000000">Vol: $5M+</option>
@@ -947,7 +947,7 @@
           <div class="pred-filter-bar" id="mov-tab-filter-bar">
             <button class="pf-btn active" data-mf="ALL">All</button>
             <button class="pf-btn" data-mf="IGNITING_NOW">⚡ Igniting NOW</button>
-            <button class="pf-btn" data-mf="GETTING_READY">🔋 Coiling Next</button>
+            <button class="pf-btn" data-mf="GETTING_READY">🔋 Coiling / Bull-Flag</button>
             <button class="pf-btn" data-mf="GOING_LONG">🟢 Going LONG</button>
             <button class="pf-btn" data-mf="GOING_SHORT">🔴 Going SHORT</button>
             <button class="pf-btn" data-mf="MICRO_SAFE">$10-Slot Safe</button>
@@ -956,6 +956,13 @@
           <a href="/movers" target="_blank" rel="noopener" class="nav-external-btn" style="text-decoration:none">↗ Separate Session</a>
         </div>
       </section>
+
+      <div id="mov-recent-alerts-bar" class="sub-strip" style="min-height:28px;padding:3px 10px;background:#101622;gap:8px;overflow-x:auto">
+        <span class="mono accent-txt" style="font-size:10.5px;font-weight:700;white-space:nowrap">🔔 RECENT IGNITION ALERTS (45m):</span>
+        <div id="mov-recent-pills" style="display:flex;align-items:center;gap:6px;overflow-x:auto">
+          <span class="muted mono" style="font-size:10.5px">Monitoring all 522 USDT perps for live breakouts &amp; bull-flags...</span>
+        </div>
+      </div>
 
       <main class="sqz-workspace-grid">
         <section id="mov-col-long-wrap" class="sqz-board-col">
