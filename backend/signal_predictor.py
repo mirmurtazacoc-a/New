@@ -314,9 +314,9 @@ def calibrate_setup_prediction(
     # Blend 62% live structural/order-flow model + 38% coin-specific walk-forward posterior
     blended_prob = max(0.32, min(0.89, 0.62 * structural_prob + 0.38 * wf_prob))
 
-    # Anti-Bleed Guard: on 5m scalps, coins with WF < 56.5% (or PF < 1.08 on >=5 samples) had -4.83R expectancy -> cap below Grade A!
+    # Anti-Bleed Guard: avoid rejecting 3W-2L small samples due to prior shrinkage; enforce strict 0.565 only on >=10 WF samples
     if timeframe == "5m":
-        negative_wf_edge = wf_n >= 5 and (wf_pf < 1.08 or wf_prob < 0.565)
+        negative_wf_edge = (wf_n >= 10 and (wf_pf < 1.08 or wf_prob < 0.565)) or (wf_n >= 5 and (wf_pf < 0.96 or wf_prob < 0.525))
     else:
         negative_wf_edge = wf_n >= 6 and wf_pf < 0.95
     if negative_wf_edge:
@@ -523,7 +523,7 @@ class MarketSignalPredictor:
             except Exception as exc:
                 logger.warning("Signal predictor scan warning: %s", exc)
             try:
-                await asyncio.wait_for(self._stop_evt.wait(), timeout=22.0)
+                await asyncio.wait_for(self._stop_evt.wait(), timeout=15.0)
             except asyncio.TimeoutError:
                 pass
 
@@ -536,7 +536,7 @@ class MarketSignalPredictor:
             if changed and self.on_signal_event:
                 await self.on_signal_event({"type": "predictions_update", "data": self.get_dashboard_payload()})
 
-    async def scan_market_once(self, max_symbols: int = 26) -> Dict[str, Any]:
+    async def scan_market_once(self, max_symbols: int = 32) -> Dict[str, Any]:
         """Evaluate top Active Roster coins across 15m and 5m to discover A+ / A Predicted Trades."""
         if len(self.radar.market_state) >= 15:
             self.radar.rebuild_active_roster()
@@ -689,9 +689,10 @@ class MarketSignalPredictor:
             ob_metrics=ob_live,
         )
 
-        # Also evaluate 5m Tactical Scalp across top 22 Active Roster coins (prioritizing $5-min-notional pairs)
-        roster_keys = list(self.radar.active_roster.keys())[:22]
-        if symbol in roster_keys and not self.client.is_weight_high():
+        # Also evaluate 5m Tactical Scalp on ALL scanned candidates that are $10-slot eligible (<= $6 minNotional) or top Active Roster!
+        is_micro_eligible = float(meta.get("minNotional", 5.0) or 5.0) <= 6.0
+        roster_keys = list(self.radar.active_roster.keys())[:24]
+        if (is_micro_eligible or symbol in roster_keys) and not self.client.is_weight_high():
             k5m = await self.client.get_klines(symbol, "5m", limit=130)
             if len(k5m) >= 55:
                 tf5 = analyze_scalp_timeframe(k5m, "5m")
@@ -1024,8 +1025,10 @@ class MarketSignalPredictor:
             return
 
         wf = walk_forward_backtest(k5m, side=side, horizon_bars=16)
-        # Data-Proven WF Gate: 5m setups with wf_posterior < 0.57 lost -4.83R (35.7% WR) vs +5.96R (61.1% WR) above 0.58!
-        if int(wf.get("sample_trades", 0) or 0) >= 5 and float(wf.get("posterior_win_prob", 0.54)) < 0.57:
+        wf_samples = int(wf.get("sample_trades", 0) or 0)
+        wf_post = float(wf.get("posterior_win_prob", 0.54))
+        # Sample-aware WF Gate: strict 0.565 on >=10 samples; 0.525 on 5-9 samples so 3W-2L setups aren't starved out!
+        if (wf_samples >= 10 and wf_post < 0.565) or (5 <= wf_samples < 10 and wf_post < 0.525):
             return
 
         s5 = tf5.get("summary", {})

@@ -406,6 +406,7 @@ class OnlineTradingModelLearner:
         predictions_file: Optional[Path] = None,
         autobot_file: Optional[Path] = None,
         agent_portfolio_file: Optional[Path] = None,
+        include_legacy_agent: bool = False,
     ) -> Dict[str, Any]:
         """
         Ingest all historical resolved outcomes from `predicted_trades.json`, `auto_bot_state.json`,
@@ -462,8 +463,8 @@ class OnlineTradingModelLearner:
                 except Exception as exc:
                     logger.debug("Bootstrap auto_bot_state skipped: %s", exc)
 
-            # 3. Walk-Forward Paper Agent (`data/agent/paper_portfolio.json`) if present
-            if a_file.exists():
+            # 3. Walk-Forward Paper Agent (`data/agent/paper_portfolio.json`) — disabled by default so legacy :8090 scraper never pollutes ledger
+            if include_legacy_agent and a_file.exists():
                 try:
                     ag_raw = json.loads(a_file.read_text(encoding="utf-8"))
                     for idx, ct in enumerate(ag_raw.get("closed_trades", [])):
@@ -914,12 +915,10 @@ class OnlineTradingModelLearner:
         arch_acc: Dict[str, Dict[str, float]] = {}
         tfs_acc: Dict[str, Dict[str, float]] = {}
 
-        n = len(ordered_samples)
-        for idx, s in enumerate(ordered_samples):
-            age = (n - 1) - idx
+        # Iterate newest -> oldest so recency decay `0.965 ** local_age` is strictly PER-SYMBOL / PER-ARCHETYPE!
+        # (Fixes global-age amnesia where active trading on other coins washed out repeat losers' quarantine!)
+        for s in reversed(ordered_samples):
             src = str(s.get("source", ""))
-            # Down-weight external 47s micro-scraper rows on timeframe/archetype slices so they don't dilute structural signals
-            base_w = 0.986 ** age
             win = float(s.get("win", 0))
             r_val = float(s.get("realized_r", 0.0))
             sym = normalize_symbol(s.get("symbol", ""))
@@ -931,8 +930,12 @@ class OnlineTradingModelLearner:
                     continue
                 if src == "AGENT_8090" and table is tfs_acc:
                     continue
-                w = base_w * (0.55 if src == "AGENT_8090" else 1.0)
-                st = table.setdefault(key, {"raw_n": 0.0, "eff_n": 0.0, "eff_w": 0.0, "eff_r": 0.0, "raw_wins": 0.0, "cum_r": 0.0})
+                st = table.setdefault(
+                    key,
+                    {"raw_n": 0.0, "eff_n": 0.0, "eff_w": 0.0, "eff_r": 0.0, "raw_wins": 0.0, "cum_r": 0.0},
+                )
+                local_age = int(st["raw_n"])
+                w = (0.965 ** local_age) * (0.45 if src == "AGENT_8090" else 1.0)
                 st["raw_n"] += 1.0
                 st["raw_wins"] += win
                 st["cum_r"] += r_val
@@ -962,15 +965,15 @@ class OnlineTradingModelLearner:
         self.archetype_posteriors = _finalize(arch_acc, prior_n=7.0, prior_p=0.54, prior_r=0.15)
         self.tf_side_posteriors = _finalize(tfs_acc, prior_n=10.0, prior_p=0.53, prior_r=0.12)
 
-        # Auto-quarantine repeat-loser symbols & archetypes
+        # Auto-quarantine repeat-loser symbols & archetypes (immune to global trade-count dilution)
         q_syms: Dict[str, str] = {}
         for sym, st in self.symbol_posteriors.items():
             if (
                 st["trades"] >= 3
-                and st["raw_win_rate_pct"] <= 40.0
-                and st["posterior_win_prob"] <= 0.455
+                and st["raw_win_rate_pct"] <= 38.0
+                and st["posterior_win_prob"] <= 0.465
                 and st["cumulative_r"] <= -1.25
-            ):
+            ) or (st["trades"] >= 10 and st["raw_win_rate_pct"] <= 41.5 and st["cumulative_r"] <= -4.5):
                 q_syms[sym] = f"{st['wins']}W-{st['losses']}L ({st['cumulative_r']:+.2f}R)"
         self.quarantined_symbols = q_syms
 
@@ -981,7 +984,7 @@ class OnlineTradingModelLearner:
             if (
                 st["trades"] >= 5
                 and st["raw_win_rate_pct"] <= 38.0
-                and st["posterior_win_prob"] <= 0.445
+                and st["posterior_win_prob"] <= 0.465
                 and st["cumulative_r"] <= -1.50
             ):
                 q_archs[arch] = f"{st['wins']}W-{st['losses']}L ({st['cumulative_r']:+.2f}R)"

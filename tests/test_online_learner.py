@@ -239,3 +239,36 @@ def test_agent_8090_isolation_and_bleeding_archetype_quarantine(tmp_path: Path):
     assert st["metrics"]["train_samples"] + st["metrics"]["val_samples"] == 22
     assert "TREND FVG RETEST" in st["quarantined_archetypes"]
 
+
+def test_per_slice_decay_prevents_quarantine_amnesia_after_many_other_trades(tmp_path: Path):
+    """Ensure a 0W-4L coin and 1W-7L archetype stay quarantined even after 200 later trades on other coins."""
+    learner = OnlineTradingModelLearner(
+        ledger_path=tmp_path / "l3.jsonl",
+        model_path=tmp_path / "m3.json",
+        auto_bootstrap=False,
+    )
+    # Early 0W-4L on LISTAUSDT + 1W-7L on TREND FVG RETEST
+    for i in range(4):
+        s = _make_synthetic_signal(i, "LISTAUSDT", "LONG", 58.0, 0.0, "BALANCED_LIQ_RANGE", -1.0, lifecycle="STOPPED")
+        s["archetype"] = "TREND FVG RETEST"
+        learner.record_predicted_trade(s, auto_retrain=False)
+    for i in range(4, 8):
+        won = i == 4
+        s = _make_synthetic_signal(
+            i, "CFGUSDT", "SHORT", 60.0, 0.0, "BALANCED_LIQ_RANGE", 1.2 if won else -1.0, lifecycle="TP2_WON" if won else "STOPPED"
+        )
+        s["archetype"] = "TREND FVG RETEST"
+        learner.record_predicted_trade(s, auto_retrain=False)
+
+    # Now append 180 later trades on completely different symbols/archetypes
+    for k in range(8, 188):
+        s = _make_synthetic_signal(
+            k, "SOLUSDT", "LONG", 78.0, 0.35, "SHORT_LIQ_MAGNET_UP", 1.85 if k % 3 != 0 else -1.0, lifecycle="TP2_WON" if k % 3 != 0 else "STOPPED"
+        )
+        learner.record_predicted_trade(s, auto_retrain=False)
+
+    st = learner.train_and_validate()
+    assert "LISTAUSDT" in st["quarantined_symbols"]
+    assert "TREND FVG RETEST" in st["quarantined_archetypes"]
+
+

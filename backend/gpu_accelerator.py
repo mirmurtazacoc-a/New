@@ -445,9 +445,9 @@ class RTX4060TensorScanner:
             if score < 68.0:
                 continue
 
-            # Asymmetric 1:2.1+ R:R brackets matching Predicted Trades TP1 -> TP2 structure
-            stop_dist = max(1.05 * atr, px * 0.0035)
-            tp_dist = stop_dist * 2.15
+            # Asymmetric 1:2.25+ R:R brackets with breathing room on TP1 (1.50R) so winners aren't choked early
+            stop_dist = max(1.08 * atr, px * 0.0038)
+            tp_dist = stop_dist * 2.25
             if side == "LONG":
                 sl = px - stop_dist
                 tp = px + tp_dist
@@ -470,9 +470,9 @@ class RTX4060TensorScanner:
                     "atr_pct": round(atr_pct, 3),
                     "entry_price": px,
                     "stop_loss": sl,
-                    "tp1": px + (0.62 * tp_dist if side == "LONG" else -0.62 * tp_dist),
+                    "tp1": px + (0.67 * tp_dist if side == "LONG" else -0.67 * tp_dist),
                     "tp2": tp,
-                    "rr_ratio": 2.15,
+                    "rr_ratio": 2.25,
                     "archetype": "GPU TENSOR SCALP",
                     "rationale": reasons[:3],
                 }
