@@ -1,0 +1,31 @@
+# Secrets & Environment (NEVER commit real API keys)
+.env
+.env.*
+!.env.example
+
+# Python Virtual Environments & Bytecode
+.venv/
+venv/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Live Runtime State & CUDA Kernel Cache (kept local so code rollbacks stay clean)
+data/cupy_cache/
+data/*.json
+data/*.jsonl
+data/agent/
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PerpPulse Spot — Institutional 1x Spot Accumulation, DCA &amp; Scanner</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b0e11'/%3E%3Cpath d='M7 21l6-7 5 4 7-9' stroke='%2300d2ff' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/css/styles.css" />
+  <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+  <style>
+    .spot-nav-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: #171e2b;
+      color: #dce3ec;
+      border: 1px solid #2d384d;
+      border-radius: 5px;
+      padding: 5px 12px;
+      font-size: 12px;
+      font-weight: 700;
+      text-decoration: none;
+      white-space: nowrap;
+      transition: all 0.14s ease;
+    }
+    .spot-nav-btn:hover { background: #222c3f; color: #fff; }
+    .spot-nav-btn.active {
+      background: #00d2ff;
+      color: #0b0e11;
+      border-color: #00d2ff;
+    }
+    .dca-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 5px;
+    }
+    .dca-box {
+      background: var(--bg-card);
+      border: 1px solid #2b3548;
+      border-top: 2px solid #00d2ff;
+      border-radius: 4px;
+      padding: 5px 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .dca-box .k { font-size: 9px; color: var(--text-muted); }
+    .dca-box .v { font-size: 11px; font-weight: 700; color: #eaecef; }
+    .bag-item {
+      background: var(--bg-card);
+      border: 1px solid #2b3548;
+      border-left: 3px solid #00d2ff;
+      border-radius: 4px;
+      padding: 6px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11px;
+    }
+    #spot-scanner-drawer {
+      height: 215px;
+      min-height: 215px;
+      background: var(--bg-surface);
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+    }
+    #spot-scanner-drawer.collapsed {
+      height: 36px;
+      min-height: 36px;
+    }
+    #spot-scanner-drawer.collapsed .drawer-table-wrap {
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="app-shell">
+    <!-- 1. SPOT TOP HEADER BAR -->
+    <header id="top-bar">
+      <div class="brand-cluster">
+        <div class="brand-logo">
+          <span class="pulse-dot" id="spot-status-dot"></span>
+          <span class="brand-name">PerpPulse</span>
+          <span class="brand-tag" style="background:rgba(0,210,255,0.2);color:#00d2ff">SPOT 1x</span>
+        </div>
+
+        <div class="symbol-selector-wrap">
+          <div class="symbol-search-box">
+            <input id="spot-symbol-input" type="text" value="BTCUSDT" spellcheck="false" autocomplete="off" aria-label="Search Spot Pair" style="width:130px;height:28px;background:var(--bg-base);border:1px solid var(--border);color:#00d2ff;font-family:'JetBrains Mono',monospace;font-weight:700;font-size:12px;padding:0 8px;border-radius:4px" />
+            <div id="spot-symbol-dropdown" class="symbol-dropdown hidden"></div>
+          </div>
+        </div>
+
+        <div id="spot-quick-watchlist" class="quick-watchlist"></div>
+      </div>
+
+      <div class="metrics-strip">
+        <div class="metric-item primary-price-item">
+          <span class="metric-label">Spot Price</span>
+          <span id="sp-last-price" class="metric-val mono" style="font-size:14px;font-weight:700">—</span>
+          <span id="sp-24h-chg" class="metric-sub mono">—</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">24h High / Low</span>
+          <span class="metric-val mono"><span id="sp-high" class="bull-txt">—</span> <span class="muted">/</span> <span id="sp-low" class="bear-txt">—</span></span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">24h Spot VWAP</span>
+          <span id="sp-vwap" class="metric-val mono" style="color:#00d2ff">—</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">24h Spot Vol</span>
+          <span id="sp-vol" class="metric-val mono">—</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">Bid / Ask Spread</span>
+          <span id="sp-spread" class="metric-val mono">—</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">Spot Fee Mode</span>
+          <span class="metric-val mono bull-txt">1x • 0% Funding • No Liq</span>
+        </div>
+      </div>
+
+      <div class="trap-pills-strip">
+        <span id="sp-flow-pill" class="trap-pill info">SCANNING SPOT FLOW</span>
+      </div>
+    </header>
+
+    <!-- 1B. WORKSPACE SWITCHER BAR -->
+    <div id="workspace-nav-bar">
+      <div class="main-nav-tabs">
+        <a href="/" class="spot-nav-btn">📊 Futures Terminal (15m/1H &amp; 3m/5m)</a>
+        <a href="/?tab=predictions" class="spot-nav-btn">🎯 Predicted Trades</a>
+        <a href="/squeezes" class="spot-nav-btn">🔥 Squeezes &amp; Reversals</a>
+        <a href="/spot" class="spot-nav-btn active">💎 Spot Trading &amp; DCA Terminal</a>
+        <a href="/?tab=autobot" class="spot-nav-btn">🤖 $10 Auto-Bot</a>
+      </div>
+      <div class="workspace-nav-right">
+        <span id="sp-market-summary-pill" class="telemetry-pill mono">Loading Binance Spot v3...</span>
+      </div>
+    </div>
+
+    <!-- 2. SPOT MACRO & OVERLAY STRIP -->
+    <section id="macro-strip">
+      <div class="macro-badges">
+        <span class="strip-section-title" style="color:#00d2ff;border-color:rgba(0,210,255,0.4)">SPOT ACCUMULATION CONTEXT</span>
+        <div class="macro-chip"><span class="chip-k">1D Trend</span><span id="sp-bias-1d" class="chip-v badge-neutral">—</span></div>
+        <div class="macro-chip"><span class="chip-k">4H Structure</span><span id="sp-trend-4h" class="chip-v badge-neutral">—</span></div>
+        <div class="macro-chip"><span class="chip-k">Spot OBI</span><span id="sp-obi-chip" class="chip-v mono">—</span></div>
+        <div class="macro-chip"><span class="chip-k">Supply Ceiling</span><span id="sp-ceiling" class="chip-v mono bear-txt">—</span></div>
+        <div class="macro-chip"><span class="chip-k">Demand Floor</span><span id="sp-floor" class="chip-v mono bull-txt">—</span></div>
+      </div>
+
+      <div class="overlay-toggles">
+        <label class="toggle-pill"><input type="checkbox" id="sp-tog-dca" checked /><span>DCA &amp; TP Lines</span></label>
+        <label class="toggle-pill"><input type="checkbox" id="sp-tog-zones" checked /><span>Demand/Supply Zones</span></label>
+        <label class="toggle-pill"><input type="checkbox" id="sp-tog-mas" checked /><span>MAs + VWAP</span></label>
+        <label class="toggle-pill"><input type="checkbox" id="sp-tog-fvg" checked /><span>FVGs &amp; Liq</span></label>
+      </div>
+    </section>
+
+    <!-- 3. MAIN SPOT SPLIT WORKSPACE (70% Dual Synced 1H + 4H Spot Charts | 30% DCA Plan, Spot Sizer & Paper Bag) -->
+    <main id="workspace-grid">
+      <section id="charts-column">
+        <div class="chart-card" style="flex:55">
+          <div class="chart-header">
+            <div class="chart-title-group">
+              <span class="tf-badge" style="background:#00d2ff;color:#0b0e11">1H SPOT EXECUTION</span>
+              <span id="sp-hdr-1h-sym" class="chart-sym mono">BTCUSDT</span>
+              <span id="sp-hdr-1h-stats" class="chart-legend mono">MA7 • MA25 • MA99 • Spot VWAP</span>
+            </div>
+            <span id="sp-hdr-cvd" class="smc-mini-tag badge-neutral mono">Spot Taker CVD: —</span>
+          </div>
+          <div class="chart-stage" id="sp-stage-1h">
+            <div id="sp-chart-1h" class="tv-chart-box"></div>
+            <canvas id="sp-overlay-1h" class="chart-overlay-canvas"></canvas>
+          </div>
+        </div>
+
+        <div class="chart-card" style="flex:45">
+          <div class="chart-header">
+            <div class="chart-title-group">
+              <span class="tf-badge">4H SPOT SWING STRUCTURE</span>
+              <span id="sp-hdr-4h-sym" class="chart-sym mono">BTCUSDT</span>
+              <span id="sp-hdr-4h-stats" class="chart-legend mono">RSI(14): — | RVOL: —</span>
+            </div>
+            <span id="sp-hdr-phase" class="smc-mini-tag badge-bull mono">—</span>
+          </div>
+          <div class="chart-stage" id="sp-stage-4h">
+            <div id="sp-chart-4h" class="tv-chart-box"></div>
+            <canvas id="sp-overlay-4h" class="chart-overlay-canvas"></canvas>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT SIDEBAR: WHALE DCA PLAN + 1x SPOT ALLOCATION SIZER + PAPER SPOT PORTFOLIO -->
+      <aside id="right-sidebar">
+        <!-- 1. Whale Spot Accumulation & 3-Tranche DCA Plan -->
+        <div class="sidebar-card">
+          <div class="card-hdr">
+            <span class="card-title">WHALE SPOT DCA &amp; SWING PLAN</span>
+            <span id="sp-verdict-badge" class="verdict-pill long">LOADING</span>
+          </div>
+
+          <div class="confluence-row">
+            <div class="score-dial">
+              <span id="sp-score" class="score-num mono">--</span>
+              <span class="score-lbl">/100</span>
+            </div>
+            <div style="flex:1;display:flex;flex-direction:column;gap:3px">
+              <div class="mono" style="font-size:11px">
+                Grade <strong id="sp-grade" class="accent-txt">—</strong> • Win Prob <strong id="sp-winprob" class="bull-txt">—</strong>
+              </div>
+              <div id="sp-wf-txt" class="muted mono" style="font-size:10px">Walk-Forward Spot Calibration</div>
+              <div id="sp-avg-entry-line" class="mono" style="font-size:10.5px;color:#00d2ff">Avg DCA Entry: —</div>
+            </div>
+          </div>
+
+          <div class="dca-grid mono">
+            <div class="dca-box">
+              <span class="k">Buy 1 (40% Now/Shallow)</span>
+              <span id="sp-t1" class="v">—</span>
+            </div>
+            <div class="dca-box">
+              <span class="k">Buy 2 (35% Value Zone)</span>
+              <span id="sp-t2" class="v">—</span>
+            </div>
+            <div class="dca-box">
+              <span class="k">Buy 3 (25% Deep Wick)</span>
+              <span id="sp-t3" class="v">—</span>
+            </div>
+          </div>
+
+          <div class="play-levels-grid mono">
+            <div class="lvl-box">
+              <span class="k">Hard Trend Stop (0 Liq)</span>
+              <span id="sp-sl" class="v bear-txt">—</span>
+            </div>
+            <div class="lvl-box">
+              <span class="k">TP1 (Sell 40%)</span>
+              <span id="sp-tp1" class="v bull-txt">—</span>
+            </div>
+            <div class="lvl-box">
+              <span class="k">TP2 (Sell 40%)</span>
+              <span id="sp-tp2" class="v bull-txt">—</span>
+            </div>
+            <div class="lvl-box">
+              <span class="k">TP3 (20% Moonbag)</span>
+              <span id="sp-tp3" class="v accent-txt">—</span>
+            </div>
+          </div>
+
+          <ul id="sp-rationale" class="rationale-list"></ul>
+        </div>
+
+        <!-- 2. 1x Unleveraged Spot Allocation Sizer & Paper Buy Executor -->
+        <div class="sidebar-card">
+          <div class="card-hdr">
+            <span class="card-title">1x SPOT ALLOCATION &amp; FEE CALCULATOR</span>
+            <button id="btn-sp-fill-plan" class="mini-action-btn">Use Avg DCA</button>
+          </div>
+
+          <div class="calc-form-grid">
+            <label class="calc-field">
+              <span>Spot Portfolio ($)</span>
+              <input type="number" id="sp-calc-port" value="1000" min="20" step="50" class="mono" />
+            </label>
+            <label class="calc-field">
+              <span>Allocation %</span>
+              <input type="number" id="sp-calc-alloc" value="20" min="1" max="100" step="5" class="mono" />
+            </label>
+            <label class="calc-field">
+              <span>Buy Price</span>
+              <input type="number" id="sp-calc-entry" value="0" step="any" class="mono" />
+            </label>
+            <label class="calc-field">
+              <span>Exit Stop Price</span>
+              <input type="number" id="sp-calc-sl" value="0" step="any" class="mono" />
+            </label>
+          </div>
+
+          <label class="bnb-toggle-row">
+            <input type="checkbox" id="sp-bnb-disc" checked />
+            <span>Apply BNB 25% Spot Fee Discount (0.075% vs 0.100% Standard)</span>
+          </label>
+
+          <div class="calc-results mono">
+            <div class="res-row"><span>Order Spend (USDT)</span><strong id="sp-res-spend">$200.00</strong></div>
+            <div class="res-row"><span>Spot Coins Owned</span><strong id="sp-res-qty">—</strong></div>
+            <div class="res-row"><span>Liquidation Price</span><strong class="bull-txt">NONE (1x Spot)</strong></div>
+            <div class="res-row"><span>Round-Trip Spot Fees</span><strong id="sp-res-fees">—</strong></div>
+            <div class="res-row"><span>Risk if Trend Stops</span><strong id="sp-res-risk" class="bear-txt">—</strong></div>
+            <div class="res-row"><span>Net Profit @ TP1 / TP2</span><strong id="sp-res-profit" class="bull-txt">—</strong></div>
+          </div>
+
+          <div style="display:flex;gap:6px;margin-top:2px">
+            <button id="btn-sp-buy-paper" class="bot-arm-btn" style="flex:1">💎 Buy Spot Bag (Demo USDT)</button>
+          </div>
+        </div>
+
+        <!-- 3. Demo Spot Wallet & Active Bags -->
+        <div class="sidebar-card">
+          <div class="card-hdr">
+            <span class="card-title">DEMO SPOT PORTFOLIO &amp; ACTIVE BAGS</span>
+            <button id="btn-sp-reset-wallet" class="icon-pill" title="Reset Demo Spot Wallet to $1,000">↺ Reset $1K</button>
+          </div>
+
+          <div class="obi-top-metrics mono">
+            <span>USDT Cash: <strong id="sp-bag-cash" class="accent-txt">$1,000.00</strong></span>
+            <span>Total Equity: <strong id="sp-bag-eq">$1,000.00</strong></span>
+            <span>PnL: <strong id="sp-bag-pnl">$0.00</strong></span>
+          </div>
+
+          <div id="sp-bags-list" style="display:flex;flex-direction:column;gap:5px;max-height:190px;overflow-y:auto"></div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- 4. BOTTOM WHOLE-MARKET BINANCE SPOT OPPORTUNITY SCANNER -->
+    <footer id="spot-scanner-drawer">
+      <div class="drawer-toolbar">
+        <div class="drawer-tabs" id="sp-scanner-tabs">
+          <button class="r-tab active" data-spf="ALL">All Liquid Spot <span id="sp-cnt-all" class="tab-cnt">0</span></button>
+          <button class="r-tab" data-spf="ACCUMULATION_DIP_BUY">💎 Whale Dip Buys <span id="sp-cnt-dip" class="tab-cnt">0</span></button>
+          <button class="r-tab" data-spf="SPOT_BREAKOUT">🚀 Spot Breakouts <span id="sp-cnt-brk" class="tab-cnt">0</span></button>
+          <button class="r-tab" data-spf="TREND_PULLBACK">📈 VWAP Pullbacks <span id="sp-cnt-pb" class="tab-cnt">0</span></button>
+          <button class="r-tab" data-spf="WHALE_SPOT">🐋 Whale Spot &gt; Perp <span id="sp-cnt-wh" class="tab-cnt">0</span></button>
+          <button class="r-tab" data-spf="TAKE_PROFIT_ZONE">💰 Take-Profit Zone <span id="sp-cnt-tp" class="tab-cnt">0</span></button>
+        </div>
+
+        <div class="drawer-controls">
+          <select id="sp-minvol-sel" class="calc-select mono" style="height:25px">
+            <option value="2000000">Min Vol: $2M+</option>
+            <option value="5000000" selected>Min Vol: $5M+</option>
+            <option value="15000000">Min Vol: $15M+</option>
+            <option value="50000000">Min Vol: $50M+</option>
+          </select>
+          <button id="btn-sp-refresh-scan" class="icon-pill active">↻ Refresh Scanner</button>
+          <button id="btn-sp-collapse" class="icon-pill">▾</button>
+        </div>
+      </div>
+
+      <div class="drawer-table-wrap">
+        <table class="radar-table">
+          <thead>
+            <tr>
+              <th>Spot Pair</th>
+              <th>Spot Phase &amp; Action</th>
+              <th class="num">Score</th>
+              <th class="num">Spot Price</th>
+              <th class="num">24h %</th>
+              <th class="num">24h Spot VWAP</th>
+              <th class="num">24h Range Pos</th>
+              <th class="num">24h Spot Vol</th>
+              <th>Spot vs Perp Flow</th>
+              <th>Whale Spot Thesis</th>
+            </tr>
+          </thead>
+          <tbody id="sp-scanner-tbody"></tbody>
+        </table>
+      </div>
+    </footer>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <script src="/js/spot_page.js"></script>
+</body>
+</html>

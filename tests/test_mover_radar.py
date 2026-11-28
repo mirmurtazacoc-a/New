@@ -1,0 +1,85 @@
+"""
+Unit Tests for Market-Wide Next-Long & Next-Short Ignition Radar (`tests/test_mover_radar.py`)
+"""
+from __future__ import annotations
+
+from backend.mover_radar import evaluate_directional_mover
+
+
+def test_tag_usdt_stealth_breakout_ignition_detected_with_neutral_funding():
+    """Verify TAG/USDT-style mid-cap breakout ($2.8M vol, neutral funding, 5m velocity + buyer surge) flags IGNITING_NOW LONG."""
+    tag_state = {
+        "symbol": "TAGUSDT",
+        "last_price": 0.000468,
+        "high_24h": 0.000470,
+        "low_24h": 0.000420,
+        "vwap_24h": 0.000442,
+        "change_1m_pct": 0.75,
+        "change_5m_pct": 2.35,
+        "change_15m_pct": 3.40,
+        "change_24h_pct": 8.2,
+        "quote_volume_24h": 2_800_000.0,
+        "vol_pace_5m_mult": 3.1,
+        "funding_rate_pct": 0.005,  # Neutral funding — missed by classic funding squeeze scanners!
+    }
+    micro = {
+        "rvol_5m": 3.4,
+        "taker_buy_pct": 63.5,
+        "compression_ratio": 0.68,
+        "breakout_up_12": True,
+        "breakout_down_12": False,
+        "ema_bull_stack": True,
+        "ema_bear_stack": False,
+        "rsi_5m": 67.0,
+    }
+    res = evaluate_directional_mover(tag_state, micro=micro, min_vol_usdt=1_500_000.0)
+    assert res["direction"] == "LONG"
+    assert res["stage"] == "IGNITING_NOW"
+    assert res["score"] >= 80
+
+
+def test_pre_breakout_stealth_coil_long_and_breakdown_short():
+    coil_long = {
+        "symbol": "AEROUSDT",
+        "last_price": 1.185,
+        "high_24h": 1.200,
+        "low_24h": 1.100,
+        "vwap_24h": 1.155,
+        "change_1m_pct": 0.12,
+        "change_5m_pct": 0.28,
+        "change_15m_pct": 0.45,
+        "change_24h_pct": 5.1,
+        "quote_volume_24h": 18_000_000.0,
+        "vol_pace_5m_mult": 1.4,
+        "funding_rate_pct": -0.018,
+        "oi_delta_1h_pct": 1.8,
+    }
+    res_l = evaluate_directional_mover(
+        coil_long,
+        micro={"compression_ratio": 0.64, "taker_buy_pct": 56.5, "ema_bull_stack": True, "rsi_5m": 58.0},
+    )
+    assert res_l["direction"] == "LONG"
+    assert res_l["stage"] == "GETTING_READY"
+    assert res_l["score"] >= 70
+
+    dump_short = {
+        "symbol": "WEAKUSDT",
+        "last_price": 0.412,
+        "high_24h": 0.460,
+        "low_24h": 0.410,
+        "vwap_24h": 0.438,
+        "change_1m_pct": -0.62,
+        "change_5m_pct": -1.85,
+        "change_15m_pct": -2.90,
+        "change_24h_pct": -7.4,
+        "quote_volume_24h": 12_000_000.0,
+        "vol_pace_5m_mult": 2.6,
+        "funding_rate_pct": 0.025,
+    }
+    res_s = evaluate_directional_mover(
+        dump_short,
+        micro={"rvol_5m": 2.8, "taker_buy_pct": 37.0, "breakout_down_12": True, "ema_bear_stack": True, "rsi_5m": 34.0},
+    )
+    assert res_s["direction"] == "SHORT"
+    assert res_s["stage"] == "IGNITING_NOW"
+    assert res_s["score"] >= 80

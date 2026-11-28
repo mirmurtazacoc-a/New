@@ -1,0 +1,1043 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PerpPulse 15M/1H Terminal — Institutional Execution Cockpit</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b0e11'/%3E%3Cpath d='M7 21l6-7 5 4 7-9' stroke='%23f0b90b' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/css/styles.css" />
+  <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+  <div id="app-shell">
+    <!-- 1. TOP DERIVATIVES & EXECUTION BAR -->
+    <header id="top-bar">
+      <div class="brand-cluster">
+        <div class="brand-logo">
+          <span class="pulse-dot" id="ws-status-dot" title="WebSocket Live"></span>
+          <span class="brand-name">PerpPulse</span>
+        </div>
+
+        <div class="symbol-selector-wrap">
+          <button id="active-pin-btn" class="icon-btn" title="Pin / Unpin Active Symbol">★</button>
+          <div class="symbol-search-box">
+            <input id="symbol-search-input" type="text" value="BTCUSDT" spellcheck="false" autocomplete="off" aria-label="Search USDT Perpetual Symbol" />
+            <div id="symbol-dropdown" class="symbol-dropdown hidden"></div>
+          </div>
+        </div>
+
+        <div id="quick-watchlist" class="quick-watchlist"></div>
+      </div>
+
+      <div class="metrics-strip">
+        <div class="metric-item primary-price-item">
+          <span class="metric-label">Last</span>
+          <span id="top-last-price" class="metric-val mono">—</span>
+          <span id="top-24h-chg" class="metric-sub mono">—</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">Mark / Index</span>
+          <span class="metric-val mono"><span id="top-mark-price">—</span> <span class="muted">/</span> <span id="top-index-price" class="muted">—</span></span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">Basis</span>
+          <span id="top-basis" class="metric-val mono">—</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">Funding (<span id="top-funding-interval">8h</span>)</span>
+          <span class="metric-val mono">
+            <span id="top-funding-rate">—</span>
+            <span id="top-funding-countdown" class="countdown-tag">—</span>
+          </span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">24h Vol</span>
+          <span id="top-24h-vol" class="metric-val mono">—</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">OI (1H Δ)</span>
+          <span class="metric-val mono"><span id="top-oi-val">—</span> <span id="top-oi-delta">—</span></span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">Taker B/S</span>
+          <span id="top-taker-ratio" class="metric-val mono">—</span>
+        </div>
+      </div>
+
+      <div id="trap-pills-strip" class="trap-pills-strip">
+        <span class="trap-pill clear">DERIVATIVES CLEAR</span>
+      </div>
+    </header>
+
+    <!-- 1B. DEDICATED READABLE WORKSPACE NAVIGATION BAR -->
+    <div id="workspace-nav-bar">
+      <nav class="main-nav-tabs" id="main-nav-tabs" aria-label="Workspace Mode">
+        <button id="nav-tab-swing" class="main-nav-tab active" data-tab="swing">📊 15m / 1H Analysis</button>
+        <button id="nav-tab-scalp" class="main-nav-tab" data-tab="scalp">⚡ 3m / 5m Scalping</button>
+        <button id="nav-tab-predictions" class="main-nav-tab pred-tab" data-tab="predictions">🎯 Predicted Trades <span id="nav-pred-count" class="nav-cnt">0</span></button>
+        <button id="nav-tab-movers" class="main-nav-tab" data-tab="movers" style="border-color:rgba(14,203,129,0.45)">🚀 Next Long / Short <span id="nav-mov-count" class="nav-cnt">0</span></button>
+        <button id="nav-tab-squeezes" class="main-nav-tab sqz-tab" data-tab="squeezes">🔥 Squeezes &amp; Reversals <span id="nav-sqz-count" class="nav-cnt">0</span></button>
+        <button id="nav-tab-autobot" class="main-nav-tab bot-tab" data-tab="autobot">🤖 $10 Auto-Bot <span id="nav-bot-state" class="nav-cnt">IDLE</span></button>
+      </nav>
+
+      <div class="workspace-nav-right">
+        <a href="/movers" target="_blank" rel="noopener" class="nav-external-btn" style="text-decoration:none;background:rgba(14,203,129,0.18);color:#2aff9e;border-color:rgba(14,203,129,0.55)" title="Open Separate Full-Screen Next Long & Short Ignition Session">↗ Next Long/Short Page</a>
+        <a href="/spot" class="nav-external-btn" style="text-decoration:none;background:rgba(0,210,255,0.16);color:#00d2ff;border-color:rgba(0,210,255,0.5)" title="Open Complete 1x Spot Trading & DCA Terminal">💎 Spot Trading Page</a>
+        <a href="/squeezes" target="_blank" rel="noopener" class="nav-external-btn" style="text-decoration:none" title="Open Separate Full-Screen Squeeze & Reversal Page in a New Browser Tab">↗ Full Squeeze Page</a>
+      </div>
+    </div>
+
+    <!-- TAB 1: 15m / 1H EXECUTION ANALYSIS (DEFAULT UNTOUCHED WORKSPACE) -->
+    <div id="tab-swing-view" class="tab-workspace-wrap">
+    <!-- 2. SILENT 4H / 1D MACRO SCANNER STRIP + OVERLAY TOGGLES -->
+    <section id="macro-strip">
+      <div class="macro-badges">
+        <span class="strip-section-title">SILENT 4H/1D SCAN</span>
+        <div class="macro-chip">
+          <span class="chip-k">1D Bias</span>
+          <span id="macro-1d-bias" class="chip-v badge-neutral">—</span>
+        </div>
+        <div class="macro-chip">
+          <span class="chip-k">4H Structure</span>
+          <span id="macro-4h-trend" class="chip-v badge-neutral">—</span>
+        </div>
+        <div class="macro-chip">
+          <span class="chip-k">4H Stretch</span>
+          <span id="macro-4h-stretch" class="chip-v mono">—</span>
+        </div>
+        <div class="macro-chip">
+          <span class="chip-k">BTC Sync</span>
+          <span id="macro-btc-sync" class="chip-v mono">—</span>
+        </div>
+        <div class="macro-chip">
+          <span class="chip-k">Nearest Ceiling</span>
+          <span id="macro-ceiling" class="chip-v mono bear-txt">—</span>
+        </div>
+        <div class="macro-chip">
+          <span class="chip-k">Nearest Floor</span>
+          <span id="macro-floor" class="chip-v mono bull-txt">—</span>
+        </div>
+        <div class="macro-chip">
+          <span class="chip-k">Whale Liq Draw</span>
+          <span id="macro-liq-draw" class="chip-v badge-neutral mono">—</span>
+        </div>
+      </div>
+
+      <div class="overlay-toggles">
+        <label class="toggle-pill"><input type="checkbox" id="tog-liq" checked /><span>Short/Long Liq</span></label>
+        <label class="toggle-pill"><input type="checkbox" id="tog-zones" checked /><span>4H/1D Zones</span></label>
+        <label class="toggle-pill"><input type="checkbox" id="tog-mas" checked /><span>MAs + VWAP</span></label>
+        <label class="toggle-pill"><input type="checkbox" id="tog-smc" checked /><span>Sweeps &amp; BOS</span></label>
+        <label class="toggle-pill"><input type="checkbox" id="tog-fvg" checked /><span>FVGs</span></label>
+        <label class="toggle-pill"><input type="checkbox" id="tog-plays" checked /><span>Play Entry/SL/TP</span></label>
+      </div>
+    </section>
+
+    <!-- 3. MAIN SPLIT EXECUTION WORKSPACE (70% Dual Synced Charts | 30% Analyst & Risk Sidebar) -->
+    <main id="workspace-grid">
+      <!-- LEFT / CENTER: DUAL SYNCED 15m (Primary) & 1H (Secondary) CHARTS -->
+      <section id="charts-column">
+        <div class="chart-card primary-chart-card">
+          <div class="chart-header">
+            <div class="chart-title-group">
+              <span class="tf-badge primary">15m EXECUTION</span>
+              <span id="hdr-15m-symbol" class="chart-sym mono">BTCUSDT</span>
+              <span id="hdr-15m-stats" class="chart-legend mono">MA7 • MA25 • MA99 • Session VWAP</span>
+            </div>
+            <div id="hdr-15m-smc" class="chart-smc-tags"></div>
+          </div>
+          <div class="chart-stage" id="stage-15m">
+            <div id="chart-15m" class="tv-chart-box"></div>
+            <canvas id="overlay-15m" class="chart-overlay-canvas"></canvas>
+          </div>
+        </div>
+
+        <div class="chart-card secondary-chart-card">
+          <div class="chart-header">
+            <div class="chart-title-group">
+              <span class="tf-badge">1H CONTEXT</span>
+              <span id="hdr-1h-symbol" class="chart-sym mono">BTCUSDT</span>
+              <span id="hdr-1h-stats" class="chart-legend mono">RSI(14): — | RVOL: —</span>
+            </div>
+            <div id="hdr-1h-smc" class="chart-smc-tags"></div>
+          </div>
+          <div class="chart-stage" id="stage-1h">
+            <div id="chart-1h" class="tv-chart-box"></div>
+            <canvas id="overlay-1h" class="chart-overlay-canvas"></canvas>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT SIDEBAR: MASTER ANALYST VERDICT + ISOLATED POSITION SIZER + AI SYNTHESIS -->
+      <aside id="right-sidebar">
+        <!-- Master Analyst Verdict -->
+        <div class="sidebar-card">
+          <div class="card-hdr">
+            <span class="card-title">MASTER ANALYST VERDICT</span>
+            <span id="verdict-badge" class="verdict-pill neutral">LOADING</span>
+          </div>
+
+          <div class="confluence-row">
+            <div class="score-dial">
+              <span id="confluence-score" class="score-num mono">--</span>
+              <span class="score-lbl">/100</span>
+            </div>
+            <div class="score-bars">
+              <div class="bar-line">
+                <span>Long Confluence</span>
+                <span id="long-score-val" class="mono bull-txt">0</span>
+              </div>
+              <div class="progress-track"><div id="long-score-bar" class="progress-fill bull"></div></div>
+              <div class="bar-line">
+                <span>Short Confluence</span>
+                <span id="short-score-val" class="mono bear-txt">0</span>
+              </div>
+              <div class="progress-track"><div id="short-score-bar" class="progress-fill bear"></div></div>
+            </div>
+          </div>
+
+          <ul id="verdict-rationale" class="rationale-list"></ul>
+
+          <!-- Play A / Play B Tabs -->
+          <div class="play-tabs">
+            <button id="tab-play-a" class="play-tab active-long" data-play="A">Play A (Long)</button>
+            <button id="tab-play-b" class="play-tab" data-play="B">Play B (Short)</button>
+          </div>
+
+          <div id="play-card-body" class="play-card-body">
+            <div class="play-row"><span class="k">Status</span><span id="play-status" class="v mono">—</span></div>
+            <div class="play-row"><span class="k">Prediction Edge</span><span id="play-prob-stats" class="v mono accent-txt">—</span></div>
+            <div class="play-trigger" id="play-trigger">—</div>
+            <div class="play-levels-grid">
+              <div class="lvl-box">
+                <span class="k">Limit Entry Zone</span>
+                <span id="play-entry-zone" class="v mono">—</span>
+              </div>
+              <div class="lvl-box">
+                <span class="k">Mark Stop-Loss</span>
+                <span id="play-sl" class="v mono bear-txt">—</span>
+              </div>
+              <div class="lvl-box">
+                <span class="k">TP1 (50% Scale)</span>
+                <span id="play-tp1" class="v mono bull-txt">—</span>
+              </div>
+              <div class="lvl-box">
+                <span class="k">TP2 (Runner)</span>
+                <span id="play-tp2" class="v mono bull-txt">—</span>
+              </div>
+            </div>
+            <div class="whale-liq-box">
+              <div class="whale-liq-hdr">
+                <span>🐋 WHALE LIQUIDITY POOLS</span>
+                <span id="play-liq-draw" class="liq-draw-pill RANGE">BALANCED</span>
+              </div>
+              <div class="whale-liq-grid mono">
+                <div class="wl-cell short-side">
+                  <span class="k">Short Liq ↑ (BSL)</span>
+                  <span id="play-liq-short" class="v">—</span>
+                </div>
+                <div class="wl-cell long-side">
+                  <span class="k">Long Liq ↓ (SSL)</span>
+                  <span id="play-liq-long" class="v">—</span>
+                </div>
+              </div>
+              <div class="mgmt-strip mono">
+                <div><span class="muted">SL Guard:</span> <span id="play-sl-guard" class="accent-txt">—</span></div>
+                <div id="play-mgmt-plan" class="mgmt-steps">—</div>
+              </div>
+            </div>
+            <div class="play-footer-metrics">
+              <span>R:R <strong id="play-rr" class="mono">—</strong></span>
+              <span>Max Safe Lev <strong id="play-lev" class="mono accent-txt">—</strong></span>
+              <button id="btn-apply-play" class="mini-action-btn">Pre-Fill Sizer ↓</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Isolated Margin Risk & Position Calculator -->
+        <div class="sidebar-card">
+          <div class="card-hdr">
+            <span class="card-title">ISOLATED POSITION &amp; RISK SIZER</span>
+            <span id="calc-side-badge" class="side-tag bull">LONG</span>
+          </div>
+
+          <div class="calc-form-grid">
+            <label class="calc-field">
+              <span>Account Equity ($)</span>
+              <input type="number" id="calc-equity" value="1000" min="10" step="50" class="mono" />
+            </label>
+            <label class="calc-field">
+              <span>Risk %</span>
+              <input type="number" id="calc-risk-pct" value="1.0" min="0.1" max="10" step="0.25" class="mono" />
+            </label>
+            <label class="calc-field">
+              <span>Entry Price</span>
+              <input type="number" id="calc-entry" value="0" step="any" class="mono" />
+            </label>
+            <label class="calc-field">
+              <span>Mark Stop-Loss</span>
+              <input type="number" id="calc-sl" value="0" step="any" class="mono" />
+            </label>
+          </div>
+
+          <div class="calc-results">
+            <div class="res-row"><span>Risk Capital</span><strong id="res-risk-usd" class="mono">$10.00</strong></div>
+            <div class="res-row"><span>Position Size</span><strong id="res-qty" class="mono">—</strong></div>
+            <div class="res-row"><span>Notional Value</span><strong id="res-notional" class="mono">—</strong></div>
+            <div class="res-row"><span>Safe Isolated Lev</span><strong id="res-leverage" class="mono accent-txt">—</strong></div>
+            <div class="res-row"><span>Isolated Margin Req</span><strong id="res-margin" class="mono">—</strong></div>
+            <div class="res-row"><span>Est. Liq Price (Buffer)</span><strong id="res-liq" class="mono">—</strong></div>
+            <div class="res-row"><span>Hourly Funding Impact</span><strong id="res-funding-hr" class="mono">—</strong></div>
+          </div>
+        </div>
+
+        <!-- Optional Deep AI Synthesis -->
+        <div class="sidebar-card ai-card">
+          <div class="card-hdr">
+            <span class="card-title">SENIOR PROP DESK AI BRIEF</span>
+            <button id="btn-ai-synthesis" class="ai-btn">✦ Deep AI Synthesis</button>
+          </div>
+          <div id="ai-output" class="ai-output">
+            Click "Deep AI Synthesis" to send the deterministic JSON snapshot to Gemini for a plain-English tactical desk note.
+          </div>
+        </div>
+      </aside>
+    </main>
+    </div>
+
+    <!-- TAB 2: 3m / 5m HIGH-FREQUENCY SCALPING WORKSPACE (EXTRA ADD-ON TAB) -->
+    <div id="tab-scalp-view" class="tab-workspace-wrap hidden">
+      <section id="scalp-guard-strip" class="sub-strip">
+        <div class="macro-badges">
+          <span class="strip-section-title scalp-title">SILENT 15m/1H/4H GUARDRAILS</span>
+          <div class="macro-chip">
+            <span class="chip-k">15m Bias</span>
+            <span id="sc-bias-15m" class="chip-v badge-neutral">—</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">1H Bias</span>
+            <span id="sc-bias-1h" class="chip-v badge-neutral">—</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">4H Bias</span>
+            <span id="sc-bias-4h" class="chip-v badge-neutral">—</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">HTF Ceiling</span>
+            <span id="sc-ceiling" class="chip-v mono bear-txt">—</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">HTF Floor</span>
+            <span id="sc-floor" class="chip-v mono bull-txt">—</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">HF Feed</span>
+            <span id="sc-stream-pill" class="chip-v badge-neutral mono">STANDBY</span>
+          </div>
+        </div>
+
+        <div class="overlay-toggles">
+          <label class="toggle-pill"><input type="checkbox" id="tog-sc-liq" checked /><span>Short/Long Liq</span></label>
+          <label class="toggle-pill"><input type="checkbox" id="tog-sc-zones" checked /><span>HTF Guardrails</span></label>
+          <label class="toggle-pill"><input type="checkbox" id="tog-sc-emas" checked /><span>EMA(9/21) + VWAP</span></label>
+          <label class="toggle-pill"><input type="checkbox" id="tog-sc-smc" checked /><span>Sweeps &amp; BOS</span></label>
+          <label class="toggle-pill"><input type="checkbox" id="tog-sc-fvg" checked /><span>FVGs</span></label>
+          <label class="toggle-pill"><input type="checkbox" id="tog-sc-plays" checked /><span>Scalp Lines</span></label>
+        </div>
+      </section>
+
+      <main id="scalp-workspace-grid" class="split-workspace">
+        <!-- LEFT 70%: 3m Primary + Synced CVD Sub-Pane + 5m Context -->
+        <section id="scalp-charts-column">
+          <div class="chart-card scalp-3m-card">
+            <div class="chart-header">
+              <div class="chart-title-group">
+                <span class="tf-badge scalp-primary">3m SCALP</span>
+                <span id="hdr-3m-symbol" class="chart-sym mono">BTCUSDT</span>
+                <span id="hdr-3m-stats" class="chart-legend mono">EMA(9) • EMA(21) • VWAP</span>
+              </div>
+              <div id="hdr-3m-smc" class="chart-smc-tags"></div>
+            </div>
+            <div class="chart-stage" id="stage-3m">
+              <div id="chart-3m" class="tv-chart-box"></div>
+              <canvas id="overlay-3m" class="chart-overlay-canvas"></canvas>
+            </div>
+          </div>
+
+          <div class="chart-card scalp-cvd-card">
+            <div class="chart-header">
+              <div class="chart-title-group">
+                <span class="tf-badge cvd-badge">CVD TAPE</span>
+                <span id="hdr-cvd-stats" class="chart-legend mono">Session Cumulative Volume Delta ($) • Live aggTrade</span>
+              </div>
+              <span id="hdr-cvd-div" class="smc-mini-tag badge-neutral">CVD NEUTRAL</span>
+            </div>
+            <div class="chart-stage" id="stage-cvd">
+              <div id="chart-cvd" class="tv-chart-box"></div>
+            </div>
+          </div>
+
+          <div class="chart-card scalp-5m-card">
+            <div class="chart-header">
+              <div class="chart-title-group">
+                <span class="tf-badge">5m STRUCTURE</span>
+                <span id="hdr-5m-symbol" class="chart-sym mono">BTCUSDT</span>
+                <span id="hdr-5m-stats" class="chart-legend mono">RSI(14): — | RVOL: —</span>
+              </div>
+              <div id="hdr-5m-smc" class="chart-smc-tags"></div>
+            </div>
+            <div class="chart-stage" id="stage-5m">
+              <div id="chart-5m" class="tv-chart-box"></div>
+              <canvas id="overlay-5m" class="chart-overlay-canvas"></canvas>
+            </div>
+          </div>
+        </section>
+
+        <!-- RIGHT 30%: OBI + SPREAD GUARD + SCALP PLAYS + FEE-ADJUSTED SIZER + TILT/STALE GUARD -->
+        <aside id="scalp-right-sidebar" class="sidebar-scroll">
+          <!-- 1. Spread Guard & Top-10 Order Book Imbalance -->
+          <div class="sidebar-card">
+            <div class="card-hdr">
+              <span class="card-title">SPREAD GUARD &amp; TOP-10 OBI</span>
+              <span id="sc-spread-badge" class="trap-pill clear">SPREAD OK</span>
+            </div>
+
+            <div class="obi-top-metrics mono">
+              <span>Bid: <strong id="sc-best-bid" class="bull-txt">—</strong></span>
+              <span>Ask: <strong id="sc-best-ask" class="bear-txt">—</strong></span>
+              <span>Spread: <strong id="sc-spread-pct">—</strong></span>
+            </div>
+
+            <div class="obi-bar-wrap">
+              <div class="obi-labels mono">
+                <span id="sc-bid-depth" class="bull-txt">Bids $0</span>
+                <span id="sc-obi-state" class="accent-txt">OBI 0.00</span>
+                <span id="sc-ask-depth" class="bear-txt">Asks $0</span>
+              </div>
+              <div class="obi-track">
+                <div id="sc-obi-fill" class="obi-fill" style="width: 50%"></div>
+              </div>
+            </div>
+
+            <div class="obi-top-metrics mono">
+              <span>Session CVD: <strong id="sc-cvd-val">—</strong></span>
+              <span>3m Tape Δ: <strong id="sc-bar-delta">—</strong></span>
+            </div>
+          </div>
+
+          <!-- 2. Scalp Signal & Micro Execution Plan -->
+          <div class="sidebar-card">
+            <div class="card-hdr">
+              <span class="card-title">3m / 5m SCALP VERDICT</span>
+              <span id="sc-verdict-badge" class="verdict-pill neutral">SCANNING</span>
+            </div>
+
+            <div class="confluence-row">
+              <div class="score-dial">
+                <span id="sc-score" class="score-num mono">--</span>
+                <span class="score-lbl">/100</span>
+              </div>
+              <ul id="sc-rationale" class="rationale-list" style="flex:1"></ul>
+            </div>
+
+            <div class="play-tabs">
+              <button id="sc-tab-a" class="play-tab active-long">Scalp A (Long)</button>
+              <button id="sc-tab-b" class="play-tab">Scalp B (Short)</button>
+            </div>
+
+            <div class="play-card-body">
+              <div class="play-row"><span class="k">Status</span><span id="sc-play-status" class="v mono">—</span></div>
+              <div class="play-row"><span class="k">Prediction Edge</span><span id="sc-play-prob" class="v mono accent-txt">—</span></div>
+              <div class="play-trigger" id="sc-play-trigger">—</div>
+              <div class="play-levels-grid">
+                <div class="lvl-box"><span class="k">Limit Entry</span><span id="sc-play-entry" class="v mono">—</span></div>
+                <div class="lvl-box"><span class="k">Protected Mark SL</span><span id="sc-play-sl" class="v mono bear-txt">—</span></div>
+                <div class="lvl-box"><span class="k">TP1 (50% + BE)</span><span id="sc-play-tp1" class="v mono bull-txt">—</span></div>
+                <div class="lvl-box"><span class="k">TP2 (Liq Magnet)</span><span id="sc-play-tp2" class="v mono bull-txt">—</span></div>
+              </div>
+              <div class="whale-liq-box">
+                <div class="whale-liq-hdr">
+                  <span>🐋 MICRO LIQ POOLS (3m/5m)</span>
+                  <span id="sc-liq-draw" class="liq-draw-pill RANGE">BALANCED</span>
+                </div>
+                <div class="whale-liq-grid mono">
+                  <div class="wl-cell short-side">
+                    <span class="k">Short Liq ↑ (BSL)</span>
+                    <span id="sc-liq-short" class="v">—</span>
+                  </div>
+                  <div class="wl-cell long-side">
+                    <span class="k">Long Liq ↓ (SSL)</span>
+                    <span id="sc-liq-long" class="v">—</span>
+                  </div>
+                </div>
+                <div class="mgmt-strip mono">
+                  <div><span class="muted">SL Guard:</span> <span id="sc-sl-guard" class="accent-txt">—</span></div>
+                  <div id="sc-mgmt-plan" class="mgmt-steps">—</div>
+                </div>
+              </div>
+              <div class="play-footer-metrics">
+                <span>Gross <strong id="sc-play-grr" class="mono">—</strong></span>
+                <span>Net R:R <strong id="sc-play-nrr" class="mono accent-txt">—</strong></span>
+                <button id="btn-sc-apply" class="mini-action-btn">Fill Sizer ↓</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. Fee-Adjusted Scalp Calculator (0.5% Default Risk) -->
+          <div class="sidebar-card">
+            <div class="card-hdr">
+              <span class="card-title">FEE-ADJUSTED SCALP SIZER</span>
+              <span id="sc-calc-side" class="side-tag bull">LONG</span>
+            </div>
+
+            <div class="calc-form-grid">
+              <label class="calc-field">
+                <span>Equity ($)</span>
+                <input type="number" id="sc-equity" value="1000" min="10" step="50" class="mono" />
+              </label>
+              <label class="calc-field">
+                <span>Scalp Risk % (Def 0.5%)</span>
+                <input type="number" id="sc-risk-pct" value="0.5" min="0.1" max="5" step="0.1" class="mono" />
+              </label>
+              <label class="calc-field">
+                <span>Entry Price</span>
+                <input type="number" id="sc-entry" value="0" step="any" class="mono" />
+              </label>
+              <label class="calc-field">
+                <span>Stop-Loss</span>
+                <input type="number" id="sc-sl" value="0" step="any" class="mono" />
+              </label>
+              <label class="calc-field">
+                <span>Target TP</span>
+                <input type="number" id="sc-tp" value="0" step="any" class="mono" />
+              </label>
+              <label class="calc-field">
+                <span>Fee Tier</span>
+                <select id="sc-fee-mode" class="calc-select mono">
+                  <option value="MAKER_TAKER" selected>Maker In / Taker Out</option>
+                  <option value="MAKER_MAKER">Maker In / Maker Out</option>
+                  <option value="TAKER_TAKER">Taker In / Taker Out</option>
+                </select>
+              </label>
+            </div>
+
+            <label class="bnb-toggle-row">
+              <input type="checkbox" id="sc-bnb-discount" />
+              <span>Apply BNB 10% Futures Fee Discount (0.018% M / 0.045% T)</span>
+            </label>
+
+            <div class="calc-results">
+              <div class="res-row"><span>Fee-Adjusted Qty</span><strong id="sc-res-qty" class="mono">—</strong></div>
+              <div class="res-row"><span>Notional (Safe Lev)</span><strong id="sc-res-notional" class="mono">—</strong></div>
+              <div class="res-row"><span>Round-Trip Fees</span><strong id="sc-res-fees" class="mono bear-txt">—</strong></div>
+              <div class="res-row"><span>Total Risk (SL + Fees)</span><strong id="sc-res-netrisk" class="mono">—</strong></div>
+              <div class="res-row"><span>Breakeven Move</span><strong id="sc-res-be" class="mono">—</strong></div>
+              <div class="res-row"><span>Net R:R (After Fees)</span><strong id="sc-res-netrr" class="mono accent-txt">—</strong></div>
+            </div>
+          </div>
+
+          <!-- 4. Stale-Trade Timer & 3-Loss Tilt Cooldown Guard -->
+          <div class="sidebar-card">
+            <div class="card-hdr">
+              <span class="card-title">STALE-TRADE &amp; 3-LOSS TILT GUARD</span>
+              <span id="sc-guard-status" class="trap-pill clear">DISCIPLINE OK</span>
+            </div>
+
+            <div id="sc-tilt-lockout" class="tilt-lockout-banner hidden">
+              <div><strong>TILT COOLDOWN ACTIVE (3 CONSECUTIVE LOSSES)</strong></div>
+              <div class="mono">Step away for <span id="sc-cooldown-timer">15:00</span> before next scalp.</div>
+              <button id="btn-sc-unlock" class="mini-action-btn" style="margin-top:4px">Reset Lock</button>
+            </div>
+
+            <div class="guard-row">
+              <div>
+                <div class="muted" style="font-size:9.5px">ACTIVE SCALP HOLD (MAX 15m)</div>
+                <div id="sc-hold-timer" class="mono" style="font-size:14px;font-weight:700">00:00</div>
+              </div>
+              <div class="guard-btns">
+                <button id="btn-sc-timer-start" class="mini-action-btn">▶ Start Timer</button>
+                <button id="btn-sc-timer-reset" class="icon-pill">Reset</button>
+              </div>
+            </div>
+
+            <div class="guard-row">
+              <div class="mono" style="font-size:10.5px">
+                Session: <span id="sc-wl-record" class="bull-txt">0W - 0L</span> | Loss Streak: <strong id="sc-streak">0/3</strong>
+              </div>
+              <div class="guard-btns">
+                <button id="btn-sc-win" class="outcome-btn win">+ Win</button>
+                <button id="btn-sc-loss" class="outcome-btn loss">- Loss</button>
+                <button id="btn-sc-scratch" class="icon-pill">0R</button>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </main>
+    </div>
+
+    <!-- TAB 3: MARKET-WIDE A+ PREDICTED TRADES & LIVE OUTCOME TRACKER -->
+    <div id="tab-predictions-view" class="tab-workspace-wrap hidden">
+      <section class="sub-strip pred-strip">
+        <div class="macro-badges">
+          <span class="strip-section-title pred-title">⚡ WALK-FORWARD SIGNAL ENGINE</span>
+          <div class="macro-chip">
+            <span class="chip-k">Active Signals</span>
+            <span id="pred-stat-active" class="chip-v badge-neutral mono">0</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">A+ Setups</span>
+            <span id="pred-stat-aplus" class="chip-v badge-bull mono">0</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">Live In-Trade</span>
+            <span id="pred-stat-intrade" class="chip-v mono accent-txt">0</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">Open PnL (R)</span>
+            <span id="pred-stat-openr" class="chip-v mono">0.00R</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">Verified Win Rate</span>
+            <span id="pred-stat-wr" class="chip-v mono bull-txt">—</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">Closed Net R</span>
+            <span id="pred-stat-cumr" class="chip-v mono">+0.00R</span>
+          </div>
+        </div>
+
+        <div class="overlay-toggles">
+          <div class="pred-filter-bar" id="pred-filter-bar">
+            <button class="pf-btn active" data-pf="ALL">All Ranked</button>
+            <button class="pf-btn" data-pf="TOP_GRADES">A+ &amp; A Only</button>
+            <button class="pf-btn" data-pf="ACTIONABLE_NOW">Enter Now / In-Trade</button>
+            <button class="pf-btn" data-pf="15m">15m Swing</button>
+            <button class="pf-btn" data-pf="5m">5m Scalp</button>
+          </div>
+          <button id="btn-pred-rescan" class="mini-action-btn">↻ Scan Market Now</button>
+        </div>
+      </section>
+
+      <main class="pred-workspace-grid">
+        <!-- LEFT 68%: Ranked High-Probability Predicted Setup Cards -->
+        <section class="pred-cards-pane">
+          <div id="pred-cards-grid" class="pred-cards-grid"></div>
+        </section>
+
+        <!-- RIGHT 32%: Self-Learning AI Model Card + Live Tick-by-Tick Trade Tracker -->
+        <aside class="pred-ledger-pane" style="gap:6px">
+          <div class="sidebar-card ml-brain-card">
+            <div class="card-hdr">
+              <span class="card-title">🧠 SELF-LEARNING AI ENGINE</span>
+              <div style="display:flex;align-items:center;gap:5px">
+                <span id="pred-ml-badge" class="trap-pill info mono">TRAINING...</span>
+                <button id="btn-pred-ml-train" class="mini-action-btn" title="Ingest latest outcomes &amp; retrain L2 Logistic + Ridge + Bayesian slices">↻ Train AI</button>
+              </div>
+            </div>
+            <div class="ml-metrics-strip mono">
+              <div><span class="k">Samples</span><strong id="pred-ml-samples" class="accent-txt">—</strong></div>
+              <div><span class="k">OOS Brier</span><strong id="pred-ml-brier" class="bull-txt">—</strong></div>
+              <div><span class="k">Top-50% WR</span><strong id="pred-ml-topwr" class="bull-txt">—</strong></div>
+              <div><span class="k">Quarantined</span><strong id="pred-ml-quar" class="bear-txt">0</strong></div>
+            </div>
+            <div id="pred-ml-features" class="ml-tags-row mono"></div>
+            <div id="pred-ml-slices" class="ml-slice-note mono muted"> Syncing historical outcomes...</div>
+          </div>
+
+          <div class="sidebar-card" style="flex:1;min-height:0;overflow:hidden;">
+            <div class="card-hdr">
+              <span class="card-title">LIVE ENTRY → TP1 (BE) → TP2 / SL TRACKER</span>
+              <span id="pred-last-scan" class="muted mono" style="font-size:10px">Auto-Scanning</span>
+            </div>
+            <div class="pred-ledger-scroll">
+              <table class="radar-table pred-ledger-table">
+                <thead>
+                  <tr>
+                    <th>Pair / TF</th>
+                    <th>Side</th>
+                    <th>State</th>
+                    <th class="num">Entry / Fill</th>
+                    <th class="num">Live / SL</th>
+                    <th class="num">R-Mult</th>
+                  </tr>
+                </thead>
+                <tbody id="pred-ledger-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </aside>
+      </main>
+    </div>
+
+    <!-- TAB 4: AUTONOMOUS MULTI-SLOT ($10/TRADE) RTX 4060 GPU SCALP BOT -->
+    <div id="tab-autobot-view" class="tab-workspace-wrap hidden">
+      <section class="sub-strip bot-strip">
+        <div class="macro-badges">
+          <span class="strip-section-title bot-title">🤖 MULTI-$10 GPU SCALP BOT</span>
+          <div class="pred-filter-bar">
+            <button id="btn-mode-paper" class="pf-btn active" data-mode="PAPER">🧪 PAPER ($10/Slot)</button>
+            <button id="btn-mode-live" class="pf-btn" data-mode="LIVE">🔴 LIVE BINANCE API</button>
+          </div>
+          <span id="bot-gpu-badge" class="chip-v badge-bull mono">⚡ GPU: Detecting...</span>
+          <span id="bot-keys-badge" class="chip-v badge-neutral mono">KEYS: PAPER</span>
+          <span id="bot-engine-badge" class="chip-v badge-neutral mono">STANDBY</span>
+        </div>
+
+        <div class="overlay-toggles">
+          <button id="btn-bot-toggle" class="bot-arm-btn">▶ Start Multi-$10 GPU Bot</button>
+          <button id="btn-bot-reset" class="icon-pill" title="Reset Multi-Slot Paper Pool">↺ Reset Pool</button>
+          <button id="btn-bot-kill" class="bot-kill-btn" title="Cancel All Orders, Market-Close All Slots & Stop Bot">🚨 FLATTEN ALL &amp; STOP</button>
+        </div>
+      </section>
+
+      <main class="pred-workspace-grid">
+        <!-- LEFT 68%: Multi-Slot KPIs + Concurrent Active $10 Slots Grid + Equity Curve & Closed Trades -->
+        <section class="bot-main-col">
+          <div class="bot-kpi-grid">
+            <div class="sidebar-card kpi-box">
+              <span class="chip-k">Live Pool Equity</span>
+              <span id="bot-kpi-equity" class="kpi-big mono accent-txt">$50.00</span>
+            </div>
+            <div class="sidebar-card kpi-box">
+              <span class="chip-k">Active $10 Slots</span>
+              <span id="bot-kpi-slots" class="kpi-big mono bull-txt">0 / 5 ($10 ea)</span>
+            </div>
+            <div class="sidebar-card kpi-box">
+              <span class="chip-k">Open + Closed PnL</span>
+              <span id="bot-kpi-pnl" class="kpi-big mono">$0.00 (0.0%)</span>
+            </div>
+            <div class="sidebar-card kpi-box">
+              <span class="chip-k">Win Rate (Closed)</span>
+              <span id="bot-kpi-wr" class="kpi-big mono">0W - 0L</span>
+            </div>
+            <div class="sidebar-card kpi-box">
+              <span class="chip-k">GPU Batch Speed</span>
+              <span id="bot-kpi-gpu-ms" class="kpi-big mono bull-txt">— ms</span>
+            </div>
+            <div class="sidebar-card kpi-box">
+              <span class="chip-k">$5-Min Universe</span>
+              <span id="bot-kpi-pairs" class="kpi-big mono">—</span>
+            </div>
+          </div>
+
+          <!-- Concurrent $10 Slots Live Positions Grid -->
+          <div class="sidebar-card" id="bot-active-pos-card">
+            <div class="card-hdr">
+              <span class="card-title">CONCURRENT ACTIVE $10 BOT TRADES (AUTO-TRAIL + TAKE-PROFIT)</span>
+              <span id="bot-pos-badge" class="trap-pill clear">0 SLOTS ACTIVE</span>
+            </div>
+            <div id="bot-pos-body" class="bot-slots-grid"></div>
+          </div>
+
+          <!-- Equity Curve + Closed Trade History -->
+          <div class="bot-bottom-split">
+            <div class="chart-card" style="flex:45;min-height:160px">
+              <div class="chart-header">
+                <span class="tf-badge primary">MULTI-$10 EQUITY CURVE</span>
+                <span class="chart-legend mono">Realized Pool Balance After Exchange Fees</span>
+              </div>
+              <div class="chart-stage" id="stage-bot-eq">
+                <div id="chart-bot-eq" class="tv-chart-box"></div>
+              </div>
+            </div>
+
+            <div class="sidebar-card" style="flex:55;min-height:160px;overflow:hidden">
+              <div class="card-hdr">
+                <span class="card-title">CLOSED MULTI-SLOT SCALPS LEDGER</span>
+              </div>
+              <div class="pred-ledger-scroll">
+                <table class="radar-table">
+                  <thead>
+                    <tr>
+                      <th>Pair</th>
+                      <th>Side</th>
+                      <th class="num">Entry → Exit</th>
+                      <th class="num">Fees</th>
+                      <th class="num">Net PnL</th>
+                      <th>Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody id="bot-history-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- RIGHT 32%: Multi-$10 Slot Config + Live Bot Decision Stream -->
+        <aside class="pred-ledger-pane" style="gap:5px">
+          <div class="sidebar-card">
+            <div class="card-hdr">
+              <span class="card-title">MULTI-$10 SLOT &amp; GPU HUNTER RULES</span>
+              <button id="btn-bot-save-cfg" class="mini-action-btn">Apply Rules</button>
+            </div>
+            <div class="calc-form-grid">
+              <label class="calc-field">
+                <span>Concurrent $10 Slots</span>
+                <input type="number" id="bot-cfg-slots" value="12" min="1" max="20" step="1" class="mono" />
+              </label>
+              <label class="calc-field">
+                <span>USD Per Trade Slot ($)</span>
+                <input type="number" id="bot-cfg-slotusd" value="10" min="5" max="500" step="5" class="mono" />
+              </label>
+              <label class="calc-field">
+                <span>Risk / $10 Slot %</span>
+                <input type="number" id="bot-cfg-risk" value="2.0" min="0.5" max="5.0" step="0.25" class="mono" />
+              </label>
+              <label class="calc-field">
+                <span>Slot Isolated Leverage</span>
+                <select id="bot-cfg-lev" class="calc-select mono">
+                  <option value="2">2x Isolated (~$18/slot)</option>
+                  <option value="3" selected>3x Isolated (~$25/slot)</option>
+                  <option value="4">4x Isolated (~$34/slot)</option>
+                </select>
+              </label>
+              <label class="calc-field">
+                <span>Min GPU / WF Grade</span>
+                <select id="bot-cfg-grade" class="calc-select mono">
+                  <option value="A+">Grade A+ Only</option>
+                  <option value="A" selected>Grade A+ &amp; A (Predicted Trades Engine)</option>
+                  <option value="B">Include Grade B</option>
+                </select>
+              </label>
+              <label class="calc-field">
+                <span>Daily Loss Stop ($)</span>
+                <input type="number" id="bot-cfg-dailyloss" value="6.00" min="0.50" max="50.0" step="0.50" class="mono" />
+              </label>
+            </div>
+            <label class="bnb-toggle-row">
+              <input type="checkbox" id="bot-cfg-bnb" />
+              <span>BNB 10% Discount • Synced to ⚡ Predicted Trades • 50% TP1 Bank + BE Runner</span>
+            </label>
+          </div>
+
+          <div class="sidebar-card ml-brain-card">
+            <div class="card-hdr">
+              <span class="card-title">🧠 BOT SELF-LEARNING &amp; QUARANTINE</span>
+              <div style="display:flex;align-items:center;gap:5px">
+                <span id="bot-ml-badge" class="trap-pill info mono">MODEL v1</span>
+                <button id="btn-bot-ml-train" class="mini-action-btn">↻ Retrain Now</button>
+              </div>
+            </div>
+            <div class="ml-metrics-strip mono">
+              <div><span class="k">Learned N</span><strong id="bot-ml-samples" class="accent-txt">—</strong></div>
+              <div><span class="k">Val Brier</span><strong id="bot-ml-brier" class="bull-txt">—</strong></div>
+              <div><span class="k">E[R] MAE</span><strong id="bot-ml-mae">—</strong></div>
+              <div><span class="k">Blocked</span><strong id="bot-ml-quar" class="bear-txt">0 coins</strong></div>
+            </div>
+            <div id="bot-ml-quar-list" class="ml-slice-note mono muted">Learning from Predicted Trades &amp; closed $10 slots...</div>
+          </div>
+
+          <div class="sidebar-card" style="flex:1;min-height:0;overflow:hidden">
+            <div class="card-hdr">
+              <span class="card-title">LIVE GPU SCANNER &amp; EXECUTION LOG</span>
+            </div>
+            <div id="bot-decision-log" class="bot-log-list mono"></div>
+          </div>
+        </aside>
+      </main>
+    </div>
+
+    <!-- TAB 5: FULL-MARKET SQUEEZES, GETTING-READY COILS & EXHAUSTED REVERSALS WORKSPACE -->
+    <div id="tab-squeezes-view" class="tab-workspace-wrap hidden">
+      <section class="sub-strip sqz-strip">
+        <div class="macro-badges">
+          <span class="strip-section-title sqz-title">🔥 522-PERP SQUEEZE &amp; EXHAUSTION RADAR</span>
+          <div class="macro-chip">
+            <span class="chip-k">Active Setups</span>
+            <span id="sqz-kpi-total" class="chip-v badge-neutral mono">0</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">🟢 Going LONG</span>
+            <span id="sqz-kpi-long" class="chip-v badge-bull mono">0</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">🔴 Going SHORT</span>
+            <span id="sqz-kpi-short" class="chip-v badge-bear mono">0</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">🚀 Firing</span>
+            <span id="sqz-kpi-firing" class="chip-v mono accent-txt">0</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">⏳ Getting Ready</span>
+            <span id="sqz-kpi-ready" class="chip-v mono" style="color:#00f5d4">0</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">🥀 Exhausted</span>
+            <span id="sqz-kpi-exhausted" class="chip-v mono" style="color:#ffb74d">0</span>
+          </div>
+        </div>
+
+        <div class="overlay-toggles">
+          <input id="sqz-tab-search" type="text" placeholder="Search coin..." class="mono sqz-search-input" />
+          <select id="sqz-tab-minvol" class="calc-select mono" style="height:28px;font-size:11.5px">
+            <option value="5000000" selected>Vol: $5M+</option>
+            <option value="10000000">Vol: $10M+</option>
+            <option value="20000000">Vol: $20M+</option>
+            <option value="50000000">Vol: $50M+</option>
+          </select>
+          <div class="pred-filter-bar" id="sqz-tab-filter-bar">
+            <button class="pf-btn active" data-sqf="ALL">All</button>
+            <button class="pf-btn" data-sqf="GOING_LONG">🟢 Going LONG</button>
+            <button class="pf-btn" data-sqf="GOING_SHORT">🔴 Going SHORT</button>
+            <button class="pf-btn" data-sqf="FIRING">🚀 Firing</button>
+            <button class="pf-btn" data-sqf="GETTING_READY">⏳ Ready</button>
+            <button class="pf-btn" data-sqf="EXHAUSTED">🥀 Exhausted</button>
+          </div>
+          <a href="/squeezes" target="_blank" rel="noopener" class="nav-external-btn" style="text-decoration:none">↗ Separate Full Page</a>
+        </div>
+      </section>
+
+      <main class="sqz-workspace-grid">
+        <section id="sqz-col-long-wrap" class="sqz-board-col">
+          <div class="sqz-col-banner long">
+            <span>🟢 GOING LONG — ACTIVE SHORT SQUEEZES, COILING SHORTS &amp; CAPITULATED BOTTOMS</span>
+          </div>
+          <div id="sqz-long-cards" class="sqz-cards-scroll"></div>
+        </section>
+
+        <section id="sqz-col-short-wrap" class="sqz-board-col">
+          <div class="sqz-col-banner short">
+            <span>🔴 GOING SHORT — LONG FLUSHES, CROWDED LONGS &amp; EXHAUSTED BLOW-OFF TOPS</span>
+          </div>
+          <div id="sqz-short-cards" class="sqz-cards-scroll"></div>
+        </section>
+      </main>
+    </div>
+
+    <!-- TAB 6: NEXT LONG & NEXT SHORT IGNITION SESSION (TAG/USDT BREAKOUT & BREAKDOWN HUNTER) -->
+    <div id="tab-movers-view" class="tab-workspace-wrap hidden">
+      <section class="sub-strip sqz-strip">
+        <div class="macro-badges">
+          <span class="strip-section-title" style="color:#2aff9e;border-color:rgba(14,203,129,0.5)">🚀 NEXT LONG &amp; SHORT IGNITION RADAR</span>
+          <div class="macro-chip">
+            <span class="chip-k">Active Movers</span>
+            <span id="mov-kpi-total" class="chip-v badge-neutral mono">0</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">🟢 Will Go LONG</span>
+            <span id="mov-kpi-long" class="chip-v badge-bull mono">0</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">🔴 Will Go SHORT</span>
+            <span id="mov-kpi-short" class="chip-v badge-bear mono">0</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">⚡ Igniting NOW</span>
+            <span id="mov-kpi-igniting" class="chip-v mono accent-txt">0</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">🔋 Stealth Coiling</span>
+            <span id="mov-kpi-coiling" class="chip-v mono" style="color:#00f5d4">0</span>
+          </div>
+        </div>
+
+        <div class="overlay-toggles">
+          <input id="mov-tab-search" type="text" placeholder="Search coin (e.g. TAG)..." class="mono sqz-search-input" />
+          <select id="mov-tab-minvol" class="calc-select mono" style="height:28px;font-size:11.5px">
+            <option value="1500000" selected>Vol: $1.5M+ (All Gems)</option>
+            <option value="5000000">Vol: $5M+</option>
+            <option value="15000000">Vol: $15M+</option>
+            <option value="50000000">Vol: $50M+</option>
+          </select>
+          <div class="pred-filter-bar" id="mov-tab-filter-bar">
+            <button class="pf-btn active" data-mf="ALL">All</button>
+            <button class="pf-btn" data-mf="IGNITING_NOW">⚡ Igniting NOW</button>
+            <button class="pf-btn" data-mf="GETTING_READY">🔋 Coiling Next</button>
+            <button class="pf-btn" data-mf="GOING_LONG">🟢 Going LONG</button>
+            <button class="pf-btn" data-mf="GOING_SHORT">🔴 Going SHORT</button>
+            <button class="pf-btn" data-mf="MICRO_SAFE">$10-Slot Safe</button>
+          </div>
+          <button id="btn-mov-rescan" class="mini-action-btn">↻ Deep Scan</button>
+          <a href="/movers" target="_blank" rel="noopener" class="nav-external-btn" style="text-decoration:none">↗ Separate Session</a>
+        </div>
+      </section>
+
+      <main class="sqz-workspace-grid">
+        <section id="mov-col-long-wrap" class="sqz-board-col">
+          <div class="sqz-col-banner long">
+            <span>🟢 COINS GOING LONG — FRESH BREAKOUT IGNITIONS (TAG/USDT TYPE) &amp; STEALTH PRE-PUMP COILS</span>
+          </div>
+          <div id="mov-long-cards" class="sqz-cards-scroll"></div>
+        </section>
+
+        <section id="mov-col-short-wrap" class="sqz-board-col">
+          <div class="sqz-col-banner short">
+            <span>🔴 COINS GOING SHORT — FRESH BREAKDOWNS, HEAVY SELLER TAPE &amp; WEAK DISTRIBUTION COILS</span>
+          </div>
+          <div id="mov-short-cards" class="sqz-cards-scroll"></div>
+        </section>
+      </main>
+    </div>
+
+    <!-- 4. BOTTOM AUTO-DISCOVERY MARKET RADAR & SQUEEZE SCANNER DRAWER -->
+    <footer id="radar-drawer">
+      <div class="drawer-toolbar">
+        <div class="drawer-tabs" id="radar-tabs">
+          <button class="r-tab active" data-filter="ALL">All Active <span id="cnt-all" class="tab-cnt">0</span></button>
+          <button class="r-tab" data-filter="GOING_LONG">🟢 Going LONG <span id="cnt-gl" class="tab-cnt">0</span></button>
+          <button class="r-tab" data-filter="GOING_SHORT">🔴 Going SHORT <span id="cnt-gs" class="tab-cnt">0</span></button>
+          <button class="r-tab" data-filter="FIRING">🚀 Firing Squeezes <span id="cnt-ss" class="tab-cnt">0</span></button>
+          <button class="r-tab" data-filter="GETTING_READY">⏳ Getting Ready <span id="cnt-rdy" class="tab-cnt">0</span></button>
+          <button class="r-tab" data-filter="EXHAUSTED">🥀 Exhausted <span id="cnt-ls" class="tab-cnt">0</span></button>
+          <button class="r-tab" data-filter="MOVERS">Movers <span id="cnt-mv" class="tab-cnt">0</span></button>
+          <button class="r-tab" data-filter="PINNED">Pinned <span id="cnt-pin" class="tab-cnt">0</span></button>
+        </div>
+
+        <div class="drawer-controls">
+          <span id="radar-telemetry" class="telemetry-pill mono">Tier 1: Connecting...</span>
+          <div class="vol-filter-group" title="Minimum 24h USDT Volume Filter">
+            <span class="vf-lbl">Min Vol:</span>
+            <button class="vf-btn" data-vol="10000000">$10M</button>
+            <button class="vf-btn active" data-vol="20000000">$20M</button>
+            <button class="vf-btn" data-vol="50000000">$50M</button>
+            <button class="vf-btn" data-vol="100000000">$100M</button>
+          </div>
+          <button id="btn-audio-toggle" class="icon-pill active" title="Toggle Web Audio Squeeze/Sweep Tones">🔊 Audio</button>
+          <button id="btn-notif-toggle" class="icon-pill" title="Enable Desktop Notifications">🔔 Alerts</button>
+          <button id="btn-drawer-collapse" class="icon-pill" title="Collapse / Expand Scanner Drawer">▾</button>
+        </div>
+      </div>
+
+      <div class="drawer-table-wrap" id="drawer-table-wrap">
+        <table class="radar-table">
+          <thead>
+            <tr>
+              <th style="width:32px">★</th>
+              <th>Symbol</th>
+              <th>Source</th>
+              <th class="num">Last Price</th>
+              <th class="num">24h %</th>
+              <th class="num">15m %</th>
+              <th class="num">24h Vol</th>
+              <th class="num">Funding (Int)</th>
+              <th class="num">Basis %</th>
+              <th>Live Liquidations (15m)</th>
+              <th>Squeeze Phase &amp; Direction</th>
+              <th>4H/1D Silent Context</th>
+              <th>Live Anomaly Signals</th>
+            </tr>
+          </thead>
+          <tbody id="radar-tbody"></tbody>
+        </table>
+      </div>
+    </footer>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="/js/charts.js"></script>
+  <script src="/js/risk_calc.js"></script>
+  <script src="/js/scalp_tab.js"></script>
+  <script src="/js/predictions_tab.js"></script>
+  <script src="/js/movers_tab.js"></script>
+  <script src="/js/squeezes_tab.js"></script>
+  <script src="/js/autobot_tab.js"></script>
+  <script src="/js/radar_drawer.js"></script>
+  <script src="/js/app.js"></script>
+</body>
+</html>

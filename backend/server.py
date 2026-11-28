@@ -1,0 +1,860 @@
+"""aiohttp HTTP & WebSocket Cockpit Server for PerpPulse 15M/1H Terminal."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sys
+import time
+from typing import Any, Dict, List, Optional, Set
+
+from aiohttp import WSMsgType, web
+
+from backend import config
+from backend.ai_synthesis import generate_ai_tactical_synthesis
+from backend.analyzer import (
+    analyze_silent_macro,
+    analyze_timeframe,
+    calculate_position_size,
+    evaluate_derivatives_traps,
+    generate_master_verdict,
+)
+from backend.binance_client import ActiveExecutionStream, BinanceFuturesClient
+from backend.market_radar import MarketRadar, evaluate_squeeze_lifecycle
+from backend.mover_radar import MarketDirectionalMoverEngine
+from backend.scalp_engine import (
+    OnDemandScalpStreamManager,
+    analyze_scalp_timeframe,
+    analyze_silent_scalp_guardrails,
+    calculate_fee_adjusted_scalp_size,
+    compute_cvd_from_klines,
+    evaluate_orderbook_and_spread,
+    generate_scalp_verdict,
+)
+from backend.signal_predictor import MarketSignalPredictor
+from backend.auto_trader import MicroAutoScalpBot
+from backend.online_learner import get_online_learner
+from backend.spot_engine import BinanceSpotEngine, calculate_spot_allocation
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("perppulse.server")
+
+
+class PerpPulseHub:
+    """Coordinates Binance data streams, silent 4H/1D macro scanner, radar, and browser clients."""
+
+    def __init__(self) -> None:
+        self.binance = BinanceFuturesClient()
+        self.learner = get_online_learner()
+        self.radar = MarketRadar(self.binance, on_alert=self._broadcast_radar_alert)
+        self.movers = MarketDirectionalMoverEngine(self.binance, self.radar, on_update=self._broadcast)
+        self.exec_stream = ActiveExecutionStream(self.binance, on_event=self._on_exec_stream_event)
+        self.scalp_stream = OnDemandScalpStreamManager(self.binance, on_scalp_event=self._on_scalp_stream_event)
+        self.predictor = MarketSignalPredictor(self.binance, self.radar, on_signal_event=self._broadcast)
+        self.predictor.mover_engine = self.movers
+        self.autobot = MicroAutoScalpBot(
+            self.binance, self.radar, self.predictor, on_bot_update=self._broadcast
+        )
+        self.spot = BinanceSpotEngine(self.radar)
+
+        self.active_symbol: str = "BTCUSDT"
+        self.ws_clients: Set[web.WebSocketResponse] = set()
+        self.ws_client_tabs: Dict[web.WebSocketResponse, str] = {}
+
+        # Cached execution state for the currently active symbol
+        self._active_snapshot: Dict[str, Any] = {}
+        self._active_scalp_snapshot: Dict[str, Any] = {}
+        self._btc_1h_cache: Tuple[float, List[float]] = (0.0, [])
+        self._radar_push_task: Optional[asyncio.Task] = None
+        self._active_refresh_task: Optional[asyncio.Task] = None
+        self._stop_evt = asyncio.Event()
+
+    async def startup(self, app: web.Application) -> None:
+        self._stop_evt.clear()
+        await self.binance.get_exchange_info()
+        await self.binance.get_funding_info()
+        await self.radar.start()
+        await self.movers.start()
+        await self.exec_stream.start(self.active_symbol)
+        await self.predictor.start()
+        await self.autobot.start_background_loop()
+        # Warm initial BTCUSDT snapshot in background so server binds immediately
+        asyncio.create_task(self.build_symbol_snapshot(self.active_symbol))
+        self._radar_push_task = asyncio.create_task(self._radar_broadcast_loop(), name="radar-ui-push")
+        self._active_refresh_task = asyncio.create_task(self._active_periodic_refresh(), name="active-refresh")
+
+    async def cleanup(self, app: web.Application) -> None:
+        self._stop_evt.set()
+        for task in (self._radar_push_task, self._active_refresh_task):
+            if task and not task.done():
+                task.cancel()
+        await self.autobot.shutdown()
+        await self.predictor.stop()
+        await self.movers.stop()
+        await self.scalp_stream.deactivate()
+        await self.exec_stream.stop()
+        await self.radar.stop()
+        for ws in list(self.ws_clients):
+            await ws.close()
+        await self.spot.close()
+        await self.binance.close()
+
+    async def _get_btc_1h_closes(self) -> List[float]:
+        now = time.time()
+        if self._btc_1h_cache[1] and (now - self._btc_1h_cache[0]) < 60.0:
+            return self._btc_1h_cache[1]
+        k1h = await self.binance.get_klines("BTCUSDT", "1h", limit=40)
+        closes = [float(c["close"]) for c in k1h]
+        self._btc_1h_cache = (now, closes)
+        return closes
+
+    async def build_symbol_snapshot(self, symbol: str, force_macro: bool = False) -> Dict[str, Any]:
+        """Build complete 15m/1H Execution + Silent 4H/1D Macro + Verdict package (zero 4H/1D raw candles)."""
+        sym = symbol.upper()
+        meta_map = await self.binance.get_exchange_info()
+        if sym not in meta_map:
+            raise ValueError(f"Unsupported or non-trading USDT perpetual symbol: {sym}")
+
+        meta = meta_map[sym]
+        k15_task = self.binance.get_klines(sym, "15m", limit=220)
+        k1h_task = self.binance.get_klines(sym, "1h", limit=200)
+        macro_task = self.binance.get_macro_klines_cached(sym, force=force_macro)
+        prem_task = self.binance.get_premium_index(sym)
+        t24_task = self.binance.get_ticker_24h(sym)
+        deriv_task = self.binance.get_derivatives_positioning(sym)
+        btc_task = self._get_btc_1h_closes()
+
+        k15, k1h, (k4h, k1d), prem, t24, deriv, btc_closes = await asyncio.gather(
+            k15_task, k1h_task, macro_task, prem_task, t24_task, deriv_task, btc_task
+        )
+
+        tf_15m = analyze_timeframe(k15, "15m")
+        tf_1h = analyze_timeframe(k1h, "1h")
+        current_price = float(
+            t24.get("last_price")
+            or (k15[-1]["close"] if k15 else 0.0)
+            or prem.get("mark_price", 0.0)
+        )
+
+        coin_1h_closes = [float(c["close"]) for c in k1h]
+        macro = analyze_silent_macro(
+            klines_4h=k4h,
+            klines_1d=k1d,
+            current_price=current_price,
+            coin_1h_closes=coin_1h_closes,
+            btc_1h_closes=btc_closes if sym != "BTCUSDT" else None,
+        )
+
+        price_change_1h = float(tf_1h.get("summary", {}).get("bar_change_pct", 0.0) or 0.0)
+        traps = evaluate_derivatives_traps(
+            mark_price=float(prem.get("mark_price", current_price)),
+            index_price=float(prem.get("index_price", current_price)),
+            funding_rate_pct=float(prem.get("funding_rate_pct", 0.0)),
+            next_funding_ms=int(prem.get("next_funding_ms", 0)),
+            oi_delta_1h_pct=float(deriv.get("oi_delta_1h_pct", 0.0)),
+            price_change_1h_pct=price_change_1h,
+            stretch_4h_ma25_pct=float(macro["stretch_4h_ma25_pct"]),
+            stretch_4h_ma99_pct=float(macro["stretch_4h_ma99_pct"]),
+        )
+
+        radar_st = self.radar.market_state.get(sym, {})
+        s15_sum = tf_15m.get("summary", {})
+        sq_input = {
+            **radar_st,
+            "last_price": current_price,
+            "high_24h": float(t24.get("high_24h", radar_st.get("high_24h", 0.0))),
+            "low_24h": float(t24.get("low_24h", radar_st.get("low_24h", 0.0))),
+            "change_24h_pct": float(t24.get("change_24h_pct", radar_st.get("change_24h_pct", 0.0))),
+            "quote_volume_24h": float(t24.get("quote_volume_24h", radar_st.get("quote_volume_24h", 0.0))),
+            "change_15m_pct": float(s15_sum.get("bar_change_pct", radar_st.get("change_15m_pct", 0.0))),
+            "rvol_15m": float(s15_sum.get("effective_rvol", s15_sum.get("rvol", 1.0)) or 1.0),
+            "rsi_15m": float(s15_sum.get("rsi14", 50.0) or 50.0),
+            "stretch_4h_ma25_pct": float(macro["stretch_4h_ma25_pct"]),
+            "funding_rate_pct": float(prem.get("funding_rate_pct", 0.0)),
+            "basis_pct": float(traps["basis_pct"]),
+            "oi_delta_1h_pct": float(deriv.get("oi_delta_1h_pct", 0.0)),
+        }
+        squeeze_intel = evaluate_squeeze_lifecycle(sq_input, min_volume_usdt=self.radar.min_volume_usdt)
+
+        verdict = generate_master_verdict(
+            symbol=sym,
+            tf_15m=tf_15m,
+            tf_1h=tf_1h,
+            macro=macro,
+            traps=traps,
+            deriv=deriv,
+            funding_rate_pct=float(prem.get("funding_rate_pct", 0.0)),
+            tick_size=float(meta.get("tickSize", 0.01)),
+            squeeze_intel=squeeze_intel,
+        )
+
+        snapshot = {
+            "symbol": sym,
+            "timestamp_ms": int(time.time() * 1000),
+            "meta": meta,
+            "pinned": sym in self.radar.pinned_symbols,
+            "squeeze_intel": squeeze_intel,
+            "ticker": {
+                "last_price": current_price,
+                "change_24h_pct": float(t24.get("change_24h_pct", radar_st.get("change_24h_pct", 0.0))),
+                "quote_volume_24h": float(t24.get("quote_volume_24h", radar_st.get("quote_volume_24h", 0.0))),
+                "high_24h": float(t24.get("high_24h", 0.0)),
+                "low_24h": float(t24.get("low_24h", 0.0)),
+                "mark_price": float(prem.get("mark_price", current_price)),
+                "index_price": float(prem.get("index_price", current_price)),
+                "basis_pct": float(traps["basis_pct"]),
+                "funding_rate_pct": float(prem.get("funding_rate_pct", 0.0)),
+                "funding_interval_hours": int(prem.get("funding_interval_hours", 8)),
+                "next_funding_ms": int(prem.get("next_funding_ms", 0)),
+                "short_liq_15m_usd": float(radar_st.get("short_liq_15m_usd", 0.0)),
+                "long_liq_15m_usd": float(radar_st.get("long_liq_15m_usd", 0.0)),
+            },
+            "derivatives": deriv,
+            "traps": traps,
+            "macro": macro,  # Compact badges & nearest 4H/1D zones ONLY
+            "tf_15m": tf_15m,
+            "tf_1h": tf_1h,
+            "verdict": verdict,
+            "ai_enabled": bool(config.GEMINI_API_KEY),
+        }
+
+        if sym == self.active_symbol:
+            self._active_snapshot = snapshot
+        return snapshot
+
+    def is_scalp_tab_active(self) -> bool:
+        return any(tab == "scalp" for tab in self.ws_client_tabs.values())
+
+    async def sync_scalp_stream_state(self) -> None:
+        if self.is_scalp_tab_active():
+            await self.scalp_stream.activate(self.active_symbol)
+        else:
+            await self.scalp_stream.deactivate()
+
+    async def build_scalp_snapshot(self, symbol: str) -> Dict[str, Any]:
+        """Build complete Tab 2 (3m/5m + CVD + Silent 15m/1H/4H Guardrails + Top-10 OBI/Spread) package."""
+        sym = symbol.upper()
+        meta_map = await self.binance.get_exchange_info()
+        if sym not in meta_map:
+            raise ValueError(f"Unsupported or non-trading USDT perpetual symbol: {sym}")
+
+        meta = meta_map[sym]
+        k3m_task = self.binance.get_klines(sym, "3m", limit=180)
+        k5m_task = self.binance.get_klines(sym, "5m", limit=160)
+        k15m_task = self.binance.get_klines(sym, "15m", limit=120)
+        k1h_task = self.binance.get_klines(sym, "1h", limit=100)
+        macro_task = self.binance.get_macro_klines_cached(sym)
+        ob_task = self.binance.get_orderbook_snapshot(sym, limit=10)
+
+        k3m, k5m, k15m, k1h, (k4h, _), ob_raw = await asyncio.gather(
+            k3m_task, k5m_task, k15m_task, k1h_task, macro_task, ob_task
+        )
+
+        tf_3m = analyze_scalp_timeframe(k3m, "3m")
+        tf_5m = analyze_scalp_timeframe(k5m, "5m")
+        cvd_series, cvd_meta = compute_cvd_from_klines(k3m)
+        self.scalp_stream.seed_cvd_baseline(cvd_series)
+
+        # Seed initial order book into stream manager if live stream hasn't populated yet
+        if self.scalp_stream.symbol != sym or not self.scalp_stream.bids_10:
+            self.scalp_stream.best_bid = ob_raw["best_bid"]
+            self.scalp_stream.best_ask = ob_raw["best_ask"]
+            self.scalp_stream.bids_10 = ob_raw["bids"]
+            self.scalp_stream.asks_10 = ob_raw["asks"]
+
+        ob_metrics = evaluate_orderbook_and_spread(
+            best_bid=self.scalp_stream.best_bid or ob_raw["best_bid"],
+            best_ask=self.scalp_stream.best_ask or ob_raw["best_ask"],
+            bids=self.scalp_stream.bids_10 or ob_raw["bids"],
+            asks=self.scalp_stream.asks_10 or ob_raw["asks"],
+        )
+
+        current_price = float(k3m[-1]["close"] if k3m else (ob_metrics["best_bid"] or 0.0))
+        guardrails = analyze_silent_scalp_guardrails(k15m, k1h, k4h, current_price)
+        radar_st = self.radar.market_state.get(sym, {})
+        verdict = generate_scalp_verdict(
+            symbol=sym,
+            tf_3m=tf_3m,
+            tf_5m=tf_5m,
+            cvd_meta=cvd_meta,
+            guardrails=guardrails,
+            ob_metrics=ob_metrics,
+            tick_size=float(meta.get("tickSize", 0.01)),
+            funding_rate_pct=float(radar_st.get("funding_rate_pct", 0.0) or 0.0),
+        )
+
+        scalp_snap = {
+            "symbol": sym,
+            "timestamp_ms": int(time.time() * 1000),
+            "meta": meta,
+            "tf_3m": tf_3m,
+            "tf_5m": tf_5m,
+            "cvd": {
+                "series": cvd_series,
+                "meta": cvd_meta,
+            },
+            "guardrails": guardrails,  # Silent 15m/1H/4H badges & nearest zones ONLY
+            "orderbook": ob_metrics,
+            "verdict": verdict,
+        }
+        if sym == self.active_symbol:
+            self._active_scalp_snapshot = scalp_snap
+        return scalp_snap
+
+    async def _on_scalp_stream_event(self, event_type: str, data: Dict[str, Any]) -> None:
+        if not self.is_scalp_tab_active() or data.get("symbol") != self.active_symbol:
+            return
+        await self._broadcast_to_tab("scalp", {"type": event_type, "data": data})
+        if event_type == "scalp_kline" and data.get("candle", {}).get("is_closed"):
+            asyncio.create_task(self._refresh_and_push_scalp())
+
+    async def _refresh_and_push_scalp(self) -> None:
+        try:
+            if self.is_scalp_tab_active():
+                s_snap = await self.build_scalp_snapshot(self.active_symbol)
+                await self._broadcast_to_tab("scalp", {"type": "scalp_snapshot", "data": s_snap})
+        except Exception as exc:
+            logger.debug("Scalp refresh failed: %s", exc)
+
+    async def switch_active_symbol(self, symbol: str) -> Dict[str, Any]:
+        sym = symbol.upper()
+        self.active_symbol = sym
+        await self.exec_stream.switch_symbol(sym)
+        snap = await self.build_symbol_snapshot(sym)
+        await self._broadcast({"type": "snapshot", "data": snap})
+        if self.is_scalp_tab_active():
+            await self.scalp_stream.activate(sym)
+            s_snap = await self.build_scalp_snapshot(sym)
+            await self._broadcast_to_tab("scalp", {"type": "scalp_snapshot", "data": s_snap})
+        return snap
+
+    async def _on_exec_stream_event(self, event_type: str, data: Dict[str, Any]) -> None:
+        if data.get("symbol") != self.active_symbol:
+            return
+        if event_type == "kline":
+            interval = data["interval"]
+            candle = data["candle"]
+            # Update cached candle array & trigger full structure recompute when a bar closes
+            snap = self._active_snapshot
+            if snap and snap.get("symbol") == self.active_symbol:
+                tf_key = "tf_15m" if interval == "15m" else "tf_1h"
+                candles = snap.get(tf_key, {}).get("candles", [])
+                if candles:
+                    if candles[-1]["time"] == candle["time"]:
+                        candles[-1] = candle
+                    elif candle["time"] > candles[-1]["time"]:
+                        candles.append(candle)
+                snap["ticker"]["last_price"] = candle["close"]
+            await self._broadcast({"type": "kline_tick", "data": data})
+            if candle.get("is_closed"):
+                asyncio.create_task(self._refresh_and_push_active())
+
+        elif event_type == "mark_price":
+            snap = self._active_snapshot
+            traps_payload = None
+            if snap and snap.get("symbol") == self.active_symbol:
+                snap["ticker"]["mark_price"] = data["mark_price"]
+                snap["ticker"]["index_price"] = data["index_price"]
+                snap["ticker"]["basis_pct"] = round(data["basis_pct"], 4)
+                snap["ticker"]["funding_rate_pct"] = round(data["funding_rate_pct"], 4)
+                snap["ticker"]["next_funding_ms"] = data["next_funding_ms"]
+                snap["ticker"]["funding_interval_hours"] = data["funding_interval_hours"]
+                traps_payload = evaluate_derivatives_traps(
+                    mark_price=data["mark_price"],
+                    index_price=data["index_price"],
+                    funding_rate_pct=data["funding_rate_pct"],
+                    next_funding_ms=data["next_funding_ms"],
+                    oi_delta_1h_pct=float(snap.get("derivatives", {}).get("oi_delta_1h_pct", 0.0)),
+                    price_change_1h_pct=float(snap.get("tf_1h", {}).get("summary", {}).get("bar_change_pct", 0.0)),
+                    stretch_4h_ma25_pct=float(snap.get("macro", {}).get("stretch_4h_ma25_pct", 0.0)),
+                    stretch_4h_ma99_pct=float(snap.get("macro", {}).get("stretch_4h_ma99_pct", 0.0)),
+                )
+                snap["traps"] = traps_payload
+            await self._broadcast(
+                {
+                    "type": "mark_tick",
+                    "data": {
+                        **data,
+                        "traps": traps_payload,
+                    },
+                }
+            )
+
+    async def _refresh_and_push_active(self) -> None:
+        try:
+            snap = await self.build_symbol_snapshot(self.active_symbol)
+            await self._broadcast({"type": "snapshot", "data": snap})
+        except Exception as exc:
+            logger.debug("Active refresh failed: %s", exc)
+
+    async def _active_periodic_refresh(self) -> None:
+        """Refresh active symbol structure, OI, and 4H/1D silent zones every 30s."""
+        while not self._stop_evt.is_set():
+            await asyncio.sleep(30.0)
+            if self.ws_clients:
+                await self._refresh_and_push_active()
+
+    async def _radar_broadcast_loop(self) -> None:
+        while not self._stop_evt.is_set():
+            await asyncio.sleep(2.0)
+            if self.ws_clients:
+                await self._broadcast({"type": "radar_update", "data": self.radar.get_drawer_snapshot()})
+                await self._broadcast({"type": "squeezes_update", "data": self.radar.get_squeeze_page_snapshot()})
+                await self._broadcast({"type": "movers_update", "data": self.movers.get_session_snapshot()})
+                if self.autobot.is_running or self.autobot.open_trades:
+                    await self._broadcast({"type": "autobot_update", "data": self.autobot.get_status_payload()})
+
+    async def _broadcast_radar_alert(self, alert: Dict[str, Any]) -> None:
+        await self._broadcast({"type": "radar_alert", "data": alert})
+
+    async def _broadcast_to_tab(self, tab_name: str, message: Dict[str, Any]) -> None:
+        targets = [ws for ws, t in list(self.ws_client_tabs.items()) if t == tab_name]
+        if not targets:
+            return
+        raw = json.dumps(message)
+        for ws in targets:
+            try:
+                await ws.send_str(raw)
+            except Exception:
+                self.ws_clients.discard(ws)
+                self.ws_client_tabs.pop(ws, None)
+
+    async def _broadcast(self, message: Dict[str, Any]) -> None:
+        if not self.ws_clients:
+            return
+        raw = json.dumps(message)
+        stale: List[web.WebSocketResponse] = []
+        for ws in list(self.ws_clients):
+            try:
+                await ws.send_str(raw)
+            except Exception:
+                stale.append(ws)
+        for ws in stale:
+            self.ws_clients.discard(ws)
+
+
+def create_app() -> web.Application:
+    app = web.Application()
+    hub = PerpPulseHub()
+    app["hub"] = hub
+    app.on_startup.append(hub.startup)
+    app.on_cleanup.append(hub.cleanup)
+
+    async def handle_index(request: web.Request) -> web.StreamResponse:
+        return web.FileResponse(config.FRONTEND_DIR / "index.html")
+
+    async def handle_squeezes_page(request: web.Request) -> web.StreamResponse:
+        return web.FileResponse(config.FRONTEND_DIR / "squeezes.html")
+
+    async def handle_squeezes_api(request: web.Request) -> web.Response:
+        mv = request.query.get("min_vol")
+        min_vol = float(mv) if mv else None
+        return web.json_response(hub.radar.get_squeeze_page_snapshot(min_vol_override=min_vol))
+
+    async def handle_movers_page(request: web.Request) -> web.StreamResponse:
+        return web.FileResponse(config.FRONTEND_DIR / "movers.html")
+
+    async def handle_movers_api(request: web.Request) -> web.Response:
+        mv = float(request.query.get("min_vol", "1500000") or 1_500_000.0)
+        return web.json_response(hub.movers.get_session_snapshot(min_vol_usdt=mv))
+
+    async def handle_movers_scan(request: web.Request) -> web.Response:
+        mv = float(request.query.get("min_vol", "1500000") or 1_500_000.0)
+        await hub.movers.refresh_top_candidates_once(max_fetch=24)
+        return web.json_response(hub.movers.get_session_snapshot(min_vol_usdt=mv))
+
+    async def handle_spot_page(request: web.Request) -> web.StreamResponse:
+        return web.FileResponse(config.FRONTEND_DIR / "spot.html")
+
+    async def handle_spot_overview(request: web.Request) -> web.Response:
+        mv = float(request.query.get("min_vol", "5000000") or 5_000_000.0)
+        try:
+            data = await hub.spot.get_spot_market_overview(min_vol_usdt=mv)
+            return web.json_response(data)
+        except Exception as exc:
+            logger.exception("Spot overview error")
+            return web.json_response({"error": str(exc)}, status=502)
+
+    async def handle_spot_snapshot(request: web.Request) -> web.Response:
+        sym = str(request.query.get("symbol", "BTCUSDT")).upper()
+        try:
+            snap = await hub.spot.build_spot_symbol_snapshot(sym)
+            return web.json_response(snap)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            logger.exception("Spot snapshot error for %s", sym)
+            return web.json_response({"error": str(exc)}, status=502)
+
+    async def handle_spot_calc(request: web.Request) -> web.Response:
+        body = await request.json()
+        sym = str(body.get("symbol", "BTCUSDT")).upper()
+        meta = hub.spot.spot_meta.get(sym, {})
+        res = calculate_spot_allocation(
+            portfolio_usdt=float(body.get("portfolio_usdt", 1000.0)),
+            allocation_pct=float(body.get("allocation_pct", 15.0)),
+            entry_price=float(body.get("entry_price", 0.0)),
+            stop_loss=float(body.get("stop_loss", 0.0)),
+            tp1=float(body.get("tp1", 0.0)),
+            tp2=float(body.get("tp2", 0.0)),
+            bnb_discount=bool(body.get("bnb_discount", True)),
+            step_size=float(body.get("step_size", meta.get("stepSize", 0.0001))),
+        )
+        return web.json_response(res)
+
+    async def handle_spot_paper_buy(request: web.Request) -> web.Response:
+        body = await request.json()
+        try:
+            res = await hub.spot.buy_spot_paper(
+                symbol=str(body.get("symbol", "")),
+                usdt_amount=float(body.get("usdt_amount", 100.0)),
+                bnb_discount=bool(body.get("bnb_discount", True)),
+                tp1=float(body.get("tp1", 0.0) or 0.0),
+                tp2=float(body.get("tp2", 0.0) or 0.0),
+                stop_loss=float(body.get("stop_loss", 0.0) or 0.0),
+            )
+            return web.json_response(res)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=502)
+
+    async def handle_spot_paper_sell(request: web.Request) -> web.Response:
+        body = await request.json()
+        try:
+            res = await hub.spot.sell_spot_paper(
+                symbol=str(body.get("symbol", "")),
+                sell_pct=float(body.get("sell_pct", 100.0)),
+                bnb_discount=bool(body.get("bnb_discount", True)),
+            )
+            return web.json_response(res)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=502)
+
+    async def handle_spot_paper_reset(request: web.Request) -> web.Response:
+        body = await request.json() if request.can_read_body else {}
+        res = await hub.spot.reset_spot_paper(float(body.get("starting_cash", 1000.0) or 1000.0))
+        return web.json_response(res)
+
+    async def handle_health(request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "status": "ok",
+                "active_symbol": hub.active_symbol,
+                "used_weight_1m": hub.binance.used_weight_1m,
+                "ai_enabled": bool(config.GEMINI_API_KEY),
+                "radar": {
+                    "whitelisted_usdt_perps": len(hub.radar.valid_symbols),
+                    "tracked_market_symbols": len(hub.radar.market_state),
+                    "active_roster_count": len(hub.radar.active_roster),
+                    "subscribed_15m_count": len(hub.radar.subscribed_15m),
+                    "frame_counts": hub.radar.frame_counts,
+                    "tier1_url": hub.radar.tier1_connected_url,
+                    "tier2_url": hub.radar.tier2_connected_url,
+                },
+                "scalp": {
+                    "is_running": hub.scalp_stream.is_running,
+                    "symbol": hub.scalp_stream.symbol,
+                    "active_scalp_clients": sum(1 for t in hub.ws_client_tabs.values() if t == "scalp"),
+                    "market_url": hub.scalp_stream.market_url,
+                    "public_url": hub.scalp_stream.public_url,
+                    "frame_counts": hub.scalp_stream.frame_counts,
+                },
+                "predictions": hub.predictor.get_dashboard_payload()["stats"],
+                "ml_model": {
+                    "model_version": hub.learner.model_version,
+                    "total_samples": len(hub.learner.samples_by_id),
+                    "promoted_linear": hub.learner.promoted_linear,
+                    "quarantined_symbols_count": len(hub.learner.quarantined_symbols),
+                },
+            }
+        )
+
+    async def handle_symbols(request: web.Request) -> web.Response:
+        meta = await hub.binance.get_exchange_info()
+        symbols_sorted = sorted(meta.values(), key=lambda x: x["symbol"])
+        return web.json_response(
+            {
+                "pinned": hub.radar.pinned_symbols,
+                "symbols": symbols_sorted,
+            }
+        )
+
+    async def handle_snapshot(request: web.Request) -> web.Response:
+        sym = request.query.get("symbol", hub.active_symbol).upper()
+        switch = request.query.get("switch", "true").lower() != "false"
+        try:
+            if switch:
+                snap = await hub.switch_active_symbol(sym)
+            else:
+                snap = await hub.build_symbol_snapshot(sym)
+            return web.json_response(snap)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            logger.exception("Snapshot error for %s", sym)
+            return web.json_response({"error": str(exc)}, status=502)
+
+    async def handle_radar(request: web.Request) -> web.Response:
+        return web.json_response(hub.radar.get_drawer_snapshot())
+
+    async def handle_pin(request: web.Request) -> web.Response:
+        body = await request.json()
+        sym = str(body.get("symbol", "")).upper()
+        if not sym:
+            return web.json_response({"error": "Missing symbol"}, status=400)
+        pinned_arg = body.get("pinned")
+        now_pinned = hub.radar.set_pinned(sym, pinned=pinned_arg)
+        return web.json_response(
+            {
+                "symbol": sym,
+                "pinned": now_pinned,
+                "pinned_symbols": hub.radar.pinned_symbols,
+                "radar": hub.radar.get_drawer_snapshot(),
+            }
+        )
+
+    async def handle_radar_settings(request: web.Request) -> web.Response:
+        body = await request.json()
+        if "min_volume_usdt" in body:
+            hub.radar.set_min_volume(float(body["min_volume_usdt"]))
+        return web.json_response(hub.radar.get_drawer_snapshot())
+
+    async def handle_risk_calc(request: web.Request) -> web.Response:
+        body = await request.json()
+        sym = str(body.get("symbol", hub.active_symbol)).upper()
+        meta = hub.binance.symbols_meta.get(sym, {})
+        snap = hub._active_snapshot if hub._active_snapshot.get("symbol") == sym else {}
+        res = calculate_position_size(
+            account_balance=float(body.get("account_balance", 1000.0)),
+            risk_pct=float(body.get("risk_pct", config.DEFAULT_RISK_PCT)),
+            entry_price=float(body.get("entry_price", 0.0)),
+            stop_loss=float(body.get("stop_loss", 0.0)),
+            step_size=float(body.get("step_size", meta.get("stepSize", 0.001))),
+            atr_15m_pct=float(snap.get("tf_15m", {}).get("summary", {}).get("atr_pct", 1.0)),
+            funding_rate_pct=float(snap.get("ticker", {}).get("funding_rate_pct", 0.01)),
+            funding_interval_hours=int(snap.get("ticker", {}).get("funding_interval_hours", 8)),
+            trap_codes=snap.get("traps", {}).get("flag_codes", []),
+            leverage_override=body.get("leverage"),
+        )
+        return web.json_response(res)
+
+    async def handle_ai_synthesis(request: web.Request) -> web.Response:
+        body = await request.json() if request.can_read_body else {}
+        sym = str(body.get("symbol", hub.active_symbol)).upper()
+        snap = hub._active_snapshot if hub._active_snapshot.get("symbol") == sym else await hub.build_symbol_snapshot(sym, force_macro=False)
+        compact_payload = {
+            "symbol": snap["symbol"],
+            "ticker": snap["ticker"],
+            "derivatives": snap["derivatives"],
+            "traps": snap["traps"],
+            "macro": snap["macro"],
+            "tf_15m_summary": snap["tf_15m"]["summary"],
+            "tf_15m_structure": {
+                "sweeps": snap["tf_15m"]["structure"]["sweeps"][-3:],
+                "bos_choch": snap["tf_15m"]["structure"]["bos_choch"][-3:],
+                "fvgs": snap["tf_15m"]["structure"]["fvgs"][-3:],
+                "rsi_divergence": snap["tf_15m"]["structure"]["rsi_divergence"],
+                "liquidity_map": snap["tf_15m"]["structure"].get("liquidity_map", {}),
+            },
+            "tf_1h_summary": snap["tf_1h"]["summary"],
+            "verdict": snap["verdict"],
+        }
+        result = await generate_ai_tactical_synthesis(compact_payload)
+        return web.json_response(result)
+
+    async def handle_scalp_snapshot(request: web.Request) -> web.Response:
+        sym = request.query.get("symbol", hub.active_symbol).upper()
+        try:
+            s_snap = await hub.build_scalp_snapshot(sym)
+            return web.json_response(s_snap)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            logger.exception("Scalp snapshot error for %s", sym)
+            return web.json_response({"error": str(exc)}, status=502)
+
+    async def handle_scalp_calc(request: web.Request) -> web.Response:
+        body = await request.json()
+        sym = str(body.get("symbol", hub.active_symbol)).upper()
+        meta = hub.binance.symbols_meta.get(sym, {})
+        res = calculate_fee_adjusted_scalp_size(
+            account_balance=float(body.get("account_balance", 1000.0)),
+            risk_pct=float(body.get("risk_pct", config.SCALP_DEFAULT_RISK_PCT)),
+            entry_price=float(body.get("entry_price", 0.0)),
+            stop_loss=float(body.get("stop_loss", 0.0)),
+            take_profit=float(body.get("take_profit", 0.0)),
+            entry_mode=str(body.get("entry_mode", "MAKER")),
+            exit_mode=str(body.get("exit_mode", "TAKER")),
+            bnb_discount=bool(body.get("bnb_discount", False)),
+            step_size=float(body.get("step_size", meta.get("stepSize", 0.001))),
+        )
+        return web.json_response(res)
+
+    async def handle_predictions(request: web.Request) -> web.Response:
+        return web.json_response(hub.predictor.get_dashboard_payload())
+
+    async def handle_predictions_scan(request: web.Request) -> web.Response:
+        payload = await hub.predictor.scan_market_once(max_symbols=16)
+        return web.json_response(payload)
+
+    async def handle_ml_status(request: web.Request) -> web.Response:
+        return web.json_response(hub.learner.get_status_payload())
+
+    async def handle_ml_train(request: web.Request) -> web.Response:
+        hub.predictor._save_persisted()
+        hub.autobot._save_state()
+        status = hub.learner.bootstrap_from_disk_files()
+        status = hub.learner.train_and_validate()
+        pred_payload = hub.predictor.get_dashboard_payload()
+        bot_payload = hub.autobot.get_status_payload()
+        await hub._broadcast({"type": "predictions_update", "data": pred_payload})
+        await hub._broadcast({"type": "autobot_update", "data": bot_payload})
+        return web.json_response(
+            {
+                "ml_model": status,
+                "predictions": pred_payload,
+                "autobot": bot_payload,
+            }
+        )
+
+    async def handle_autobot_status(request: web.Request) -> web.Response:
+        return web.json_response(hub.autobot.get_status_payload())
+
+    async def handle_autobot_toggle(request: web.Request) -> web.Response:
+        body = await request.json()
+        try:
+            res = await hub.autobot.set_running(
+                enabled=bool(body.get("enabled", False)),
+                mode=body.get("mode"),
+            )
+            return web.json_response(res)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=502)
+
+    async def handle_autobot_settings(request: web.Request) -> web.Response:
+        body = await request.json()
+        return web.json_response(hub.autobot.update_settings(body))
+
+    async def handle_autobot_kill(request: web.Request) -> web.Response:
+        res = await hub.autobot.panic_flatten()
+        return web.json_response(res)
+
+    async def handle_autobot_reset_paper(request: web.Request) -> web.Response:
+        body = await request.json() if request.can_read_body else {}
+        bal = body.get("starting_balance")
+        res = hub.autobot.reset_paper_wallet(float(bal) if bal else None)
+        await hub._broadcast({"type": "autobot_update", "data": res})
+        return web.json_response(res)
+
+    async def handle_autobot_close_slot(request: web.Request) -> web.Response:
+        body = await request.json()
+        sym = str(body.get("symbol", "")).upper()
+        if not sym:
+            return web.json_response({"error": "Missing symbol"}, status=400)
+        res = await hub.autobot.close_single_slot(sym)
+        return web.json_response(res)
+
+    async def handle_ws(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(heartbeat=25.0)
+        await ws.prepare(request)
+        hub.ws_clients.add(ws)
+        hub.ws_client_tabs[ws] = "swing"
+        try:
+            # Push initial radar, squeezes, predictions, autobot, and active symbol snapshot immediately
+            await ws.send_json({"type": "radar_update", "data": hub.radar.get_drawer_snapshot()})
+            await ws.send_json({"type": "squeezes_update", "data": hub.radar.get_squeeze_page_snapshot()})
+            await ws.send_json({"type": "movers_update", "data": hub.movers.get_session_snapshot()})
+            await ws.send_json({"type": "predictions_update", "data": hub.predictor.get_dashboard_payload()})
+            await ws.send_json({"type": "autobot_update", "data": hub.autobot.get_status_payload()})
+            if hub._active_snapshot:
+                await ws.send_json({"type": "snapshot", "data": hub._active_snapshot})
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    payload = json.loads(msg.data)
+                    action = payload.get("action")
+                    if action == "switch_symbol" and payload.get("symbol"):
+                        try:
+                            await hub.switch_active_symbol(str(payload["symbol"]))
+                        except Exception as exc:
+                            await ws.send_json({"type": "error", "error": str(exc)})
+                    elif action == "set_active_tab":
+                        tab = str(payload.get("tab", "swing")).lower()
+                        hub.ws_client_tabs[ws] = (
+                            tab if tab in ("swing", "scalp", "predictions", "movers", "squeezes", "autobot") else "swing"
+                        )
+                        await hub.sync_scalp_stream_state()
+                        await ws.send_json(
+                            {
+                                "type": "scalp_stream_status",
+                                "data": {
+                                    "tab": hub.ws_client_tabs[ws],
+                                    "is_running": hub.scalp_stream.is_running,
+                                    "symbol": hub.active_symbol,
+                                },
+                            }
+                        )
+                elif msg.type == WSMsgType.ERROR:
+                    break
+        finally:
+            hub.ws_clients.discard(ws)
+            hub.ws_client_tabs.pop(ws, None)
+            await hub.sync_scalp_stream_state()
+        return ws
+
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/squeezes", handle_squeezes_page)
+    app.router.add_get("/api/squeezes", handle_squeezes_api)
+    app.router.add_get("/movers", handle_movers_page)
+    app.router.add_get("/api/movers", handle_movers_api)
+    app.router.add_post("/api/movers/scan", handle_movers_scan)
+    app.router.add_get("/spot", handle_spot_page)
+    app.router.add_get("/api/spot/overview", handle_spot_overview)
+    app.router.add_get("/api/spot/snapshot", handle_spot_snapshot)
+    app.router.add_post("/api/spot/calc", handle_spot_calc)
+    app.router.add_post("/api/spot/paper/buy", handle_spot_paper_buy)
+    app.router.add_post("/api/spot/paper/sell", handle_spot_paper_sell)
+    app.router.add_post("/api/spot/paper/reset", handle_spot_paper_reset)
+    app.router.add_get("/api/health", handle_health)
+    app.router.add_get("/api/symbols", handle_symbols)
+    app.router.add_get("/api/snapshot", handle_snapshot)
+    app.router.add_get("/api/scalp/snapshot", handle_scalp_snapshot)
+    app.router.add_post("/api/scalp/calc", handle_scalp_calc)
+    app.router.add_get("/api/predictions", handle_predictions)
+    app.router.add_post("/api/predictions/scan", handle_predictions_scan)
+    app.router.add_get("/api/ml/status", handle_ml_status)
+    app.router.add_post("/api/ml/train", handle_ml_train)
+    app.router.add_get("/api/autobot", handle_autobot_status)
+    app.router.add_post("/api/autobot/toggle", handle_autobot_toggle)
+    app.router.add_post("/api/autobot/settings", handle_autobot_settings)
+    app.router.add_post("/api/autobot/kill", handle_autobot_kill)
+    app.router.add_post("/api/autobot/close-slot", handle_autobot_close_slot)
+    app.router.add_post("/api/autobot/reset-paper", handle_autobot_reset_paper)
+    app.router.add_get("/api/radar", handle_radar)
+    app.router.add_post("/api/watchlist/pin", handle_pin)
+    app.router.add_post("/api/radar/settings", handle_radar_settings)
+    app.router.add_post("/api/risk-calc", handle_risk_calc)
+    app.router.add_post("/api/ai-synthesis", handle_ai_synthesis)
+    app.router.add_get("/ws", handle_ws)
+    app.router.add_static("/css", config.FRONTEND_DIR / "css")
+    app.router.add_static("/js", config.FRONTEND_DIR / "js")
+    return app
+
+
+def main() -> None:
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    app = create_app()
+    logger.info("Starting PerpPulse 15M/1H Cockpit on http://%s:%d", config.HOST, config.PORT)
+    web.run_app(app, host=config.HOST, port=config.PORT, print=None)
+
+
+if __name__ == "__main__":
+    main()

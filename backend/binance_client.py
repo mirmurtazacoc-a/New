@@ -1,0 +1,545 @@
+"""Async Binance USD-M Perpetual Futures public REST & WebSocket client."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import time
+from decimal import Decimal
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+
+import aiohttp
+
+from backend import config
+
+logger = logging.getLogger("perppulse.binance")
+
+
+def _decimal_places_from_step(step_str: str) -> Tuple[int, float]:
+    """Convert Binance tickSize/stepSize string (e.g. '0.00010000') to (precision, min_move)."""
+    try:
+        dec = Decimal(str(step_str)).normalize()
+        val = float(dec)
+        if val <= 0:
+            return 2, 0.01
+        tup = dec.as_tuple()
+        prec = max(0, -int(tup.exponent))
+        return prec, val
+    except Exception:
+        return 2, 0.01
+
+
+def is_valid_usdt_perpetual(symbol_info: Dict[str, Any]) -> bool:
+    """Strict filter for active Binance USD-M USDT Perpetual contracts (blocks COIN-M & delisted)."""
+    symbol = str(symbol_info.get("symbol", ""))
+    if not symbol or "_" in symbol:
+        # Blocks BTCUSD_PERP, BTCUSDT_261225, etc.
+        return False
+    if symbol_info.get("contractType") != "PERPETUAL":
+        return False
+    if symbol_info.get("quoteAsset") != "USDT":
+        return False
+    if symbol_info.get("status") != "TRADING":
+        return False
+    return True
+
+
+def parse_kline_row(row: List[Any]) -> Dict[str, Any]:
+    """Normalize raw Binance /fapi/v1/klines array item into clean numeric dict."""
+    open_ms = int(row[0])
+    close_ms = int(row[6])
+    now_ms = int(time.time() * 1000)
+    return {
+        "time": open_ms // 1000,  # UTC seconds for TradingView Lightweight Charts
+        "open_ms": open_ms,
+        "close_ms": close_ms,
+        "open": float(row[1]),
+        "high": float(row[2]),
+        "low": float(row[3]),
+        "close": float(row[4]),
+        "volume": float(row[5]),
+        "quote_volume": float(row[7]),
+        "trades": int(row[8]),
+        "taker_buy_base": float(row[9]),
+        "taker_buy_quote": float(row[10]),
+        "is_closed": now_ms > close_ms,
+    }
+
+
+def parse_ws_kline(k: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize Binance WebSocket kline object ('k') into the same dict format."""
+    open_ms = int(k["t"])
+    close_ms = int(k["T"])
+    return {
+        "time": open_ms // 1000,
+        "open_ms": open_ms,
+        "close_ms": close_ms,
+        "open": float(k["o"]),
+        "high": float(k["h"]),
+        "low": float(k["l"]),
+        "close": float(k["c"]),
+        "volume": float(k["v"]),
+        "quote_volume": float(k["q"]),
+        "trades": int(k.get("n", 0)),
+        "taker_buy_base": float(k.get("V", 0.0)),
+        "taker_buy_quote": float(k.get("Q", 0.0)),
+        "is_closed": bool(k.get("x", False)),
+    }
+
+
+class BinanceFuturesClient:
+    """Rate-limit-aware async client for public Binance USD-M Futures endpoints."""
+
+    def __init__(self, session: Optional[aiohttp.ClientSession] = None) -> None:
+        self._external_session = session is not None
+        self._session: Optional[aiohttp.ClientSession] = session
+        self._sem = asyncio.Semaphore(config.MAX_CONCURRENT_REST)
+        self.used_weight_1m: int = 0
+        self.last_weight_ts: float = 0.0
+
+        # Cached metadata
+        self.symbols_meta: Dict[str, Dict[str, Any]] = {}
+        self._exchange_info_ts: float = 0.0
+        self.funding_intervals: Dict[str, int] = {}
+        self._funding_info_ts: float = 0.0
+
+        # Silent 4H / 1D & derivatives short-lived caches
+        self._macro_cache: Dict[str, Tuple[float, List[Dict[str, Any]], List[Dict[str, Any]]]] = {}
+        self._deriv_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+    async def ensure_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            timeout = aiohttp.ClientTimeout(total=15, connect=8)
+            self._session = aiohttp.ClientSession(timeout=timeout)
+        return self._session
+
+    async def close(self) -> None:
+        if self._session and not self._external_session and not self._session.closed:
+            await self._session.close()
+
+    def is_weight_high(self) -> bool:
+        if time.time() - self.last_weight_ts > 60:
+            return False
+        return self.used_weight_1m >= config.MAX_WEIGHT_PER_MIN
+
+    async def _get(
+        self,
+        path: str,
+        params: Optional[Dict[str, Any]] = None,
+        allow_when_heavy: bool = False,
+    ) -> Any:
+        if not allow_when_heavy and self.is_weight_high():
+            logger.warning("Throttling non-critical REST call %s (used weight=%d)", path, self.used_weight_1m)
+            await asyncio.sleep(1.5)
+
+        session = await self.ensure_session()
+        url = f"{config.BINANCE_REST_BASE}{path}"
+
+        async with self._sem:
+            for attempt in range(3):
+                try:
+                    async with session.get(url, params=params) as resp:
+                        weight_hdr = resp.headers.get("X-MBX-USED-WEIGHT-1M")
+                        if weight_hdr and weight_hdr.isdigit():
+                            self.used_weight_1m = int(weight_hdr)
+                            self.last_weight_ts = time.time()
+
+                        if resp.status in (429, 418):
+                            retry_after = float(resp.headers.get("Retry-After", "2"))
+                            logger.warning("Binance HTTP %d on %s; backing off %.1fs", resp.status, path, retry_after)
+                            await asyncio.sleep(min(retry_after, 10.0))
+                            continue
+
+                        resp.raise_for_status()
+                        return await resp.json()
+                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    if attempt == 2:
+                        raise
+                    await asyncio.sleep(0.6 * (attempt + 1))
+                    logger.debug("Retrying %s after %s", path, exc)
+        return None
+
+    async def get_exchange_info(self, force: bool = False) -> Dict[str, Dict[str, Any]]:
+        """Fetch and strictly whitelist active USDT PERPETUAL contracts (cached 6h)."""
+        now = time.time()
+        if not force and self.symbols_meta and (now - self._exchange_info_ts) < config.EXCHANGE_INFO_TTL_SEC:
+            return self.symbols_meta
+
+        data = await self._get("/fapi/v1/exchangeInfo", allow_when_heavy=True)
+        valid: Dict[str, Dict[str, Any]] = {}
+        for item in data.get("symbols", []):
+            if not is_valid_usdt_perpetual(item):
+                continue
+            sym = item["symbol"]
+            price_prec = int(item.get("pricePrecision", 2))
+            qty_prec = int(item.get("quantityPrecision", 3))
+            tick_size = 10 ** (-price_prec)
+            step_size = 10 ** (-qty_prec)
+            min_qty = step_size
+            min_notional = 5.0
+
+            for flt in item.get("filters", []):
+                ftype = flt.get("filterType")
+                if ftype == "PRICE_FILTER" and "tickSize" in flt:
+                    price_prec, tick_size = _decimal_places_from_step(flt["tickSize"])
+                elif ftype == "LOT_SIZE":
+                    if "stepSize" in flt:
+                        qty_prec, step_size = _decimal_places_from_step(flt["stepSize"])
+                    if "minQty" in flt:
+                        min_qty = float(flt["minQty"])
+                elif ftype == "MIN_NOTIONAL" and "notional" in flt:
+                    min_notional = float(flt["notional"])
+
+            valid[sym] = {
+                "symbol": sym,
+                "baseAsset": item.get("baseAsset", sym.replace("USDT", "")),
+                "quoteAsset": "USDT",
+                "pricePrecision": price_prec,
+                "tickSize": tick_size,
+                "quantityPrecision": qty_prec,
+                "stepSize": step_size,
+                "minQty": min_qty,
+                "minNotional": min_notional,
+                "onboardDate": int(item.get("onboardDate", 0)),
+            }
+
+        if valid:
+            self.symbols_meta = valid
+            self._exchange_info_ts = now
+            logger.info("Loaded %d active USDT PERPETUAL contracts from exchangeInfo", len(valid))
+        return self.symbols_meta
+
+    async def get_funding_info(self, force: bool = False) -> Dict[str, int]:
+        """Fetch custom funding intervals (/fapi/v1/fundingInfo); unlisted symbols default to 8h."""
+        now = time.time()
+        if not force and self._funding_info_ts > 0 and (now - self._funding_info_ts) < config.FUNDING_INFO_TTL_SEC:
+            return self.funding_intervals
+
+        try:
+            rows = await self._get("/fapi/v1/fundingInfo", allow_when_heavy=True)
+            intervals: Dict[str, int] = {}
+            if isinstance(rows, list):
+                for r in rows:
+                    sym = r.get("symbol")
+                    hrs = r.get("fundingIntervalHours")
+                    if sym and hrs:
+                        intervals[str(sym)] = int(hrs)
+            self.funding_intervals = intervals
+            self._funding_info_ts = now
+        except Exception as exc:
+            logger.warning("Failed to fetch /fapi/v1/fundingInfo, defaulting intervals to 8h: %s", exc)
+        return self.funding_intervals
+
+    def get_symbol_funding_interval(self, symbol: str) -> int:
+        return int(self.funding_intervals.get(symbol, 8))
+
+    async def get_klines(self, symbol: str, interval: str, limit: int = 240) -> List[Dict[str, Any]]:
+        """Fetch historical klines for 15m, 1h, 4h, or 1d."""
+        raw = await self._get(
+            "/fapi/v1/klines",
+            params={"symbol": symbol.upper(), "interval": interval, "limit": limit},
+            allow_when_heavy=interval in ("15m", "1h"),
+        )
+        if not isinstance(raw, list):
+            return []
+        return [parse_kline_row(r) for r in raw]
+
+    async def get_macro_klines_cached(
+        self, symbol: str, force: bool = False
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Fetch silent 4h & 1d klines with 60s backend cache."""
+        sym = symbol.upper()
+        now = time.time()
+        cached = self._macro_cache.get(sym)
+        if not force and cached and (now - cached[0]) < config.MACRO_SCAN_TTL_SEC:
+            return cached[1], cached[2]
+
+        k4h, k1d = await asyncio.gather(
+            self.get_klines(sym, "4h", limit=180),
+            self.get_klines(sym, "1d", limit=120),
+        )
+        self._macro_cache[sym] = (now, k4h, k1d)
+        return k4h, k1d
+
+    async def get_premium_index(self, symbol: Optional[str] = None) -> Any:
+        """Fetch live Mark Price, Index Price, Funding Rate, and Next Funding Time."""
+        await self.get_funding_info()
+        params = {"symbol": symbol.upper()} if symbol else None
+        data = await self._get("/fapi/v1/premiumIndex", params=params, allow_when_heavy=True)
+
+        def _enrich(item: Dict[str, Any]) -> Dict[str, Any]:
+            sym = item.get("symbol", "")
+            mark = float(item.get("markPrice", 0.0) or 0.0)
+            index = float(item.get("indexPrice", 0.0) or 0.0)
+            basis_pct = ((mark - index) / index * 100.0) if index > 0 else 0.0
+            funding_raw = float(item.get("lastFundingRate", 0.0) or 0.0)
+            return {
+                "symbol": sym,
+                "mark_price": mark,
+                "index_price": index,
+                "basis_pct": basis_pct,
+                "funding_rate_raw": funding_raw,
+                "funding_rate_pct": funding_raw * 100.0,
+                "next_funding_ms": int(item.get("nextFundingTime", 0) or 0),
+                "funding_interval_hours": self.get_symbol_funding_interval(sym),
+            }
+
+        if isinstance(data, list):
+            return [_enrich(x) for x in data]
+        if isinstance(data, dict):
+            return _enrich(data)
+        return {}
+
+    async def get_ticker_24h(self, symbol: str) -> Dict[str, Any]:
+        data = await self._get("/fapi/v1/ticker/24hr", params={"symbol": symbol.upper()}, allow_when_heavy=True)
+        if not isinstance(data, dict):
+            return {}
+        return {
+            "symbol": symbol.upper(),
+            "last_price": float(data.get("lastPrice", 0.0) or 0.0),
+            "change_24h_pct": float(data.get("priceChangePercent", 0.0) or 0.0),
+            "quote_volume_24h": float(data.get("quoteVolume", 0.0) or 0.0),
+            "high_24h": float(data.get("highPrice", 0.0) or 0.0),
+            "low_24h": float(data.get("lowPrice", 0.0) or 0.0),
+        }
+
+    async def get_derivatives_positioning(self, symbol: str, force: bool = False) -> Dict[str, Any]:
+        """Fetch Open Interest, 15m/1H OI Delta %, and Taker Buy/Sell Ratio (cached 45s)."""
+        sym = symbol.upper()
+        now = time.time()
+        cached = self._deriv_cache.get(sym)
+        if not force and cached and (now - cached[0]) < config.OI_HIST_TTL_SEC:
+            return cached[1]
+
+        oi_now_task = self._get("/fapi/v1/openInterest", params={"symbol": sym})
+        oi_hist_15m_task = self._get(
+            "/futures/data/openInterestHist",
+            params={"symbol": sym, "period": "15m", "limit": 6},
+        )
+        oi_hist_5m_task = self._get(
+            "/futures/data/openInterestHist",
+            params={"symbol": sym, "period": "5m", "limit": 3},
+        )
+        taker_task = self._get(
+            "/futures/data/takerlongshortRatio",
+            params={"symbol": sym, "period": "15m", "limit": 4},
+        )
+        results = await asyncio.gather(
+            oi_now_task, oi_hist_15m_task, taker_task, oi_hist_5m_task, return_exceptions=True
+        )
+
+        oi_coins = 0.0
+        if isinstance(results[0], dict):
+            oi_coins = float(results[0].get("openInterest", 0.0) or 0.0)
+
+        oi_usdt = 0.0
+        oi_delta_5m_pct = 0.0
+        oi_delta_15m_pct = 0.0
+        oi_delta_1h_pct = 0.0
+        hist = results[1] if isinstance(results[1], list) else []
+        if hist:
+            latest_val = float(hist[-1].get("sumOpenInterestValue", 0.0) or 0.0)
+            latest_coins = float(hist[-1].get("sumOpenInterest", oi_coins) or oi_coins)
+            oi_usdt = latest_val
+            if oi_coins <= 0:
+                oi_coins = latest_coins
+            if len(hist) >= 2:
+                prev_15m = float(hist[-2].get("sumOpenInterest", 0.0) or 0.0)
+                if prev_15m > 0:
+                    oi_delta_15m_pct = ((latest_coins - prev_15m) / prev_15m) * 100.0
+            idx_1h = max(0, len(hist) - 5)
+            prev_1h = float(hist[idx_1h].get("sumOpenInterest", 0.0) or 0.0)
+            if prev_1h > 0:
+                oi_delta_1h_pct = ((latest_coins - prev_1h) / prev_1h) * 100.0
+
+        hist_5m = results[3] if isinstance(results[3], list) else []
+        if len(hist_5m) >= 2:
+            c5_now = float(hist_5m[-1].get("sumOpenInterest", 0.0) or 0.0)
+            c5_prev = float(hist_5m[-2].get("sumOpenInterest", 0.0) or 0.0)
+            if c5_prev > 0:
+                oi_delta_5m_pct = ((c5_now - c5_prev) / c5_prev) * 100.0
+
+        taker_ratio = 1.0
+        taker_buy_vol = 0.0
+        taker_sell_vol = 0.0
+        taker_rows = results[2] if isinstance(results[2], list) else []
+        if taker_rows:
+            last_t = taker_rows[-1]
+            taker_ratio = float(last_t.get("buySellRatio", 1.0) or 1.0)
+            taker_buy_vol = float(last_t.get("buyVol", 0.0) or 0.0)
+            taker_sell_vol = float(last_t.get("sellVol", 0.0) or 0.0)
+
+        snapshot = {
+            "open_interest_coins": oi_coins,
+            "open_interest_usdt": oi_usdt,
+            "oi_delta_5m_pct": oi_delta_5m_pct,
+            "oi_delta_15m_pct": oi_delta_15m_pct,
+            "oi_delta_1h_pct": oi_delta_1h_pct,
+            "taker_buy_sell_ratio": taker_ratio,
+            "taker_buy_vol": taker_buy_vol,
+            "taker_sell_vol": taker_sell_vol,
+        }
+        self._deriv_cache[sym] = (now, snapshot)
+        return snapshot
+
+    async def get_orderbook_snapshot(self, symbol: str, limit: int = 10) -> Dict[str, Any]:
+        """Fetch initial Top-10 depth + bookTicker for Tab 2 Scalping initialization."""
+        sym = symbol.upper()
+        bt_task = self._get("/fapi/v1/ticker/bookTicker", params={"symbol": sym}, allow_when_heavy=True)
+        dp_task = self._get("/fapi/v1/depth", params={"symbol": sym, "limit": limit}, allow_when_heavy=True)
+        bt, dp = await asyncio.gather(bt_task, dp_task, return_exceptions=True)
+
+        best_bid = float(bt.get("bidPrice", 0.0) or 0.0) if isinstance(bt, dict) else 0.0
+        best_ask = float(bt.get("askPrice", 0.0) or 0.0) if isinstance(bt, dict) else 0.0
+        bids: List[Tuple[float, float]] = []
+        asks: List[Tuple[float, float]] = []
+        if isinstance(dp, dict):
+            bids = [(float(p), float(q)) for p, q in dp.get("bids", [])[:limit]]
+            asks = [(float(p), float(q)) for p, q in dp.get("asks", [])[:limit]]
+        return {
+            "best_bid": best_bid,
+            "best_ask": best_ask,
+            "bids": bids,
+            "asks": asks,
+        }
+
+
+async def connect_binance_stream(
+    session: aiohttp.ClientSession,
+    streams_query: str,
+) -> Tuple[aiohttp.ClientWebSocketResponse, str]:
+    """Connect to Binance 2026 routed /market/stream endpoint first, with fallback if needed."""
+    urls = [
+        f"{config.BINANCE_WS_MARKET_ROUTED}?streams={streams_query}",
+        f"{config.BINANCE_WS_COMBINED_FALLBACK}?streams={streams_query}",
+    ]
+    last_exc: Optional[Exception] = None
+    for url in urls:
+        try:
+            ws = await session.ws_connect(
+                url,
+                heartbeat=20.0,
+                timeout=aiohttp.ClientWSTimeout(ws_receive=45.0),
+            )
+            return ws, url
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("WS connect failed on %s (%s)", url, exc)
+    assert last_exc is not None
+    raise last_exc
+
+
+class ActiveExecutionStream:
+    """Streams live @kline_15m, @kline_1h, and @markPrice@1s for the currently viewed symbol."""
+
+    def __init__(
+        self,
+        client: BinanceFuturesClient,
+        on_event: Callable[[str, Dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        self.client = client
+        self.on_event = on_event
+        self.symbol: str = "BTCUSDT"
+        self._task: Optional[asyncio.Task] = None
+        self._stop_evt = asyncio.Event()
+        self._switch_evt = asyncio.Event()
+
+    async def start(self, initial_symbol: str = "BTCUSDT") -> None:
+        self.symbol = initial_symbol.upper()
+        self._stop_evt.clear()
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._run_loop(), name="active-execution-ws")
+
+    async def switch_symbol(self, new_symbol: str) -> None:
+        sym = new_symbol.upper()
+        if sym == self.symbol:
+            return
+        self.symbol = sym
+        self._switch_evt.set()
+
+    async def stop(self) -> None:
+        self._stop_evt.set()
+        self._switch_evt.set()
+        if self._task and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+
+    async def _run_loop(self) -> None:
+        backoff = 1.0
+        while not self._stop_evt.is_set():
+            sym_lower = self.symbol.lower()
+            target_sym = self.symbol
+            self._switch_evt.clear()
+            streams = f"{sym_lower}@kline_15m/{sym_lower}@kline_1h/{sym_lower}@markPrice@1s"
+            try:
+                session = await self.client.ensure_session()
+                ws, connected_url = await connect_binance_stream(session, streams)
+                logger.info("ActiveExecutionStream connected (%s) -> %s", target_sym, connected_url)
+                backoff = 1.0
+                try:
+                    while not self._stop_evt.is_set() and not self._switch_evt.is_set():
+                        recv_task = asyncio.create_task(ws.receive())
+                        sw_task = asyncio.create_task(self._switch_evt.wait())
+                        done, pending = await asyncio.wait(
+                            {recv_task, sw_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for p in pending:
+                            p.cancel()
+                        if sw_task in done:
+                            break
+                        msg = recv_task.result()
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            payload = json.loads(msg.data)
+                            await self._handle_payload(target_sym, payload)
+                        elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            break
+                finally:
+                    await ws.close()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                if self._stop_evt.is_set():
+                    break
+                logger.warning("ActiveExecutionStream error (%s): %s; reconnecting in %.1fs", target_sym, exc, backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 1.8, 15.0)
+
+    async def _handle_payload(self, symbol: str, payload: Dict[str, Any]) -> None:
+        data = payload.get("data", payload)
+        if not isinstance(data, dict):
+            return
+        etype = data.get("e")
+        if etype == "kline":
+            k = data.get("k", {})
+            interval = k.get("i", "15m")
+            await self.on_event(
+                "kline",
+                {
+                    "symbol": symbol,
+                    "interval": interval,
+                    "candle": parse_ws_kline(k),
+                },
+            )
+        elif etype == "markPriceUpdate":
+            mark = float(data.get("p", 0.0) or 0.0)
+            index = float(data.get("i", 0.0) or 0.0)
+            funding_raw = float(data.get("r", 0.0) or 0.0)
+            basis_pct = ((mark - index) / index * 100.0) if index > 0 else 0.0
+            await self.on_event(
+                "mark_price",
+                {
+                    "symbol": symbol,
+                    "mark_price": mark,
+                    "index_price": index,
+                    "basis_pct": basis_pct,
+                    "funding_rate_raw": funding_raw,
+                    "funding_rate_pct": funding_raw * 100.0,
+                    "next_funding_ms": int(data.get("T", 0) or 0),
+                    "funding_interval_hours": self.client.get_symbol_funding_interval(symbol),
+                },
+            )

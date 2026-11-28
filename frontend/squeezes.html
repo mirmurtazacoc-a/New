@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PerpPulse — Live Squeeze, Coiling &amp; Exhaustion Command Center</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b0e11'/%3E%3Cpath d='M7 21l6-7 5 4 7-9' stroke='%23f0b90b' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/css/styles.css" />
+  <style>
+    html, body {
+      overflow-y: auto !important;
+      user-select: text;
+    }
+    .standalone-shell {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-base);
+      padding-bottom: 28px;
+    }
+    .sqz-page-header {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      background: #111620;
+      border-bottom: 1px solid var(--border);
+      padding: 10px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .sqz-page-body {
+      padding: 12px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      max-width: 1920px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    .sqz-standalone-kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 8px;
+    }
+    .sqz-dual-columns {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    @media (max-width: 1100px) {
+      .sqz-dual-columns { grid-template-columns: 1fr; }
+    }
+    .sqz-cards-stack {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="standalone-shell">
+    <header class="sqz-page-header">
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+        <a href="/" class="nav-external-btn" style="text-decoration:none">← Futures Terminal</a>
+        <a href="/movers" class="nav-external-btn" style="text-decoration:none;background:rgba(14,203,129,0.18);color:#2aff9e;border-color:rgba(14,203,129,0.55)">🚀 Next Long/Short Page</a>
+        <a href="/spot" class="nav-external-btn" style="text-decoration:none;background:rgba(0,210,255,0.16);color:#00d2ff;border-color:rgba(0,210,255,0.5)">💎 Spot Trading Page</a>
+        <div class="brand-logo" style="font-size:15px">
+          <span class="pulse-dot" id="sqz-ws-dot"></span>
+          <span>🔥 Market-Wide Squeeze, Coiling &amp; Exhaustion Radar</span>
+        </div>
+        <span id="sqz-live-clock" class="telemetry-pill mono">Scanning 522 USDT Perps...</span>
+      </div>
+
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <input id="page-search" type="text" placeholder="Filter symbol (e.g. ETH, MMT)..." class="mono" style="height:30px;padding:0 10px;background:#0b0e11;border:1px solid var(--border);color:var(--text-primary);border-radius:5px;font-size:12px;width:190px" />
+        <select id="page-minvol" class="calc-select mono" style="height:30px;font-size:12px;padding:0 8px">
+          <option value="5000000" selected>Min 24h Vol: $5M+</option>
+          <option value="10000000">Min 24h Vol: $10M+</option>
+          <option value="20000000">Min 24h Vol: $20M+</option>
+          <option value="50000000">Min 24h Vol: $50M+</option>
+        </select>
+        <div class="pred-filter-bar" id="page-filter-tabs">
+          <button class="pf-btn active" data-f="ALL">All Setups</button>
+          <button class="pf-btn" data-f="GOING_LONG">🟢 Going LONG</button>
+          <button class="pf-btn" data-f="GOING_SHORT">🔴 Going SHORT</button>
+          <button class="pf-btn" data-f="FIRING">🚀 Firing Now</button>
+          <button class="pf-btn" data-f="GETTING_READY">⏳ Getting Ready</button>
+          <button class="pf-btn" data-f="EXHAUSTED">🥀 Exhausted</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="sqz-page-body">
+      <section class="sqz-standalone-kpis">
+        <div class="sidebar-card kpi-box">
+          <span class="chip-k">Active Squeeze / Reversal Coins</span>
+          <span id="p-kpi-total" class="kpi-big mono accent-txt" style="font-size:18px">0</span>
+        </div>
+        <div class="sidebar-card kpi-box">
+          <span class="chip-k">🟢 Going LONG (Sqz / Ready / Bottom)</span>
+          <span id="p-kpi-long" class="kpi-big mono bull-txt" style="font-size:18px">0</span>
+        </div>
+        <div class="sidebar-card kpi-box">
+          <span class="chip-k">🔴 Going SHORT (Flush / Ready / Top)</span>
+          <span id="p-kpi-short" class="kpi-big mono bear-txt" style="font-size:18px">0</span>
+        </div>
+        <div class="sidebar-card kpi-box">
+          <span class="chip-k">🚀 Firing Live Squeezes</span>
+          <span id="p-kpi-firing" class="kpi-big mono accent-txt" style="font-size:18px">0</span>
+        </div>
+        <div class="sidebar-card kpi-box">
+          <span class="chip-k">⏳ Getting Ready (Coiling Fuel)</span>
+          <span id="p-kpi-ready" class="kpi-big mono" style="font-size:18px;color:#00f5d4">0</span>
+        </div>
+        <div class="sidebar-card kpi-box">
+          <span class="chip-k">🥀 Exhausted (Reversal Ready)</span>
+          <span id="p-kpi-exhausted" class="kpi-big mono" style="font-size:18px;color:#ffb74d">0</span>
+        </div>
+      </section>
+
+      <!-- Dual Split Board: Going LONG vs Going SHORT -->
+      <section class="sqz-dual-columns">
+        <div class="sidebar-card" id="p-col-long">
+          <div class="card-hdr">
+            <span class="card-title" style="font-size:12.5px;color:#0ecb81">🟢 GOING LONG — SHORT SQUEEZES, COILING SHORTS &amp; CAPITULATED BOTTOMS</span>
+          </div>
+          <div id="p-long-grid" class="sqz-cards-stack"></div>
+        </div>
+
+        <div class="sidebar-card" id="p-col-short">
+          <div class="card-hdr">
+            <span class="card-title" style="font-size:12.5px;color:#f6465d">🔴 GOING SHORT — LONG FLUSHES, CROWDED LONGS &amp; EXHAUSTED BLOW-OFF TOPS</span>
+          </div>
+          <div id="p-short-grid" class="sqz-cards-stack"></div>
+        </div>
+      </section>
+
+      <!-- Complete Full-Market Matrix Table -->
+      <section class="sidebar-card">
+        <div class="card-hdr">
+          <span class="card-title" style="font-size:12.5px;color:var(--text-primary)">COMPLETE 522-COIN SQUEEZE &amp; EXHAUSTION MATRIX (CLICK ANY ROW TO OPEN CHART)</span>
+        </div>
+        <div style="overflow-x:auto">
+          <table class="radar-table" style="font-size:12px">
+            <thead>
+              <tr>
+                <th>Symbol</th>
+                <th>Next Move</th>
+                <th>Lifecycle Stage</th>
+                <th class="num">Score</th>
+                <th class="num">Last Price</th>
+                <th class="num">15m %</th>
+                <th class="num">24h %</th>
+                <th class="num">24h Range Pos</th>
+                <th class="num">Funding</th>
+                <th class="num">Basis %</th>
+                <th class="num">24h Vol</th>
+                <th>15m Liquidations</th>
+                <th>Signal Reason &amp; Trade Playbook</th>
+                <th>Open Terminal</th>
+              </tr>
+            </thead>
+            <tbody id="p-matrix-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      function fmtUsd(v) {
+        const n = Number(v || 0);
+        if (n >= 1e9) return '$' + (n / 1e9).toFixed(2) + 'B';
+        if (n >= 1e6) return '$' + (n / 1e6).toFixed(1) + 'M';
+        if (n >= 1e3) return '$' + (n / 1e3).toFixed(1) + 'K';
+        return '$' + Math.round(n);
+      }
+
+      let stateData = null;
+      let activeFilter = 'ALL';
+      let searchQ = '';
+      let minVol = 5000000;
+
+      async function loadApi() {
+        try {
+          const res = await fetch(`/api/squeezes?min_vol=${minVol}`);
+          const data = await res.json();
+          applyData(data);
+        } catch (e) {
+          console.error(e);
+        }
+      }
+
+      function applyData(data) {
+        if (!data) return;
+        stateData = data;
+        const s = data.summary || {};
+        document.getElementById('p-kpi-total').textContent = s.total_setups ?? 0;
+        document.getElementById('p-kpi-long').textContent = s.going_long_count ?? 0;
+        document.getElementById('p-kpi-short').textContent = s.going_short_count ?? 0;
+        document.getElementById('p-kpi-firing').textContent = s.firing_count ?? 0;
+        document.getElementById('p-kpi-ready').textContent = s.getting_ready_count ?? 0;
+        document.getElementById('p-kpi-exhausted').textContent = s.exhausted_count ?? 0;
+        document.getElementById('sqz-live-clock').textContent =
+          `Live: ${s.tracked_perps || 522} Perps • Updated ${new Date().toLocaleTimeString()}`;
+        renderAll();
+      }
+
+      function matches(r) {
+        if (searchQ && !r.symbol.includes(searchQ)) return false;
+        const sq = r.squeeze_intel || {};
+        if (activeFilter === 'GOING_LONG') return sq.action_side === 'LONG';
+        if (activeFilter === 'GOING_SHORT') return sq.action_side === 'SHORT';
+        if (activeFilter === 'FIRING') return sq.stage === 'FIRING';
+        if (activeFilter === 'GETTING_READY') return sq.stage === 'GETTING_READY';
+        if (activeFilter === 'EXHAUSTED') return sq.stage === 'EXHAUSTED';
+        return true;
+      }
+
+      function renderCard(r, isLong) {
+        const sq = r.squeeze_intel || {};
+        const prec = r.price_precision ?? 4;
+        const px = Number(r.last_price || 0).toFixed(prec);
+        const c24 = Number(r.change_24h_pct || 0);
+        const c15 = Number(r.change_15m_pct || 0);
+        const fund = Number(r.funding_rate_pct || 0);
+        const pos = Math.max(3, Math.min(97, Number(r.pos_24h_pct || 50)));
+        const stgClass = sq.stage === 'FIRING' ? 'firing' : sq.stage === 'GETTING_READY' ? 'ready' : 'exhausted';
+        const stgText = sq.stage === 'FIRING' ? '🚀 FIRING NOW' : sq.stage === 'GETTING_READY' ? '⏳ GETTING READY' : '🥀 EXHAUSTED';
+        return `<article class="sqz-board-card ${isLong ? 'long-card' : 'short-card'} ${stgClass}">
+          <div class="sqz-card-hdr">
+            <div class="sqz-sym-row">
+              <span class="sqz-score-badge ${isLong ? 'long' : 'short'}">${sq.score}</span>
+              <strong class="mono" style="font-size:14px">${r.symbol}</strong>
+              <span class="side-tag ${isLong ? 'bull' : 'bear'}">${isLong ? '🟢 GOING LONG' : '🔴 GOING SHORT'}</span>
+            </div>
+            <span class="sqz-stage-tag ${stgClass}">${stgText}</span>
+          </div>
+          <div class="sqz-metrics-grid mono">
+            <div><span class="k">Price</span><strong class="v">${px}</strong></div>
+            <div><span class="k">24h / 15m</span><strong class="v ${c24 >= 0 ? 'bull-txt' : 'bear-txt'}">${c24 >= 0 ? '+' : ''}${c24.toFixed(1)}% / ${c15 >= 0 ? '+' : ''}${c15.toFixed(2)}%</strong></div>
+            <div><span class="k">Funding (${r.funding_interval_hours}h)</span><strong class="v ${fund < -0.02 ? 'bull-txt' : fund > 0.02 ? 'bear-txt' : ''}">${fund >= 0 ? '+' : ''}${fund.toFixed(4)}%</strong></div>
+            <div><span class="k">24h Vol / Basis</span><strong class="v">${fmtUsd(r.quote_volume_24h)} (${r.basis_pct >= 0 ? '+' : ''}${Number(r.basis_pct).toFixed(2)}%)</strong></div>
+          </div>
+          <div class="sqz-range-wrap mono">
+            <div class="sqz-range-lbls">
+              <span>Low (${r.off_low_24h_pct >= 0 ? '+' : ''}${r.off_low_24h_pct}%)</span>
+              <span>24h Pos: ${Number(r.pos_24h_pct).toFixed(0)}%</span>
+              <span>High (${r.off_high_24h_pct}%)</span>
+            </div>
+            <div class="sqz-range-track"><div class="sqz-range-dot ${isLong ? 'bull' : 'bear'}" style="left:${pos}%"></div></div>
+          </div>
+          <div class="sqz-reason-box">
+            <div><strong>Why:</strong> ${sq.reason || ''}</div>
+            <div class="accent-txt" style="margin-top:2px"><strong>Plan:</strong> ${r.playbook || ''}</div>
+          </div>
+          <div class="sqz-card-actions">
+            <a class="mini-action-btn" style="text-decoration:none" href="/?symbol=${r.symbol}&tab=swing">Open 15m/1H Chart →</a>
+            <a class="mini-action-btn secondary" style="text-decoration:none" href="/?symbol=${r.symbol}&tab=scalp">Open 3m/5m Scalp →</a>
+          </div>
+        </article>`;
+      }
+
+      function renderAll() {
+        if (!stateData) return;
+        const rows = (stateData.rows || []).filter(matches);
+        const longs = rows.filter((r) => r.squeeze_intel?.action_side === 'LONG');
+        const shorts = rows.filter((r) => r.squeeze_intel?.action_side === 'SHORT');
+
+        document.getElementById('p-col-long').classList.toggle('hidden', activeFilter === 'GOING_SHORT');
+        document.getElementById('p-col-short').classList.toggle('hidden', activeFilter === 'GOING_LONG');
+
+        document.getElementById('p-long-grid').innerHTML = longs.length
+          ? longs.map((r) => renderCard(r, true)).join('')
+          : '<div class="muted" style="padding:16px">No Going-LONG setups match current filter.</div>';
+        document.getElementById('p-short-grid').innerHTML = shorts.length
+          ? shorts.map((r) => renderCard(r, false)).join('')
+          : '<div class="muted" style="padding:16px">No Going-SHORT setups match current filter.</div>';
+
+        const tbody = document.getElementById('p-matrix-tbody');
+        tbody.innerHTML = rows
+          .map((r) => {
+            const sq = r.squeeze_intel || {};
+            const isL = sq.action_side === 'LONG';
+            const prec = r.price_precision ?? 4;
+            const c15 = Number(r.change_15m_pct || 0);
+            const c24 = Number(r.change_24h_pct || 0);
+            const fund = Number(r.funding_rate_pct || 0);
+            return `<tr onclick="window.location.href='/?symbol=${r.symbol}&tab=swing'">
+              <td class="mono"><strong>${r.symbol}</strong></td>
+              <td><span class="side-tag ${isL ? 'bull' : 'bear'}">${isL ? '🟢 GOING LONG' : '🔴 GOING SHORT'}</span></td>
+              <td><span class="sqz-pill ${isL ? 'go-long' : 'go-short'}">${sq.badge}</span></td>
+              <td class="num"><strong>${sq.score}</strong></td>
+              <td class="num">${Number(r.last_price || 0).toFixed(prec)}</td>
+              <td class="num ${c15 >= 0 ? 'bull-txt' : 'bear-txt'}">${c15 >= 0 ? '+' : ''}${c15.toFixed(2)}%</td>
+              <td class="num ${c24 >= 0 ? 'bull-txt' : 'bear-txt'}">${c24 >= 0 ? '+' : ''}${c24.toFixed(2)}%</td>
+              <td class="num">${Number(r.pos_24h_pct || 50).toFixed(0)}%</td>
+              <td class="num ${fund < -0.02 ? 'bull-txt' : fund > 0.02 ? 'bear-txt' : ''}">${fund >= 0 ? '+' : ''}${fund.toFixed(4)}%</td>
+              <td class="num">${r.basis_pct >= 0 ? '+' : ''}${Number(r.basis_pct).toFixed(2)}%</td>
+              <td class="num">${fmtUsd(r.quote_volume_24h)}</td>
+              <td class="mono">${r.short_liq_15m_usd > 0 ? 'S:' + fmtUsd(r.short_liq_15m_usd) + ' ' : ''}${r.long_liq_15m_usd > 0 ? 'L:' + fmtUsd(r.long_liq_15m_usd) : '—'}</td>
+              <td style="white-space:normal;max-width:360px"><div>${sq.reason || ''}</div><div class="accent-txt" style="font-size:10.5px">${r.playbook || ''}</div></td>
+              <td><a href="/?symbol=${r.symbol}&tab=swing" class="mini-action-btn" style="text-decoration:none" onclick="event.stopPropagation()">Chart →</a></td>
+            </tr>`;
+          })
+          .join('');
+      }
+
+      document.querySelectorAll('#page-filter-tabs .pf-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('#page-filter-tabs .pf-btn').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+          activeFilter = btn.dataset.f || 'ALL';
+          renderAll();
+        });
+      });
+
+      document.getElementById('page-search').addEventListener('input', (e) => {
+        searchQ = (e.target.value || '').trim().toUpperCase();
+        renderAll();
+      });
+
+      document.getElementById('page-minvol').addEventListener('change', (e) => {
+        minVol = Number(e.target.value || 5000000);
+        loadApi();
+      });
+
+      function connectWs() {
+        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const ws = new WebSocket(`${proto}//${location.host}/ws`);
+        const dot = document.getElementById('sqz-ws-dot');
+        ws.onopen = () => dot.classList.remove('disconnected');
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === 'squeezes_update' && minVol === 5000000) {
+              applyData(msg.data);
+            }
+          } catch (_) {}
+        };
+        ws.onclose = () => {
+          dot.classList.add('disconnected');
+          setTimeout(connectWs, 2500);
+        };
+      }
+
+      loadApi();
+      connectWs();
+      setInterval(() => {
+        if (minVol !== 5000000) loadApi();
+      }, 4000);
+    })();
+  </script>
+</body>
+</html>

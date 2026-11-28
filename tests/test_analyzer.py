@@ -1,0 +1,275 @@
+"""Verification suite for Base Cockpit: Binance REST connectivity & deterministic analyzer math."""
+from __future__ import annotations
+
+import math
+import time
+from typing import Any, Dict, List
+
+import pytest
+
+from backend.analyzer import (
+    analyze_liquidity_map,
+    analyze_silent_macro,
+    analyze_timeframe,
+    calculate_position_size,
+    cluster_sr_zones,
+    detect_bos_choch,
+    detect_fvgs,
+    detect_liquidity_sweeps,
+    detect_pivots,
+    evaluate_derivatives_traps,
+    generate_master_verdict,
+)
+from backend.binance_client import BinanceFuturesClient
+
+
+def _make_candle(
+    idx: int,
+    o: float,
+    h: float,
+    l: float,
+    c: float,
+    v: float = 1000.0,
+    base_ts: int = 1_760_000_000,
+    step_sec: int = 900,
+) -> Dict[str, Any]:
+    t = base_ts + idx * step_sec
+    return {
+        "time": t,
+        "open_ms": t * 1000,
+        "close_ms": (t + step_sec - 1) * 1000,
+        "open": o,
+        "high": h,
+        "low": l,
+        "close": c,
+        "volume": v,
+        "quote_volume": v * c,
+        "trades": 100,
+        "taker_buy_base": v * 0.52,
+        "taker_buy_quote": v * c * 0.52,
+        "is_closed": True,
+    }
+
+
+def test_sr_clustering_creates_multi_touch_bands() -> None:
+    candles: List[Dict[str, Any]] = []
+    # Construct two clear rejection swing highs near 105.0 and two swing lows near 95.0
+    prices = [
+        100, 102, 105.0, 102, 99,
+        97, 95.0, 98, 101, 103,
+        105.1, 102, 99, 96.5, 95.1,
+        97.5, 100.0, 101.0, 100.5, 100.2,
+    ]
+    for i, px in enumerate(prices):
+        candles.append(_make_candle(i, px - 0.3, px + 0.4, px - 0.4, px))
+
+    zones = cluster_sr_zones(candles, timeframe="15m", atr_val=1.2, max_zones=5)
+    assert len(zones) >= 2
+    roles = {z["role"] for z in zones}
+    assert "RESISTANCE" in roles
+    assert "SUPPORT" in roles
+    for z in zones:
+        assert z["top"] > z["bottom"]
+        assert z["touches"] >= 1
+
+
+def test_fvg_detection_and_mitigation() -> None:
+    # 3-candle Bullish FVG: c[0].high = 101, c[1] impulse, c[2].low = 104 => gap [101, 104]
+    candles = [
+        _make_candle(0, 99.0, 101.0, 98.5, 100.5),
+        _make_candle(1, 100.5, 105.0, 100.4, 104.8),
+        _make_candle(2, 104.5, 106.0, 104.0, 105.5),
+        _make_candle(3, 105.5, 106.2, 104.5, 105.8),
+    ]
+    fvgs = detect_fvgs(candles)
+    assert len(fvgs) == 1
+    assert fvgs[0]["type"] == "BULL_FVG"
+    assert math.isclose(fvgs[0]["bottom"], 101.0)
+    assert math.isclose(fvgs[0]["top"], 104.0)
+
+    # Add a candle whose wick completely fills below 101.0 => FVG should disappear
+    candles.append(_make_candle(4, 105.0, 105.2, 100.5, 102.0))
+    fvgs_after = detect_fvgs(candles)
+    assert all(f["type"] != "BULL_FVG" for f in fvgs_after)
+
+
+def test_liquidity_sweep_detection() -> None:
+    candles: List[Dict[str, Any]] = []
+    # Build baseline with a clear swing low at index 5 (low = 95.0)
+    base = [100, 99, 98, 97, 96.5, 95.5, 97, 98, 99, 98.5, 98, 97.5, 97.0]
+    for i, px in enumerate(base):
+        lo = 95.0 if i == 5 else px - 0.3
+        candles.append(_make_candle(i, px, px + 0.4, lo, px, v=1000.0))
+
+    # Append sweep candle: pierces 95.0 down to 94.1 on 2.8x volume, closes back above at 96.2
+    candles.append(_make_candle(len(candles), 96.8, 97.0, 94.1, 96.2, v=2800.0))
+
+    tf = analyze_timeframe(candles, "15m")
+    sweeps = tf["structure"]["sweeps"]
+    assert any(s["type"] == "BULL_SWEEP" and math.isclose(s["swept_level"], 95.0) for s in sweeps)
+
+
+def test_derivatives_trap_and_squeeze_flags() -> None:
+    now_ms = 1_760_000_000_000
+    next_funding_soon = now_ms + 8 * 60 * 1000  # 8 minutes away (< 15m whipsaw window)
+
+    res = evaluate_derivatives_traps(
+        mark_price=102.0,
+        index_price=100.0,  # +2.0% basis (> 1.5% BASIS_DIVERGENCE)
+        funding_rate_pct=-0.12,  # Extreme negative funding
+        next_funding_ms=next_funding_soon,
+        oi_delta_1h_pct=3.5,  # Rising OI => SQUEEZE_ALERT + SHORT_SQUEEZE_RISK
+        price_change_1h_pct=2.4,
+        stretch_4h_ma25_pct=10.5,  # > 8% => 4H_OVEREXTENDED
+        stretch_4h_ma99_pct=16.0,
+        now_ms=now_ms,
+    )
+    codes = set(res["flag_codes"])
+    assert "EXTREME_FUNDING" in codes
+    assert "SQUEEZE_ALERT" in codes
+    assert "FUNDING_WHIPSAW" in codes
+    assert "BASIS_DIVERGENCE" in codes
+    assert "SHORT_SQUEEZE_RISK" in codes
+    assert "4H_OVEREXTENDED" in codes
+
+    # Test OI Flush separately
+    flush = evaluate_derivatives_traps(
+        mark_price=98.0,
+        index_price=98.0,
+        funding_rate_pct=0.01,
+        next_funding_ms=now_ms + 3600_000,
+        oi_delta_1h_pct=-4.2,
+        price_change_1h_pct=-2.5,
+        now_ms=now_ms,
+    )
+    assert "OI_FLUSH" in flush["flag_codes"]
+
+
+def test_position_size_and_leverage_throttling() -> None:
+    # Normal regime: $1,000 balance, 1% risk ($10), entry $100, SL $98 ($2 stop => 5 coins, $500 notional)
+    normal = calculate_position_size(
+        account_balance=1000.0,
+        risk_pct=1.0,
+        entry_price=100.0,
+        stop_loss=98.0,
+        step_size=0.1,
+        atr_15m_pct=0.9,
+        funding_rate_pct=0.01,
+        funding_interval_hours=8,
+    )
+    assert normal["valid"] is True
+    assert normal["side"] == "LONG"
+    assert math.isclose(normal["qty_coins"], 5.0)
+    assert math.isclose(normal["notional_usdt"], 500.0)
+    assert normal["recommended_leverage"] == 5
+    assert normal["liq_buffer_safe"] is True
+
+    # High volatility / extreme funding: leverage must throttle down to 2x
+    volatile = calculate_position_size(
+        account_balance=1000.0,
+        risk_pct=1.0,
+        entry_price=0.00600,
+        stop_loss=0.00570,
+        step_size=1.0,
+        atr_15m_pct=3.8,
+        funding_rate_pct=-0.15,
+        funding_interval_hours=4,
+    )
+    assert volatile["recommended_leverage"] == 2
+    assert volatile["qty_coins"] == 33333.0
+
+
+def test_silent_macro_and_rr_rejection() -> None:
+    k4h = [_make_candle(i, 100 + i * 0.2, 101 + i * 0.2, 99.5 + i * 0.2, 100.5 + i * 0.2, step_sec=14400) for i in range(40)]
+    k1d = [_make_candle(i, 95 + i * 0.5, 97 + i * 0.5, 94 + i * 0.5, 96 + i * 0.5, step_sec=86400) for i in range(35)]
+    macro = analyze_silent_macro(k4h, k1d, current_price=108.0)
+    assert "candles" not in macro  # Strict rule: never emit raw 4H/1D candle arrays
+    assert macro["bias_1d"] in ("BULLISH", "BEARISH", "RANGE")
+
+    # Force a compressed macro ceiling right above entry so Play A has R:R < 2.0 and gets rejected
+    k15 = [_make_candle(i, 100.0, 100.6, 99.4, 100.1) for i in range(35)]
+    tf15 = analyze_timeframe(k15, "15m")
+    tf1h = analyze_timeframe(k15, "1h")
+    tight_macro = {
+        **macro,
+        "nearest_ceiling": {
+            "timeframe": "4H",
+            "role": "RESISTANCE",
+            "bottom": 100.9,
+            "top": 101.2,
+            "mid": 101.05,
+            "distance_pct": 0.8,
+            "label": "4H Resistance",
+        },
+    }
+    traps = evaluate_derivatives_traps(100.1, 100.1, 0.01, int(time.time() * 1000) + 3600_000)
+    verdict = generate_master_verdict("TESTUSDT", tf15, tf1h, tight_macro, traps, {}, 0.01, tick_size=0.01)
+    assert verdict["play_a"]["rr_ratio"] < 2.0
+    assert verdict["play_a"]["valid"] is False
+    assert "REJECTED" in verdict["play_a"]["status"]
+    assert "liquidity" in verdict["play_a"]
+    assert "management" in verdict["play_a"]
+    assert "liquidity_overview" in verdict
+
+
+def test_whale_liquidity_map_eqh_eql_and_liquidation_clusters() -> None:
+    candles: List[Dict[str, Any]] = []
+    # Build Equal Highs (EQH Short Stops) near 105.0 and Equal Lows (EQL Long Stops) near 95.0, then settle at 100.0
+    series = [
+        100.0, 102.0, 103.5, 105.0, 103.0, 101.0, 99.0,
+        97.0, 95.0, 97.5, 100.0, 103.0, 104.95, 102.5,
+        100.0, 97.0, 95.05, 97.5, 99.0, 100.5, 101.0,
+        100.4, 99.8, 100.1, 100.0, 100.2, 100.0, 100.1,
+    ]
+    for i, px in enumerate(series):
+        hi = 105.0 if px >= 104.9 else px + 0.35
+        lo = 95.0 if px <= 95.1 else px - 0.35
+        candles.append(_make_candle(i, px - 0.2, hi, lo, px, v=1500.0))
+
+    lmap = analyze_liquidity_map(
+        candles,
+        current_price=100.1,
+        atr_val=1.1,
+        timeframe="15m",
+        funding_rate_pct=-0.06,
+        oi_delta_1h_pct=2.5,
+    )
+    assert len(lmap["short_liq_pools"]) >= 2
+    assert len(lmap["long_liq_pools"]) >= 2
+    assert all(p["price"] > 100.1 for p in lmap["short_liq_pools"])
+    assert all(p["price"] < 100.1 for p in lmap["long_liq_pools"])
+    assert any("EQH" in p["leverage_tag"] or "50x" in p["leverage_tag"] for p in lmap["short_liq_pools"])
+    assert any("EQL" in p["leverage_tag"] or "50x" in p["leverage_tag"] for p in lmap["long_liq_pools"])
+    assert lmap["nearest_short_liq"] is not None
+    assert lmap["nearest_long_liq"] is not None
+
+
+@pytest.mark.asyncio
+async def test_live_binance_rest_connectivity_btc_and_bigtime() -> None:
+    client = BinanceFuturesClient()
+    try:
+        meta = await client.get_exchange_info()
+        assert "BTCUSDT" in meta
+        intervals = await client.get_funding_info()
+        assert isinstance(intervals, dict)
+
+        target_symbols = ["BTCUSDT"]
+        if "BIGTIMEUSDT" in meta:
+            target_symbols.append("BIGTIMEUSDT")
+        else:
+            # Fallback to another active altcoin if BIGTIMEUSDT is ever delisted on exchange
+            alt = next(s for s in meta if s not in ("BTCUSDT", "ETHUSDT"))
+            target_symbols.append(alt)
+
+        for sym in target_symbols:
+            prem = await client.get_premium_index(sym)
+            assert prem["symbol"] == sym
+            assert prem["mark_price"] > 0
+            assert prem["index_price"] > 0
+            assert prem["funding_interval_hours"] in (1, 2, 4, 8)
+
+            klines = await client.get_klines(sym, "15m", limit=30)
+            assert len(klines) == 30
+            assert klines[-1]["close"] > 0
+    finally:
+        await client.close()

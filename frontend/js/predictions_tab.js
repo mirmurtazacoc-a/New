@@ -1,0 +1,351 @@
+/**
+ * Tab 3 Controller: Market-Wide A+ Predicted Trades Feed & Live Entry -> TP1 (BE) -> TP2 / SL Tracker
+ */
+(function () {
+  class PredictionsTabUI {
+    constructor() {
+      this.payload = null;
+      this.filter = 'ALL';
+      this.onOpenSetup = null;
+    }
+
+    init({ onOpenSetup }) {
+      this.onOpenSetup = onOpenSetup;
+
+      document.querySelectorAll('#pred-filter-bar .pf-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('#pred-filter-bar .pf-btn').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+          this.filter = btn.dataset.pf || 'ALL';
+          this.render();
+        });
+      });
+
+      const scanBtn = document.getElementById('btn-pred-rescan');
+      scanBtn?.addEventListener('click', async () => {
+        scanBtn.disabled = true;
+        scanBtn.textContent = 'Scanning...';
+        try {
+          const res = await fetch('/api/predictions/scan', { method: 'POST' });
+          const data = await res.json();
+          this.update(data);
+        } catch (err) {
+          console.error('Manual prediction scan failed:', err);
+        } finally {
+          scanBtn.disabled = false;
+          scanBtn.textContent = '↻ Scan Market Now';
+        }
+      });
+
+      const trainBtn = document.getElementById('btn-pred-ml-train');
+      trainBtn?.addEventListener('click', async () => {
+        trainBtn.disabled = true;
+        trainBtn.textContent = 'Training...';
+        try {
+          const res = await fetch('/api/ml/train', { method: 'POST' });
+          const out = await res.json();
+          if (out.predictions) this.update(out.predictions);
+          if (out.autobot && window.PerpPulseAutoBotTab) window.PerpPulseAutoBotTab.update(out.autobot);
+        } catch (err) {
+          console.error('Manual ML retrain failed:', err);
+        } finally {
+          trainBtn.disabled = false;
+          trainBtn.textContent = '↻ Train AI';
+        }
+      });
+    }
+
+    update(data) {
+      if (!data) return;
+      this.payload = data;
+      const st = data.stats || {};
+
+      // Top nav badge
+      const navCnt = document.getElementById('nav-pred-count');
+      if (navCnt) navCnt.textContent = st.active_signals ?? 0;
+
+      // Scoreboard strip
+      const setTxt = (id, v) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = v;
+      };
+      setTxt('pred-stat-active', st.active_signals ?? 0);
+      setTxt('pred-stat-aplus', st.a_plus_count ?? 0);
+      setTxt('pred-stat-intrade', st.in_trade_count ?? 0);
+
+      const openR = Number(st.open_unrealized_r || 0);
+      const openEl = document.getElementById('pred-stat-openr');
+      if (openEl) {
+        openEl.textContent = `${openR >= 0 ? '+' : ''}${openR.toFixed(2)}R`;
+        openEl.className = 'chip-v mono ' + (openR >= 0 ? 'bull-txt' : 'bear-txt');
+      }
+
+      setTxt(
+        'pred-stat-wr',
+        st.verified_win_rate_pct !== null && st.verified_win_rate_pct !== undefined
+          ? `${st.verified_win_rate_pct}% (${st.resolved_count})`
+          : `Calibrating (${st.in_trade_count || 0} live)`
+      );
+
+      const cumR = Number(st.cumulative_realized_r || 0);
+      const cumEl = document.getElementById('pred-stat-cumr');
+      if (cumEl) {
+        cumEl.textContent = `${cumR >= 0 ? '+' : ''}${cumR.toFixed(2)}R`;
+        cumEl.className = 'chip-v mono ' + (cumR >= 0 ? 'bull-txt' : 'bear-txt');
+      }
+
+      if (data.last_scan_ms) {
+        const d = new Date(data.last_scan_ms);
+        setTxt('pred-last-scan', `Updated ${d.toLocaleTimeString()}`);
+      }
+
+      this._renderMlTelemetry(data.ml_model);
+      this.render();
+    }
+
+    _renderMlTelemetry(ml) {
+      if (!ml) return;
+      const m = ml.metrics || {};
+      const badge = document.getElementById('pred-ml-badge');
+      if (badge) {
+        badge.textContent = `v${ml.model_version || 1} • ${ml.promoted_linear ? 'L2 + BAYES ACTIVE' : 'BAYES GUARDED'}`;
+        badge.className = 'trap-pill mono ' + (ml.promoted_linear ? 'clear' : 'info');
+      }
+      const setEl = (id, v) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = v;
+      };
+      setEl('pred-ml-samples', `${ml.total_samples || 0} (${m.train_samples || 0}T/${m.val_samples || 0}V)`);
+      if (m.val_brier_score !== undefined) {
+        const lift = Number(m.brier_lift_vs_baseline || 0);
+        setEl('pred-ml-brier', `${Number(m.val_brier_score).toFixed(3)} (${lift >= 0 ? '↓' : '↑'}${Math.abs(lift).toFixed(3)})`);
+      }
+      setEl('pred-ml-topwr', m.val_top_half_win_rate_pct !== undefined ? `${m.val_top_half_win_rate_pct}%` : '—');
+      const qSyms = Object.keys(ml.quarantined_symbols || {});
+      const qArchs = Object.keys(ml.quarantined_archetypes || {});
+      setEl('pred-ml-quar', `${qSyms.length}c / ${qArchs.length}a`);
+
+      const featBox = document.getElementById('pred-ml-features');
+      if (featBox) {
+        const topF = (m.feature_importances || []).slice(0, 4);
+        featBox.innerHTML = topF
+          .map((f) => {
+            const w = Number(f.log_odds_weight || 0);
+            const cls = w >= 0 ? 'pos' : 'neg';
+            return `<span class="ml-feat-pill ${cls}" title="Standardized Log-Odds Weight: ${w.toFixed(3)} | E[R] Weight: ${Number(f.expected_r_weight || 0).toFixed(3)}">${f.label} ${w >= 0 ? '+' : ''}${w.toFixed(2)}</span>`;
+          })
+          .join('');
+      }
+
+      const sliceBox = document.getElementById('pred-ml-slices');
+      if (sliceBox) {
+        const bestSym = (ml.top_symbols || [])
+          .slice(0, 3)
+          .map((s) => `${s.symbol.replace('USDT', '')} (${Math.round(s.posterior_win_prob * 100)}%)`)
+          .join(', ');
+        const blockedParts = [
+          ...qSyms.slice(0, 3).map((x) => x.replace('USDT', '')),
+          ...qArchs.slice(0, 2),
+        ];
+        const qTxt = blockedParts.length ? `Blocked: ${blockedParts.join(', ')}` : '0 slices quarantined';
+        sliceBox.innerHTML = `<span class="bull-txt">Top Edge: ${bestSym || 'Calibrating'}</span> • <span class="bear-txt">${qTxt}</span>`;
+      }
+    }
+
+    render() {
+      const grid = document.getElementById('pred-cards-grid');
+      const ledgerBody = document.getElementById('pred-ledger-tbody');
+      if (!grid || !ledgerBody || !this.payload) return;
+
+      const active = this.payload.active_signals || [];
+      const resolved = this.payload.resolved_signals || [];
+
+      const filtered = active.filter((s) => {
+        if (this.filter === 'TOP_GRADES') return s.grade === 'A+' || s.grade === 'A';
+        if (this.filter === 'ACTIONABLE_NOW')
+          return ['ENTER_NOW', 'IN_TRADE', 'TP1_LOCKED'].includes(s.lifecycle);
+        if (this.filter === '15m') return s.timeframe === '15m';
+        if (this.filter === '5m') return s.timeframe === '5m';
+        return true;
+      });
+
+      if (!filtered.length) {
+        grid.innerHTML = `<div class="sidebar-card" style="grid-column: 1 / -1; text-align:center; padding:26px;">
+          <div style="font-size:13px;font-weight:700;color:#f0b90b">Scanning Active Binance Movers for High-Conviction Setups...</div>
+          <div class="muted" style="margin-top:6px">Click "↻ Scan Market Now" or switch filter to "All Ranked" to view incoming A+ / A walk-forward setups.</div>
+        </div>`;
+      } else {
+        grid.innerHTML = filtered.map((s) => this._renderCardHtml(s)).join('');
+        grid.querySelectorAll('[data-open-sig]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const id = btn.dataset.openSig;
+            const sig = active.find((x) => x.id === id);
+            if (sig && this.onOpenSetup) this.onOpenSetup(sig);
+          });
+        });
+      }
+
+      // Render Right Ledger: Live In-Trade + Armed + Resolved History
+      const ledgerRows = [...active, ...resolved];
+      if (!ledgerRows.length) {
+        ledgerBody.innerHTML = `<tr><td colspan="6" class="muted" style="text-align:center;padding:16px">Waiting for initial scan...</td></tr>`;
+      } else {
+        ledgerBody.innerHTML = ledgerRows
+          .map((s) => {
+            const p = s.price_precision ?? 4;
+            const entryPx = Number(s.fill_price || s.entry_price || 0).toFixed(p);
+            const livePx = Number(s.live_price || 0).toFixed(p);
+            const slPx = Number(s.active_stop_loss || s.stop_loss || 0).toFixed(p);
+            const isResolved = s.realized_r !== null && s.realized_r !== undefined;
+            const rVal = isResolved ? Number(s.realized_r) : Number(s.unrealized_r || 0);
+            const rStr =
+              s.lifecycle === 'ARMED' || s.lifecycle === 'ENTER_NOW'
+                ? '—'
+                : `${rVal >= 0 ? '+' : ''}${rVal.toFixed(2)}R`;
+            const rCls = rVal > 0 ? 'bull-txt' : rVal < 0 ? 'bear-txt' : 'muted';
+
+            return `<tr data-ledger-sym="${s.symbol}" data-ledger-tab="${s.tab_target}">
+              <td class="mono"><strong>${s.symbol}</strong> <span class="muted">${s.timeframe}</span></td>
+              <td><span class="side-tag ${s.side === 'LONG' ? 'bull' : 'bear'}">${s.side}</span></td>
+              <td><span class="lc-pill ${s.lifecycle}">${s.lifecycle.replace('_', ' ')}</span></td>
+              <td class="num">${entryPx}</td>
+              <td class="num">${livePx}<div class="muted" style="font-size:9px">SL ${slPx}</div></td>
+              <td class="num ${rCls}"><strong>${rStr}</strong></td>
+            </tr>`;
+          })
+          .join('');
+
+        ledgerBody.querySelectorAll('tr[data-ledger-sym]').forEach((tr) => {
+          tr.addEventListener('click', () => {
+            const sym = tr.dataset.ledgerSym;
+            const sig = ledgerRows.find((x) => x.symbol === sym);
+            if (sig && this.onOpenSetup) this.onOpenSetup(sig);
+          });
+        });
+      }
+    }
+
+    _renderCardHtml(s) {
+      const p = s.price_precision ?? 4;
+      const gradeCls = s.grade === 'A+' ? 'aplus' : s.grade === 'A' ? 'a' : 'b';
+      const cardBorder = s.grade === 'A+' ? 'grade-aplus' : s.grade === 'A' ? 'grade-a' : '';
+      const wf = s.walk_forward || {};
+      const wfTxt =
+        wf.sample_trades > 0
+          ? `Backtest: ${wf.wins}W-${wf.losses}L (${wf.win_rate_pct}% WR, PF ${wf.profit_factor})`
+          : 'Bayesian Prior Calibrated';
+
+      const lcLabels = {
+        ENTER_NOW: '⚡ ENTER NOW (IN ZONE)',
+        ARMED: '🎯 ARMED LIMIT',
+        IN_TRADE: `🔥 IN-TRADE (${s.unrealized_r >= 0 ? '+' : ''}${Number(s.unrealized_r).toFixed(2)}R)`,
+        TP1_LOCKED: `✅ TP1 HIT • SL AT BE (${s.unrealized_r >= 0 ? '+' : ''}${Number(s.unrealized_r).toFixed(2)}R)`,
+      };
+      const lcText = lcLabels[s.lifecycle] || s.lifecycle;
+
+      const reasons = (s.rationale || []).map((r) => `<li>${r}</li>`).join('');
+      const lc = s.liquidity_context || {};
+      const mg = s.management || {};
+      const sLiq = lc.short_liq_above;
+      const lLiq = lc.long_liq_below;
+      const drawMode = lc.liquidity_draw || 'BALANCED_LIQ_RANGE';
+      const drawBadge =
+        drawMode === 'SHORT_LIQ_MAGNET_UP'
+          ? '<span class="liq-draw-pill UP">🧲 MAGNET ↑ SHORT LIQ</span>'
+          : drawMode === 'LONG_LIQ_MAGNET_DOWN'
+          ? '<span class="liq-draw-pill DOWN">🧲 MAGNET ↓ LONG LIQ</span>'
+          : '<span class="liq-draw-pill RANGE">2-SIDED LIQ</span>';
+
+      const sLiqTxt = sLiq
+        ? `${Number(sLiq.price).toFixed(p)} (+${Number(sLiq.distance_pct).toFixed(2)}% • ${sLiq.heat}🔥)`
+        : `${Number(s.side === 'LONG' ? s.tp2 : s.stop_loss).toFixed(p)} (Short Stops)`;
+      const lLiqTxt = lLiq
+        ? `${Number(lLiq.price).toFixed(p)} (${Number(lLiq.distance_pct).toFixed(2)}% • ${lLiq.heat}🔥)`
+        : `${Number(s.side === 'SHORT' ? s.tp2 : s.stop_loss).toFixed(p)} (Long Stops)`;
+
+      const obiPart =
+        lc.obi !== undefined && lc.obi !== 0
+          ? ` • OBI ${lc.obi >= 0 ? '+' : ''}${Number(lc.obi).toFixed(2)} (${lc.obi_state || 'BOOK'})`
+          : '';
+      const fundPart =
+        lc.funding_rate_pct !== undefined
+          ? `Fund ${lc.funding_rate_pct >= 0 ? '+' : ''}${Number(lc.funding_rate_pct).toFixed(3)}%`
+          : '';
+      const slGuardTxt = lc.sl_guard || 'Stop-Hunt Protected ATR Guard';
+      const beLockTxt = mg.be_lock_price
+        ? `BE Lock @ ${Number(mg.be_lock_price).toFixed(p)}`
+        : `TP1 Locks SL → Breakeven`;
+      const targetMagTxt = lc.target_magnet || 'Opposing Liquidity Magnet';
+      const sq = lc.squeeze_intel;
+      const sqRowHtml =
+        sq && sq.phase && sq.phase !== 'NEUTRAL'
+          ? `<div style="margin-bottom:2px"><span class="sqz-pill ${sq.action_side === 'LONG' ? 'go-long' : 'go-short'}">${sq.badge} (${sq.score})</span> <span class="muted">${sq.reason || ''}</span></div>`
+          : '';
+
+      return `<article class="pred-sig-card ${cardBorder}">
+        <div class="pred-card-top">
+          <div class="pred-sym-cluster">
+            <span class="grade-badge ${gradeCls}">${s.grade}</span>
+            <span class="pred-sym mono">${s.symbol}</span>
+            <span class="side-tag ${s.side === 'LONG' ? 'bull' : 'bear'}">${s.side}</span>
+            <span class="tf-badge">${s.timeframe}</span>
+          </div>
+          <span class="lc-pill ${s.lifecycle}">${lcText}</span>
+        </div>
+
+        <div class="pred-archetype-row">
+          <strong class="accent-txt">${s.archetype}</strong>
+          <span class="mono">Win Prob: <strong class="bull-txt">${s.win_prob_pct}%</strong>${s.ml_calibration ? ` <span class="muted" title="Online AI v${s.ml_calibration.model_version} Calibration Shift">(${s.ml_calibration.prob_delta_pct >= 0 ? '+' : ''}${s.ml_calibration.prob_delta_pct}% AI)</span>` : ''} • E[R]: <strong>+${s.expected_r}R</strong></span>
+        </div>
+
+        <div class="pred-price-grid mono">
+          <div class="pp-cell">
+            <span class="k">Entry (Live ${Number(s.live_price).toFixed(p)})</span>
+            <span class="v accent-txt">${Number(s.entry_price).toFixed(p)}</span>
+          </div>
+          <div class="pp-cell">
+            <span class="k">Protected SL</span>
+            <span class="v bear-txt">${Number(s.active_stop_loss || s.stop_loss).toFixed(p)}</span>
+          </div>
+          <div class="pp-cell">
+            <span class="k">TP1 (50% + BE)</span>
+            <span class="v bull-txt">${Number(s.tp1).toFixed(p)}</span>
+          </div>
+          <div class="pp-cell">
+            <span class="k">TP2 (Liq Magnet)</span>
+            <span class="v bull-txt">${Number(s.tp2).toFixed(p)}</span>
+          </div>
+        </div>
+
+        <div class="pred-liq-strip mono">
+          <div class="wl-cell short-side">
+            <span class="k">Short Liq ↑ (BSL)</span>
+            <span class="v" title="${sLiq?.label || 'Short Stop Pool'}">${sLiqTxt}</span>
+          </div>
+          <div class="wl-cell long-side">
+            <span class="k">Long Liq ↓ (SSL)</span>
+            <span class="v" title="${lLiq?.label || 'Long Stop Pool'}">${lLiqTxt}</span>
+          </div>
+        </div>
+
+        <div class="pred-mgmt-bar mono">
+          ${sqRowHtml}
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:4px">
+            <span>🛡️ <strong>${slGuardTxt}</strong></span>
+            ${drawBadge}
+          </div>
+          <div class="muted" style="margin-top:2px">📋 ${beLockTxt} • 50% TP1 Scale • 50% Runner → <strong>${targetMagTxt}</strong> ${fundPart ? '• ' + fundPart : ''}${obiPart}</div>
+        </div>
+
+        <ul class="rationale-list">${reasons}</ul>
+
+        <div class="pred-card-foot">
+          <span class="muted mono">${wfTxt} • R:R 1:${s.rr_ratio} • Max ${s.max_leverage}x</span>
+          <button class="mini-action-btn" data-open-sig="${s.id}">Open Chart &amp; Sizer →</button>
+        </div>
+      </article>`;
+    }
+  }
+
+  window.PerpPulsePredictionsTab = new PredictionsTabUI();
+})();

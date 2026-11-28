@@ -1,0 +1,1938 @@
+"""Deterministic Technical, SMC Structure, Silent 4H/1D Macro & Confluence Engine."""
+from __future__ import annotations
+
+import math
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+from backend import config
+
+
+# ---------------------------------------------------------------------------
+# 1. Core Technical Indicators (MA, UTC Session VWAP, RSI + Div, ATR, RVOL)
+# ---------------------------------------------------------------------------
+
+def compute_sma(values: np.ndarray, period: int) -> np.ndarray:
+    """Compute Simple Moving Average with NaN padding for initial lookback."""
+    n = len(values)
+    out = np.full(n, np.nan, dtype=float)
+    if n < period or period <= 0:
+        return out
+    csum = np.cumsum(np.insert(values, 0, 0.0))
+    out[period - 1 :] = (csum[period:] - csum[:-period]) / float(period)
+    return out
+
+
+def compute_atr(highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, period: int = 14) -> np.ndarray:
+    """Wilder's Average True Range (ATR)."""
+    n = len(closes)
+    out = np.full(n, np.nan, dtype=float)
+    if n == 0:
+        return out
+    tr = np.zeros(n, dtype=float)
+    tr[0] = highs[0] - lows[0]
+    if n > 1:
+        prev_c = closes[:-1]
+        tr[1:] = np.maximum(
+            highs[1:] - lows[1:],
+            np.maximum(np.abs(highs[1:] - prev_c), np.abs(lows[1:] - prev_c)),
+        )
+    if n < period:
+        out[-1] = float(np.mean(tr))
+        return out
+    out[period - 1] = float(np.mean(tr[:period]))
+    alpha = 1.0 / float(period)
+    for i in range(period, n):
+        out[i] = out[i - 1] * (1.0 - alpha) + tr[i] * alpha
+    return out
+
+
+def compute_rsi(closes: np.ndarray, period: int = 14) -> np.ndarray:
+    """Wilder's Relative Strength Index (RSI)."""
+    n = len(closes)
+    out = np.full(n, np.nan, dtype=float)
+    if n <= period:
+        return out
+    deltas = np.diff(closes)
+    gains = np.where(deltas > 0, deltas, 0.0)
+    losses = np.where(deltas < 0, -deltas, 0.0)
+
+    avg_gain = float(np.mean(gains[:period]))
+    avg_loss = float(np.mean(losses[:period]))
+    out[period] = 100.0 if avg_loss == 0 else 100.0 - (100.0 / (1.0 + avg_gain / avg_loss))
+
+    for i in range(period, len(deltas)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+        if avg_loss == 0:
+            out[i + 1] = 100.0
+        else:
+            rs = avg_gain / avg_loss
+            out[i + 1] = 100.0 - (100.0 / (1.0 + rs))
+    return out
+
+
+def compute_session_vwap(candles: List[Dict[str, Any]]) -> np.ndarray:
+    """Compute intraday Session VWAP anchored to 00:00 UTC daily open."""
+    n = len(candles)
+    vwap = np.full(n, np.nan, dtype=float)
+    cum_pv = 0.0
+    cum_v = 0.0
+    current_day: Optional[int] = None
+
+    for i, c in enumerate(candles):
+        day_bucket = int(c["time"]) // 86400
+        if day_bucket != current_day:
+            current_day = day_bucket
+            cum_pv = 0.0
+            cum_v = 0.0
+        typical = (float(c["high"]) + float(c["low"]) + float(c["close"])) / 3.0
+        vol = max(float(c["volume"]), 0.0)
+        cum_pv += typical * vol
+        cum_v += vol
+        vwap[i] = (cum_pv / cum_v) if cum_v > 0 else float(c["close"])
+    return vwap
+
+
+def _series_points(candles: List[Dict[str, Any]], arr: np.ndarray) -> List[Dict[str, float]]:
+    pts: List[Dict[str, float]] = []
+    for c, val in zip(candles, arr):
+        if not np.isnan(val) and np.isfinite(val):
+            pts.append({"time": int(c["time"]), "value": float(val)})
+    return pts
+
+
+# ---------------------------------------------------------------------------
+# 2. Structural SMC Detectors: Pivots, Clustered S/R, Sweeps, BOS/CHoCH, FVGs
+# ---------------------------------------------------------------------------
+
+def detect_pivots(
+    candles: List[Dict[str, Any]], left: int = 3, right: int = 3
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Identify fractal Swing Highs and Swing Lows."""
+    n = len(candles)
+    swing_highs: List[Dict[str, Any]] = []
+    swing_lows: List[Dict[str, Any]] = []
+    if n < left + right + 1:
+        return swing_highs, swing_lows
+
+    highs = [float(c["high"]) for c in candles]
+    lows = [float(c["low"]) for c in candles]
+
+    for i in range(left, n - right):
+        h = highs[i]
+        l = lows[i]
+        is_sh = all(h >= highs[j] for j in range(i - left, i + right + 1) if j != i) and any(
+            h > highs[j] for j in range(i - left, i + right + 1) if j != i
+        )
+        is_sl = all(l <= lows[j] for j in range(i - left, i + right + 1) if j != i) and any(
+            l < lows[j] for j in range(i - left, i + right + 1) if j != i
+        )
+        if is_sh:
+            swing_highs.append({"index": i, "time": int(candles[i]["time"]), "price": h})
+        if is_sl:
+            swing_lows.append({"index": i, "time": int(candles[i]["time"]), "price": l})
+    return swing_highs, swing_lows
+
+
+def cluster_sr_zones(
+    candles: List[Dict[str, Any]],
+    timeframe: str = "15m",
+    atr_val: Optional[float] = None,
+    max_zones: int = 6,
+) -> List[Dict[str, Any]]:
+    """Cluster swing pivots into institutional horizontal S/R price bands (not thin lines)."""
+    if len(candles) < 10:
+        return []
+    last_close = float(candles[-1]["close"])
+    if atr_val is None or np.isnan(atr_val) or atr_val <= 0:
+        atr_arr = compute_atr(
+            np.array([c["high"] for c in candles], dtype=float),
+            np.array([c["low"] for c in candles], dtype=float),
+            np.array([c["close"] for c in candles], dtype=float),
+            14,
+        )
+        atr_val = float(atr_arr[-1]) if not np.isnan(atr_arr[-1]) else last_close * 0.006
+
+    left = 3 if timeframe in ("15m", "1h") else 2
+    right = 3 if timeframe in ("15m", "1h") else 2
+    sh, sl = detect_pivots(candles, left=left, right=right)
+    pivots = [{"price": p["price"], "time": p["time"], "kind": "H"} for p in sh] + [
+        {"price": p["price"], "time": p["time"], "kind": "L"} for p in sl
+    ]
+    if not pivots:
+        # Fallback to recent extremes
+        recent = candles[-min(len(candles), 40) :]
+        hi = max(float(c["high"]) for c in recent)
+        lo = min(float(c["low"]) for c in recent)
+        half = max(atr_val * 0.25, last_close * 0.0015)
+        return [
+            {
+                "timeframe": timeframe,
+                "role": "RESISTANCE",
+                "bottom": hi - half,
+                "top": hi + half,
+                "mid": hi,
+                "touches": 1,
+                "strength": 1.0,
+                "label": f"{timeframe} Resistance",
+            },
+            {
+                "timeframe": timeframe,
+                "role": "SUPPORT",
+                "bottom": lo - half,
+                "top": lo + half,
+                "mid": lo,
+                "touches": 1,
+                "strength": 1.0,
+                "label": f"{timeframe} Support",
+            },
+        ]
+
+    pivots.sort(key=lambda x: x["price"])
+    cluster_tol = max(atr_val * 0.45, last_close * 0.0025)
+    min_half_width = max(atr_val * 0.18, last_close * 0.0010)
+
+    clusters: List[List[Dict[str, Any]]] = []
+    for p in pivots:
+        if not clusters:
+            clusters.append([p])
+            continue
+        cur_mean = sum(x["price"] for x in clusters[-1]) / len(clusters[-1])
+        if abs(p["price"] - cur_mean) <= cluster_tol:
+            clusters[-1].append(p)
+        else:
+            clusters.append([p])
+
+    zones: List[Dict[str, Any]] = []
+    for grp in clusters:
+        prices = [x["price"] for x in grp]
+        mid = float(sum(prices) / len(prices))
+        raw_bot = float(min(prices))
+        raw_top = float(max(prices))
+        if (raw_top - raw_bot) < 2 * min_half_width:
+            bot = mid - min_half_width
+            top = mid + min_half_width
+        else:
+            bot = raw_bot - min_half_width * 0.3
+            top = raw_top + min_half_width * 0.3
+
+        touches = len(grp)
+        latest_touch = max(x["time"] for x in grp)
+        dist_pct = abs(mid - last_close) / max(last_close, 1e-12) * 100.0
+        # Score favors multi-touch zones that are relevant to current price
+        proximity_weight = 1.0 / (1.0 + dist_pct / 6.0)
+        strength = round(touches * 1.4 * proximity_weight, 2)
+        if last_close > top:
+            role = "SUPPORT"
+        elif last_close < bot:
+            role = "RESISTANCE"
+        else:
+            role = "ACTIVE_ZONE"
+
+        zones.append(
+            {
+                "timeframe": timeframe,
+                "role": role,
+                "bottom": bot,
+                "top": top,
+                "mid": mid,
+                "touches": touches,
+                "latest_time": latest_touch,
+                "distance_pct": round(((mid - last_close) / max(last_close, 1e-12)) * 100.0, 2),
+                "strength": strength,
+                "label": f"{timeframe} {'S/R Active' if role == 'ACTIVE_ZONE' else role.title()} ({touches}x)",
+            }
+        )
+
+    zones.sort(key=lambda z: (z["role"] == "ACTIVE_ZONE", z["strength"]), reverse=True)
+    return zones[:max_zones]
+
+
+def detect_rsi_divergence(
+    candles: List[Dict[str, Any]],
+    rsi_arr: np.ndarray,
+    swing_highs: List[Dict[str, Any]],
+    swing_lows: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Detect Bullish or Bearish RSI(14) divergence on recent swing pivots."""
+    result: Dict[str, Any] = {"type": "NONE", "label": "None"}
+    if len(swing_lows) >= 2:
+        p1, p2 = swing_lows[-2], swing_lows[-1]
+        r1, r2 = rsi_arr[p1["index"]], rsi_arr[p2["index"]]
+        if not np.isnan(r1) and not np.isnan(r2):
+            if p2["price"] < p1["price"] and r2 > r1 + 1.5 and r1 < 42:
+                return {
+                    "type": "BULLISH_DIV",
+                    "label": f"Bullish RSI Div ({r1:.0f}->{r2:.0f})",
+                    "time": p2["time"],
+                    "price": p2["price"],
+                }
+    if len(swing_highs) >= 2:
+        p1, p2 = swing_highs[-2], swing_highs[-1]
+        r1, r2 = rsi_arr[p1["index"]], rsi_arr[p2["index"]]
+        if not np.isnan(r1) and not np.isnan(r2):
+            if p2["price"] > p1["price"] and r2 < r1 - 1.5 and r1 > 58:
+                return {
+                    "type": "BEARISH_DIV",
+                    "label": f"Bearish RSI Div ({r1:.0f}->{r2:.0f})",
+                    "time": p2["time"],
+                    "price": p2["price"],
+                }
+    return result
+
+
+def detect_liquidity_sweeps(
+    candles: List[Dict[str, Any]],
+    swing_highs: List[Dict[str, Any]],
+    swing_lows: List[Dict[str, Any]],
+    vol_sma20: np.ndarray,
+    lookback_bars: int = 60,
+) -> List[Dict[str, Any]]:
+    """Detect wick sweeps of prior swing highs/lows that close back inside range with volume/wick rejection."""
+    n = len(candles)
+    if n < 10:
+        return []
+    sweeps: List[Dict[str, Any]] = []
+    start_idx = max(5, n - lookback_bars)
+    consumed_highs = set()
+    consumed_lows = set()
+
+    last_bull_idx = -10
+    last_bear_idx = -10
+
+    for i in range(start_idx, n):
+        c = candles[i]
+        hi = float(c["high"])
+        lo = float(c["low"])
+        cl = float(c["close"])
+        op = float(c["open"])
+        rng = max(hi - lo, 1e-12)
+        v_avg = float(vol_sma20[i]) if not np.isnan(vol_sma20[i]) and vol_sma20[i] > 0 else float(c["volume"])
+        rvol = float(c["volume"]) / max(v_avg, 1e-12)
+
+        # Bullish Sweep: pierces prior swing low and closes back above it
+        if i - last_bull_idx >= 4:
+            prior_lows = [p for p in swing_lows if p["index"] < i - 1 and p["index"] not in consumed_lows]
+            for pl in reversed(prior_lows[-4:]):
+                lvl = float(pl["price"])
+                lower_wick = min(op, cl) - lo
+                if lo < lvl and cl > lvl and (rvol >= 1.25 or (lower_wick / rng) >= 0.40):
+                    consumed_lows.add(pl["index"])
+                    last_bull_idx = i
+                    sweeps.append(
+                        {
+                            "type": "BULL_SWEEP",
+                            "direction": "LONG",
+                            "index": i,
+                            "time": int(c["time"]),
+                            "swept_level": lvl,
+                            "wick_extreme": lo,
+                            "close": cl,
+                            "rvol": round(rvol, 2),
+                            "label": f"Liq Sweep Low ({rvol:.1f}x Vol)",
+                        }
+                    )
+                    break
+
+        # Bearish Sweep: pierces prior swing high and closes back below it
+        if i - last_bear_idx >= 4:
+            prior_highs = [p for p in swing_highs if p["index"] < i - 1 and p["index"] not in consumed_highs]
+            for ph in reversed(prior_highs[-4:]):
+                lvl = float(ph["price"])
+                upper_wick = hi - max(op, cl)
+                if hi > lvl and cl < lvl and (rvol >= 1.25 or (upper_wick / rng) >= 0.40):
+                    consumed_highs.add(ph["index"])
+                    last_bear_idx = i
+                    sweeps.append(
+                        {
+                            "type": "BEAR_SWEEP",
+                            "direction": "SHORT",
+                            "index": i,
+                            "time": int(c["time"]),
+                            "swept_level": lvl,
+                            "wick_extreme": hi,
+                            "close": cl,
+                            "rvol": round(rvol, 2),
+                            "label": f"Liq Sweep High ({rvol:.1f}x Vol)",
+                        }
+                    )
+                    break
+
+    return sweeps[-5:]
+
+
+def detect_bos_choch(
+    candles: List[Dict[str, Any]],
+    swing_highs: List[Dict[str, Any]],
+    swing_lows: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], str]:
+    """Detect Break of Structure (BOS) and Change of Character (CHoCH) from candle closes."""
+    events: List[Dict[str, Any]] = []
+    if len(candles) < 10 or (not swing_highs and not swing_lows):
+        return events, "RANGE"
+
+    sh_by_confirm: Dict[int, Dict[str, Any]] = {p["index"] + 2: p for p in swing_highs}
+    sl_by_confirm: Dict[int, Dict[str, Any]] = {p["index"] + 2: p for p in swing_lows}
+
+    active_sh: Optional[Dict[str, Any]] = None
+    active_sl: Optional[Dict[str, Any]] = None
+    broken_sh_idx = -1
+    broken_sl_idx = -1
+    trend = "RANGE"
+
+    for i, c in enumerate(candles):
+        if i in sh_by_confirm:
+            active_sh = sh_by_confirm[i]
+        if i in sl_by_confirm:
+            active_sl = sl_by_confirm[i]
+
+        cl = float(c["close"])
+        if active_sh and active_sh["index"] != broken_sh_idx and cl > float(active_sh["price"]):
+            kind = "CHOCH_BULL" if trend == "DOWNTREND" else "BOS_BULL"
+            trend = "UPTREND"
+            broken_sh_idx = active_sh["index"]
+            events.append(
+                {
+                    "type": kind,
+                    "direction": "BULL",
+                    "label": "CHoCH ↑" if "CHOCH" in kind else "BOS ↑",
+                    "price": float(active_sh["price"]),
+                    "from_time": int(active_sh["time"]),
+                    "to_time": int(c["time"]),
+                    "index": i,
+                }
+            )
+        elif active_sl and active_sl["index"] != broken_sl_idx and cl < float(active_sl["price"]):
+            kind = "CHOCH_BEAR" if trend == "UPTREND" else "BOS_BEAR"
+            trend = "DOWNTREND"
+            broken_sl_idx = active_sl["index"]
+            events.append(
+                {
+                    "type": kind,
+                    "direction": "BEAR",
+                    "label": "CHoCH ↓" if "CHOCH" in kind else "BOS ↓",
+                    "price": float(active_sl["price"]),
+                    "from_time": int(active_sl["time"]),
+                    "to_time": int(c["time"]),
+                    "index": i,
+                }
+            )
+
+    return events[-6:], trend
+
+
+def detect_fvgs(candles: List[Dict[str, Any]], max_zones: int = 6) -> List[Dict[str, Any]]:
+    """Detect active (unfilled) 3-candle Fair Value Gaps (FVGs)."""
+    n = len(candles)
+    if n < 3:
+        return []
+    active_fvgs: List[Dict[str, Any]] = []
+    start = max(2, n - 90)
+
+    for i in range(start, n):
+        c0 = candles[i - 2]
+        c1 = candles[i - 1]
+        c2 = candles[i]
+        c0_hi = float(c0["high"])
+        c0_lo = float(c0["low"])
+        c2_hi = float(c2["high"])
+        c2_lo = float(c2["low"])
+
+        # Bullish FVG: candle[i].low > candle[i-2].high
+        if c2_lo > c0_hi:
+            gap_bot = c0_hi
+            gap_top = c2_lo
+            filled = False
+            for j in range(i + 1, n):
+                sub_lo = float(candles[j]["low"])
+                if sub_lo <= gap_bot:
+                    filled = True
+                    break
+                if sub_lo < gap_top:
+                    gap_top = sub_lo  # Track remaining unmitigated imbalance
+            if not filled and (gap_top - gap_bot) > 0:
+                active_fvgs.append(
+                    {
+                        "type": "BULL_FVG",
+                        "direction": "BULL",
+                        "bottom": gap_bot,
+                        "top": gap_top,
+                        "mid": (gap_bot + gap_top) / 2.0,
+                        "start_time": int(c1["time"]),
+                        "end_time": int(candles[-1]["time"]),
+                        "label": "Bull FVG",
+                    }
+                )
+
+        # Bearish FVG: candle[i].high < candle[i-2].low
+        elif c2_hi < c0_lo:
+            gap_bot = c2_hi
+            gap_top = c0_lo
+            filled = False
+            for j in range(i + 1, n):
+                sub_hi = float(candles[j]["high"])
+                if sub_hi >= gap_top:
+                    filled = True
+                    break
+                if sub_hi > gap_bot:
+                    gap_bot = sub_hi
+            if not filled and (gap_top - gap_bot) > 0:
+                active_fvgs.append(
+                    {
+                        "type": "BEAR_FVG",
+                        "direction": "BEAR",
+                        "bottom": gap_bot,
+                        "top": gap_top,
+                        "mid": (gap_bot + gap_top) / 2.0,
+                        "start_time": int(c1["time"]),
+                        "end_time": int(candles[-1]["time"]),
+                        "label": "Bear FVG",
+                    }
+                )
+
+    return active_fvgs[-max_zones:]
+
+
+def analyze_liquidity_map(
+    candles: List[Dict[str, Any]],
+    current_price: float,
+    atr_val: float,
+    timeframe: str = "15m",
+    funding_rate_pct: float = 0.0,
+    oi_delta_1h_pct: float = 0.0,
+    short_liq_15m_usd: float = 0.0,
+    long_liq_15m_usd: float = 0.0,
+) -> Dict[str, Any]:
+    """
+    Institutional Whale Liquidity & Liquidation Cluster Engine:
+    Maps resting UNMITIGATED Buy-Side Liquidity (BSL: Short Stops / Equal Highs + 10x/25x/50x/100x Short Liquidations)
+    and resting UNMITIGATED Sell-Side Liquidity (SSL: Long Stops / Equal Lows + 10x/25x/50x/100x Long Liquidations),
+    scores heat (0-99), and determines directional Liquidity Draw (Magnet Up vs Magnet Down).
+    """
+    empty_res: Dict[str, Any] = {
+        "timeframe": timeframe,
+        "short_liq_pools": [],
+        "long_liq_pools": [],
+        "nearest_short_liq": None,
+        "nearest_long_liq": None,
+        "major_short_magnet": None,
+        "major_long_magnet": None,
+        "liquidity_draw": "BALANCED_LIQ_RANGE",
+        "draw_bias_pts": 0,
+        "draw_summary": "Balanced two-sided liquidity; await sweep trigger",
+    }
+    n = len(candles)
+    if n < 12 or current_price <= 0:
+        return empty_res
+
+    atr = atr_val if (atr_val and not np.isnan(atr_val) and atr_val > 0) else current_price * 0.004
+    highs = np.array([float(c["high"]) for c in candles], dtype=float)
+    lows = np.array([float(c["low"]) for c in candles], dtype=float)
+    closes = np.array([float(c["close"]) for c in candles], dtype=float)
+    vols = np.array([float(c["volume"]) for c in candles], dtype=float)
+
+    left = 2 if timeframe in ("3m", "5m") else 3
+    sh, sl = detect_pivots(candles, left=left, right=left)
+    v_median = float(np.median(vols[-min(n, 60) :])) if n > 0 else 1.0
+    v_median = max(v_median, 1e-12)
+
+    # 1. Identify UNMITIGATED Resting Swing Highs (BSL = Short Stop-Losses above price)
+    unmitigated_sh: List[Dict[str, Any]] = []
+    for p in sh:
+        idx = int(p["index"])
+        px = float(p["price"])
+        if px <= current_price * 1.0002:
+            continue
+        # Check if any subsequent bar already swept clearly above this swing high
+        subsequent_max = float(np.max(highs[idx + 1 :])) if idx + 1 < n else px
+        if subsequent_max <= px + 0.04 * atr:
+            vol_ratio = float(vols[idx]) / v_median
+            unmitigated_sh.append(
+                {"price": px, "time": int(p["time"]), "index": idx, "vol_ratio": min(3.0, vol_ratio)}
+            )
+
+    # 2. Identify UNMITIGATED Resting Swing Lows (SSL = Long Stop-Losses below price)
+    unmitigated_sl: List[Dict[str, Any]] = []
+    for p in sl:
+        idx = int(p["index"])
+        px = float(p["price"])
+        if px >= current_price * 0.9998:
+            continue
+        subsequent_min = float(np.min(lows[idx + 1 :])) if idx + 1 < n else px
+        if subsequent_min >= px - 0.04 * atr:
+            vol_ratio = float(vols[idx]) / v_median
+            unmitigated_sl.append(
+                {"price": px, "time": int(p["time"]), "index": idx, "vol_ratio": min(3.0, vol_ratio)}
+            )
+
+    cluster_tol = max(0.24 * atr, current_price * 0.0014)
+    band_half = max(0.10 * atr, current_price * 0.0005)
+
+    def _cluster_stop_pools(raw_pivots: List[Dict[str, Any]], side_pain: str) -> List[Dict[str, Any]]:
+        if not raw_pivots:
+            return []
+        ordered = sorted(raw_pivots, key=lambda x: x["price"])
+        groups: List[List[Dict[str, Any]]] = []
+        for item in ordered:
+            if not groups:
+                groups.append([item])
+                continue
+            mean_px = sum(g["price"] for g in groups[-1]) / len(groups[-1])
+            if abs(item["price"] - mean_px) <= cluster_tol:
+                groups[-1].append(item)
+            else:
+                groups.append([item])
+
+        pools: List[Dict[str, Any]] = []
+        for grp in groups:
+            touches = len(grp)
+            avg_px = sum(g["price"] for g in grp) / touches
+            max_px = max(g["price"] for g in grp)
+            min_px = min(g["price"] for g in grp)
+            avg_vr = sum(g["vol_ratio"] for g in grp) / touches
+            recency_idx = max(g["index"] for g in grp)
+            recency_bonus = 8.0 if (n - 1 - recency_idx) <= 35 else 3.0
+            is_equal = touches >= 2
+            base_heat = (76.0 if is_equal else 56.0) + min(14.0, (touches - 1) * 7.5) + min(8.0, avg_vr * 3.2) + recency_bonus
+            dist_pct = ((avg_px - current_price) / current_price) * 100.0
+            if side_pain == "SHORT_LIQ":
+                kind = "EQH_SHORT_STOPS" if is_equal else "BSL_SHORT_STOPS"
+                tag = f"EQH×{touches}" if is_equal else "BSL"
+                lbl = f"BSL Short Stops ({tag})"
+            else:
+                kind = "EQL_LONG_STOPS" if is_equal else "SSL_LONG_STOPS"
+                tag = f"EQL×{touches}" if is_equal else "SSL"
+                lbl = f"SSL Long Stops ({tag})"
+
+            pools.append(
+                {
+                    "price": avg_px,
+                    "band_low": min(min_px, avg_px) - band_half,
+                    "band_high": max(max_px, avg_px) + band_half,
+                    "kind": kind,
+                    "side_pain": side_pain,
+                    "leverage_tag": tag,
+                    "touches": touches,
+                    "heat": int(round(min(98.0, base_heat))),
+                    "distance_pct": round(dist_pct, 3),
+                    "start_time": int(min(g["time"] for g in grp)),
+                    "label": lbl,
+                }
+            )
+        return pools
+
+    short_pools = _cluster_stop_pools(unmitigated_sh, "SHORT_LIQ")
+    long_pools = _cluster_stop_pools(unmitigated_sl, "LONG_LIQ")
+
+    # 3. Estimate Leveraged Liquidation Clusters (anchored to high-volume OI accumulation nodes & Session VWAP)
+    recent_slice = min(n, 48 if timeframe in ("15m", "1h") else 60)
+    sub_closes = closes[-recent_slice:]
+    sub_vols = vols[-recent_slice:]
+    vwap_arr = compute_session_vwap(candles[-recent_slice:])
+    session_vwap_px = float(vwap_arr[-1]) if len(vwap_arr) and not np.isnan(vwap_arr[-1]) else float(np.mean(sub_closes))
+    vol_weights = np.maximum(sub_vols, 1e-9)
+    vw_anchor = float(np.sum(sub_closes * vol_weights) / np.sum(vol_weights))
+    oi_entry_anchor = 0.55 * vw_anchor + 0.45 * session_vwap_px
+
+    # Also anchor high-leverage scalper entries to the recent 14-bar local high/low impulse origin
+    recent_hi_anchor = float(np.max(highs[-min(n, 20) :]))
+    recent_lo_anchor = float(np.min(lows[-min(n, 20) :]))
+
+    if timeframe in ("3m", "5m"):
+        lev_specs = [
+            ("100x", 0.0085, 68.0),
+            ("50x", 0.0175, 74.0),
+            ("25x", 0.0360, 66.0),
+        ]
+    else:
+        lev_specs = [
+            ("50x", 0.0175, 72.0),
+            ("25x", 0.0365, 78.0),
+            ("10x", 0.0920, 65.0),
+        ]
+
+    # Funding & OI positioning heat modifiers
+    short_crowd_boost = (
+        (10.0 if funding_rate_pct <= -0.04 else (5.0 if funding_rate_pct < -0.005 else 0.0))
+        + (6.0 if oi_delta_1h_pct >= 1.2 else 0.0)
+        + (5.0 if short_liq_15m_usd > long_liq_15m_usd and short_liq_15m_usd > 10_000 else 0.0)
+    )
+    long_crowd_boost = (
+        (10.0 if funding_rate_pct >= 0.05 else (5.0 if funding_rate_pct > 0.015 else 0.0))
+        + (6.0 if oi_delta_1h_pct >= 1.2 else 0.0)
+        + (5.0 if long_liq_15m_usd > short_liq_15m_usd and long_liq_15m_usd > 10_000 else 0.0)
+    )
+
+    for lev_lbl, pct_dist, base_h in lev_specs:
+        # Short Liquidation cluster above short entry anchor
+        anchor_s = max(oi_entry_anchor, current_price * 0.996) if lev_lbl in ("100x", "50x") else oi_entry_anchor
+        if recent_hi_anchor > current_price and lev_lbl in ("100x", "50x"):
+            anchor_s = 0.6 * anchor_s + 0.4 * recent_hi_anchor
+        s_liq_px = anchor_s * (1.0 + pct_dist)
+        if s_liq_px > current_price * 1.0012:
+            # Check if it overlaps an existing BSL stop pool -> fuse into a Confluence Magnet!
+            merged = False
+            for sp in short_pools:
+                if abs(sp["price"] - s_liq_px) <= max(0.32 * atr, current_price * 0.0020):
+                    sp["heat"] = int(min(99, sp["heat"] + 11 + int(short_crowd_boost * 0.5)))
+                    sp["leverage_tag"] = f"{sp['leverage_tag']}+{lev_lbl}"
+                    sp["label"] = f"Whale Short Liq Magnet ({sp['leverage_tag']})"
+                    sp["band_low"] = min(sp["band_low"], s_liq_px - band_half)
+                    sp["band_high"] = max(sp["band_high"], s_liq_px + band_half)
+                    merged = True
+                    break
+            if not merged:
+                dist_pct = ((s_liq_px - current_price) / current_price) * 100.0
+                if dist_pct <= (4.5 if timeframe in ("3m", "5m") else 11.5):
+                    short_pools.append(
+                        {
+                            "price": s_liq_px,
+                            "band_low": s_liq_px - band_half * 1.15,
+                            "band_high": s_liq_px + band_half * 1.15,
+                            "kind": f"SHORT_LIQ_{lev_lbl.upper()}",
+                            "side_pain": "SHORT_LIQ",
+                            "leverage_tag": f"{lev_lbl} LIQ",
+                            "touches": 1,
+                            "heat": int(round(min(96.0, base_h + short_crowd_boost))),
+                            "distance_pct": round(dist_pct, 3),
+                            "start_time": int(candles[-min(n, 25)]["time"]),
+                            "label": f"Est. {lev_lbl} Short Liq",
+                        }
+                    )
+
+        # Long Liquidation cluster below long entry anchor
+        anchor_l = min(oi_entry_anchor, current_price * 1.004) if lev_lbl in ("100x", "50x") else oi_entry_anchor
+        if recent_lo_anchor < current_price and lev_lbl in ("100x", "50x"):
+            anchor_l = 0.6 * anchor_l + 0.4 * recent_lo_anchor
+        l_liq_px = anchor_l * (1.0 - pct_dist)
+        if 0 < l_liq_px < current_price * 0.9988:
+            merged_l = False
+            for lp in long_pools:
+                if abs(lp["price"] - l_liq_px) <= max(0.32 * atr, current_price * 0.0020):
+                    lp["heat"] = int(min(99, lp["heat"] + 11 + int(long_crowd_boost * 0.5)))
+                    lp["leverage_tag"] = f"{lp['leverage_tag']}+{lev_lbl}"
+                    lp["label"] = f"Whale Long Liq Magnet ({lp['leverage_tag']})"
+                    lp["band_low"] = min(lp["band_low"], l_liq_px - band_half)
+                    lp["band_high"] = max(lp["band_high"], l_liq_px + band_half)
+                    merged_l = True
+                    break
+            if not merged_l:
+                dist_pct_l = ((l_liq_px - current_price) / current_price) * 100.0
+                if abs(dist_pct_l) <= (4.5 if timeframe in ("3m", "5m") else 11.5):
+                    long_pools.append(
+                        {
+                            "price": l_liq_px,
+                            "band_low": l_liq_px - band_half * 1.15,
+                            "band_high": l_liq_px + band_half * 1.15,
+                            "kind": f"LONG_LIQ_{lev_lbl.upper()}",
+                            "side_pain": "LONG_LIQ",
+                            "leverage_tag": f"{lev_lbl} LIQ",
+                            "touches": 1,
+                            "heat": int(round(min(96.0, base_h + long_crowd_boost))),
+                            "distance_pct": round(dist_pct_l, 3),
+                            "start_time": int(candles[-min(n, 25)]["time"]),
+                            "label": f"Est. {lev_lbl} Long Liq",
+                        }
+                    )
+
+    short_pools.sort(key=lambda p: p["price"])
+    long_pools.sort(key=lambda p: p["price"], reverse=True)
+
+    short_top = short_pools[:4]
+    long_top = long_pools[:4]
+
+    nearest_short = short_top[0] if short_top else None
+    nearest_long = long_top[0] if long_top else None
+
+    near_horizon_short = [p for p in short_top if (p["price"] - current_price) <= 4.5 * atr] or short_top
+    near_horizon_long = [p for p in long_top if (current_price - p["price"]) <= 4.5 * atr] or long_top
+
+    major_short = max(near_horizon_short, key=lambda p: p["heat"]) if near_horizon_short else None
+    major_long = max(near_horizon_long, key=lambda p: p["heat"]) if near_horizon_long else None
+
+    # 4. Compute Directional Liquidity Gravity / Magnet Pull
+    up_pull = 0.0
+    for p in short_top[:3]:
+        d_atr = max(0.25, abs(p["price"] - current_price) / max(atr, 1e-12))
+        up_pull += float(p["heat"]) / (1.0 + 0.55 * d_atr)
+
+    down_pull = 0.0
+    for p in long_top[:3]:
+        d_atr = max(0.25, abs(current_price - p["price"]) / max(atr, 1e-12))
+        down_pull += float(p["heat"]) / (1.0 + 0.55 * d_atr)
+
+    # Check if one side was just swept in the last 10 bars (classic Whale Sweep -> Opposite Magnet Fuel)
+    vol_sma20 = compute_sma(vols, 20)
+    recent_sweeps = detect_liquidity_sweeps(candles, sh, sl, vol_sma20, lookback_bars=25)
+    fresh_sweep = [s for s in recent_sweeps if (n - 1 - int(s.get("index", 0))) <= 10]
+    sweep_tag = ""
+    if fresh_sweep:
+        ls = fresh_sweep[-1]
+        if ls["direction"] == "LONG":
+            up_pull += 26.0
+            sweep_tag = "SSL Long Stops Swept → "
+        else:
+            down_pull += 26.0
+            sweep_tag = "BSL Short Stops Swept → "
+
+    pull_diff = up_pull - down_pull
+    if pull_diff >= 12.0 and major_short:
+        liquidity_draw = "SHORT_LIQ_MAGNET_UP"
+        draw_bias_pts = int(min(10, max(4, round(pull_diff / 5.5))))
+        draw_summary = f"{sweep_tag}Magnet ↑ {major_short['label']} ({major_short['distance_pct']:+.2f}%, Heat {major_short['heat']})"
+    elif pull_diff <= -12.0 and major_long:
+        liquidity_draw = "LONG_LIQ_MAGNET_DOWN"
+        draw_bias_pts = -int(min(10, max(4, round(abs(pull_diff) / 5.5))))
+        draw_summary = f"{sweep_tag}Magnet ↓ {major_long['label']} ({major_long['distance_pct']:+.2f}%, Heat {major_long['heat']})"
+    else:
+        liquidity_draw = "BALANCED_LIQ_RANGE"
+        draw_bias_pts = 0
+        s_txt = f"+{nearest_short['distance_pct']:.2f}%" if nearest_short else "—"
+        l_txt = f"{nearest_long['distance_pct']:.2f}%" if nearest_long else "—"
+        draw_summary = f"Two-Sided Pools (Short Liq {s_txt} | Long Liq {l_txt})"
+
+    return {
+        "timeframe": timeframe,
+        "short_liq_pools": short_top,
+        "long_liq_pools": long_top,
+        "nearest_short_liq": nearest_short,
+        "nearest_long_liq": nearest_long,
+        "major_short_magnet": major_short,
+        "major_long_magnet": major_long,
+        "liquidity_draw": liquidity_draw,
+        "draw_bias_pts": draw_bias_pts,
+        "draw_summary": draw_summary,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. Timeframe Package & Silent 4H / 1D Macro Context Scanner
+# ---------------------------------------------------------------------------
+
+def analyze_timeframe(candles: List[Dict[str, Any]], timeframe: str) -> Dict[str, Any]:
+    """Compute indicators + SMC structural overlays for 15m or 1H execution charts."""
+    if not candles:
+        return {
+            "timeframe": timeframe,
+            "candles": [],
+            "indicators": {},
+            "structure": {},
+            "summary": {},
+        }
+
+    closes = np.array([float(c["close"]) for c in candles], dtype=float)
+    highs = np.array([float(c["high"]) for c in candles], dtype=float)
+    lows = np.array([float(c["low"]) for c in candles], dtype=float)
+    vols = np.array([float(c["volume"]) for c in candles], dtype=float)
+
+    ma7 = compute_sma(closes, 7)
+    ma25 = compute_sma(closes, 25)
+    ma99 = compute_sma(closes, 99)
+    vwap = compute_session_vwap(candles)
+    rsi14 = compute_rsi(closes, 14)
+    atr14 = compute_atr(highs, lows, closes, 14)
+    vol_sma20 = compute_sma(vols, 20)
+
+    sh, sl = detect_pivots(candles, left=3, right=3)
+    atr_now = float(atr14[-1]) if not np.isnan(atr14[-1]) else float(closes[-1]) * 0.005
+    sr_zones = cluster_sr_zones(candles, timeframe=timeframe, atr_val=atr_now, max_zones=5)
+    sweeps = detect_liquidity_sweeps(candles, sh, sl, vol_sma20)
+    bos_events, structure_trend = detect_bos_choch(candles, sh, sl)
+    fvgs = detect_fvgs(candles, max_zones=6)
+    rsi_div = detect_rsi_divergence(candles, rsi14, sh, sl)
+    liquidity_map = analyze_liquidity_map(candles, float(closes[-1]), atr_now, timeframe=timeframe)
+
+    last_close = float(closes[-1])
+    prev_close = float(closes[-2]) if len(closes) >= 2 else last_close
+    bar_change_pct = ((last_close - prev_close) / max(prev_close, 1e-12)) * 100.0
+    # Compute RVOL against the PRIOR 20 closed bars so an active spike doesn't inflate its own baseline
+    if len(vols) >= 22:
+        prior_vol_baseline = float(np.mean(vols[-21:-1]))
+    else:
+        prior_vol_baseline = float(vol_sma20[-1]) if not np.isnan(vol_sma20[-1]) and vol_sma20[-1] > 0 else float(vols[-1])
+    rvol_now = float(vols[-1]) / max(prior_vol_baseline, 1e-12)
+    # Also check just-closed bar RVOL so early seconds of a new 15m candle retain fresh breakout detection
+    rvol_prev_closed = 0.0
+    if len(vols) >= 23:
+        prev_baseline = float(np.mean(vols[-22:-2]))
+        rvol_prev_closed = float(vols[-2]) / max(prev_baseline, 1e-12)
+    effective_rvol = max(rvol_now, rvol_prev_closed)
+    atr_pct = (atr_now / max(last_close, 1e-12)) * 100.0
+
+    # Local 20-bar breakout check (checks current close OR just-closed candle breakout)
+    local_breakout = "NONE"
+    if len(candles) >= 22:
+        prior_20_hi = float(np.max(highs[-21:-1]))
+        prior_20_lo = float(np.min(lows[-21:-1]))
+        if last_close > prior_20_hi:
+            local_breakout = "BULL_BREAKOUT"
+        elif last_close < prior_20_lo:
+            local_breakout = "BEAR_BREAKOUT"
+        elif len(candles) >= 23:
+            prev_20_hi = float(np.max(highs[-22:-2]))
+            prev_20_lo = float(np.min(lows[-22:-2]))
+            if float(closes[-2]) > prev_20_hi and rvol_prev_closed >= config.VOL_BREAKOUT_MULT:
+                local_breakout = "BULL_BREAKOUT"
+            elif float(closes[-2]) < prev_20_lo and rvol_prev_closed >= config.VOL_BREAKOUT_MULT:
+                local_breakout = "BEAR_BREAKOUT"
+
+    return {
+        "timeframe": timeframe,
+        "candles": candles,
+        "indicators": {
+            "ma7": _series_points(candles, ma7),
+            "ma25": _series_points(candles, ma25),
+            "ma99": _series_points(candles, ma99),
+            "vwap": _series_points(candles, vwap),
+        },
+        "structure": {
+            "sr_zones": sr_zones,
+            "sweeps": sweeps,
+            "bos_choch": bos_events,
+            "fvgs": fvgs,
+            "rsi_divergence": rsi_div,
+            "liquidity_map": liquidity_map,
+        },
+        "summary": {
+            "last_close": last_close,
+            "bar_change_pct": round(bar_change_pct, 3),
+            "trend": structure_trend,
+            "ma7": None if np.isnan(ma7[-1]) else float(ma7[-1]),
+            "ma25": None if np.isnan(ma25[-1]) else float(ma25[-1]),
+            "ma99": None if np.isnan(ma99[-1]) else float(ma99[-1]),
+            "vwap": None if np.isnan(vwap[-1]) else float(vwap[-1]),
+            "rsi14": 50.0 if np.isnan(rsi14[-1]) else round(float(rsi14[-1]), 2),
+            "atr14": atr_now,
+            "atr_pct": round(atr_pct, 3),
+            "rvol": round(rvol_now, 2),
+            "effective_rvol": round(effective_rvol, 2),
+            "vol_spike": bool(effective_rvol >= 2.5),
+            "local_breakout": local_breakout,
+        },
+    }
+
+
+def analyze_silent_macro(
+    klines_4h: List[Dict[str, Any]],
+    klines_1d: List[Dict[str, Any]],
+    current_price: float,
+    coin_1h_closes: Optional[List[float]] = None,
+    btc_1h_closes: Optional[List[float]] = None,
+) -> Dict[str, Any]:
+    """
+    SILENT BACKGROUND SCANNER: Extracts compact 4H & 1D bias, MA stretch %, BTC sync,
+    and ONLY the nearest major 4H/1D S/R price bands. Never emits raw 4H/1D candles.
+    """
+    # 1D Macro Bias
+    bias_1d = "RANGE"
+    zones_1d: List[Dict[str, Any]] = []
+    if klines_1d:
+        c1d = np.array([float(c["close"]) for c in klines_1d], dtype=float)
+        ma7_1d = compute_sma(c1d, 7)
+        ma25_1d = compute_sma(c1d, 25)
+        sh1d, sl1d = detect_pivots(klines_1d, left=2, right=2)
+        _, struct_1d = detect_bos_choch(klines_1d, sh1d, sl1d)
+        m25 = float(ma25_1d[-1]) if not np.isnan(ma25_1d[-1]) else float(c1d[-1])
+        m7 = float(ma7_1d[-1]) if not np.isnan(ma7_1d[-1]) else float(c1d[-1])
+        if current_price > m25 * 1.01 and (m7 >= m25 or struct_1d == "UPTREND"):
+            bias_1d = "BULLISH"
+        elif current_price < m25 * 0.99 and (m7 <= m25 or struct_1d == "DOWNTREND"):
+            bias_1d = "BEARISH"
+        zones_1d = cluster_sr_zones(klines_1d, timeframe="1D", max_zones=6)
+
+    # 4H Structure & MA(25)/MA(99) Overextension
+    trend_4h = "RANGE"
+    stretch_ma25_pct = 0.0
+    stretch_ma99_pct = 0.0
+    zones_4h: List[Dict[str, Any]] = []
+    if klines_4h:
+        c4h = np.array([float(c["close"]) for c in klines_4h], dtype=float)
+        ma25_4h = compute_sma(c4h, 25)
+        ma99_4h = compute_sma(c4h, 99)
+        sh4h, sl4h = detect_pivots(klines_4h, left=2, right=2)
+        _, trend_4h = detect_bos_choch(klines_4h, sh4h, sl4h)
+        if not np.isnan(ma25_4h[-1]) and ma25_4h[-1] > 0:
+            stretch_ma25_pct = ((current_price - float(ma25_4h[-1])) / float(ma25_4h[-1])) * 100.0
+        if not np.isnan(ma99_4h[-1]) and ma99_4h[-1] > 0:
+            stretch_ma99_pct = ((current_price - float(ma99_4h[-1])) / float(ma99_4h[-1])) * 100.0
+        if trend_4h == "RANGE":
+            if stretch_ma25_pct > 1.5:
+                trend_4h = "UPTREND"
+            elif stretch_ma25_pct < -1.5:
+                trend_4h = "DOWNTREND"
+        zones_4h = cluster_sr_zones(klines_4h, timeframe="4H", max_zones=8)
+
+    # Select ONLY nearest relevant 4H & 1D Ceiling (Resistance) and Floor (Support) + any active band
+    all_macro_zones = zones_4h + zones_1d
+    ceilings = [z for z in all_macro_zones if z["bottom"] > current_price]
+    floors = [z for z in all_macro_zones if z["top"] < current_price]
+    inside = [z for z in all_macro_zones if z["bottom"] <= current_price <= z["top"]]
+
+    ceilings.sort(key=lambda z: z["bottom"] - current_price)
+    floors.sort(key=lambda z: current_price - z["top"])
+
+    projected_zones: List[Dict[str, Any]] = []
+    if inside:
+        projected_zones.extend(inside[:2])
+    if ceilings:
+        projected_zones.extend(ceilings[:2])
+    if floors:
+        projected_zones.extend(floors[:2])
+
+    nearest_ceiling = ceilings[0] if ceilings else (inside[0] if inside else None)
+    nearest_floor = floors[0] if floors else (inside[0] if inside else None)
+
+    # BTC Correlation Status (24-bar 1H return correlation)
+    btc_sync = "BTC ANCHOR"
+    btc_corr = 1.0
+    if coin_1h_closes and btc_1h_closes and len(coin_1h_closes) >= 15 and len(btc_1h_closes) >= 15:
+        m = min(len(coin_1h_closes), len(btc_1h_closes), 25)
+        ca = np.array(coin_1h_closes[-m:], dtype=float)
+        ba = np.array(btc_1h_closes[-m:], dtype=float)
+        cret = np.diff(ca) / np.maximum(ca[:-1], 1e-12)
+        bret = np.diff(ba) / np.maximum(ba[:-1], 1e-12)
+        if np.std(cret) > 1e-9 and np.std(bret) > 1e-9:
+            btc_corr = float(np.corrcoef(cret, bret)[0, 1])
+            coin_move = (ca[-1] - ca[0]) / max(ca[0], 1e-12) * 100.0
+            btc_move = (ba[-1] - ba[0]) / max(ba[0], 1e-12) * 100.0
+            if abs(coin_move - btc_move) > 5.0 and abs(btc_corr) < 0.45:
+                btc_sync = "DECOUPLED ALPHA" if coin_move > btc_move else "IDIOSYNCRATIC DUMP"
+            elif btc_corr >= 0.55:
+                btc_sync = f"SYNCED ({btc_corr:.2f})"
+            elif btc_corr <= -0.35:
+                btc_sync = f"INVERSE ({btc_corr:.2f})"
+            else:
+                btc_sync = f"LOW CORR ({btc_corr:.2f})"
+
+    overextended = (
+        abs(stretch_ma25_pct) >= config.OVEREXTENDED_4H_MA25_PCT
+        or abs(stretch_ma99_pct) >= config.OVEREXTENDED_4H_MA99_PCT
+    )
+
+    return {
+        "bias_1d": bias_1d,
+        "trend_4h": trend_4h,
+        "stretch_4h_ma25_pct": round(stretch_ma25_pct, 2),
+        "stretch_4h_ma99_pct": round(stretch_ma99_pct, 2),
+        "is_4h_overextended": overextended,
+        "btc_sync": btc_sync,
+        "btc_corr": round(btc_corr, 2),
+        "in_macro_zone": len(inside) > 0,
+        "nearest_ceiling": nearest_ceiling,
+        "nearest_floor": nearest_floor,
+        "projected_zones": projected_zones,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Derivatives Trap & Squeeze Guard
+# ---------------------------------------------------------------------------
+
+def evaluate_derivatives_traps(
+    mark_price: float,
+    index_price: float,
+    funding_rate_pct: float,
+    next_funding_ms: int,
+    oi_delta_1h_pct: float = 0.0,
+    price_change_1h_pct: float = 0.0,
+    stretch_4h_ma25_pct: float = 0.0,
+    stretch_4h_ma99_pct: float = 0.0,
+    now_ms: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Evaluate institutional derivatives trap & squeeze flags deterministically."""
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+
+    basis_pct = ((mark_price - index_price) / index_price * 100.0) if index_price > 0 else 0.0
+    mins_to_funding = max(0.0, (next_funding_ms - now_ms) / 60000.0) if next_funding_ms > 0 else 999.0
+
+    flags: List[Dict[str, str]] = []
+    codes: List[str] = []
+
+    def _add(code: str, label: str, severity: str, detail: str) -> None:
+        if code not in codes:
+            codes.append(code)
+            flags.append({"code": code, "label": label, "severity": severity, "detail": detail})
+
+    if abs(funding_rate_pct) >= config.EXTREME_FUNDING_PCT:
+        _add(
+            "EXTREME_FUNDING",
+            f"EXTREME FUNDING ({funding_rate_pct:+.3f}%)",
+            "danger",
+            "Crowded positioning: funding exceeds +/-0.10% threshold.",
+        )
+
+    if abs(funding_rate_pct) >= config.EXTREME_FUNDING_PCT and oi_delta_1h_pct >= 1.0:
+        _add(
+            "SQUEEZE_ALERT",
+            "SQUEEZE ALERT",
+            "danger",
+            f"Extreme funding ({funding_rate_pct:+.3f}%) paired with rising 1H OI ({oi_delta_1h_pct:+.1f}%).",
+        )
+
+    if abs(funding_rate_pct) >= 0.08 and 0.0 < mins_to_funding <= config.FUNDING_WHIPSAW_MINUTES:
+        _add(
+            "FUNDING_WHIPSAW",
+            f"FUNDING WHIPSAW ({mins_to_funding:.0f}m)",
+            "danger",
+            "Settlement < 15m away on elevated funding; beware pre/post-:00 flush.",
+        )
+
+    if abs(basis_pct) >= config.BASIS_TRAP_PCT:
+        _add(
+            "BASIS_DIVERGENCE",
+            f"BASIS TRAP ({basis_pct:+.2f}%)",
+            "warning",
+            "Perpetual trading > 1.5% away from Spot Index; mean-reversion snap risk.",
+        )
+
+    if price_change_1h_pct <= -1.2 and oi_delta_1h_pct <= -2.5:
+        _add(
+            "OI_FLUSH",
+            f"OI FLUSH ({oi_delta_1h_pct:.1f}%)",
+            "info",
+            "Price dropping alongside Open Interest contraction (longs capitulating).",
+        )
+
+    if funding_rate_pct <= config.SQUEEZE_FUNDING_NEG_PCT and (
+        oi_delta_1h_pct >= 1.5 or basis_pct <= -0.4 or price_change_1h_pct >= 1.5
+    ):
+        _add(
+            "SHORT_SQUEEZE_RISK",
+            "SHORT SQUEEZE RISK",
+            "warning",
+            "Heavily negative funding with firm price/OI; aggressive shorts trapped.",
+        )
+
+    if (
+        abs(stretch_4h_ma25_pct) >= config.OVEREXTENDED_4H_MA25_PCT
+        or abs(stretch_4h_ma99_pct) >= config.OVEREXTENDED_4H_MA99_PCT
+    ):
+        _add(
+            "4H_OVEREXTENDED",
+            f"4H OVEREXTENDED ({stretch_4h_ma25_pct:+.1f}% MA25)",
+            "warning",
+            "Stretched far from 4H MA(25)/MA(99); avoid chasing market breakouts.",
+        )
+
+    return {
+        "basis_pct": round(basis_pct, 4),
+        "mins_to_funding": round(mins_to_funding, 1),
+        "flags": flags,
+        "flag_codes": codes,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. Position Size & Isolated Margin Risk Calculator
+# ---------------------------------------------------------------------------
+
+def recommend_isolated_leverage(
+    atr_15m_pct: float,
+    funding_rate_pct: float,
+    trap_codes: List[str],
+) -> int:
+    """Auto-throttle isolated leverage to 2x-3x when volatility or funding is extreme."""
+    if atr_15m_pct > 3.0 or abs(funding_rate_pct) >= config.EXTREME_FUNDING_PCT:
+        return 2
+    if "FUNDING_WHIPSAW" in trap_codes or "SQUEEZE_ALERT" in trap_codes or "BASIS_DIVERGENCE" in trap_codes:
+        return 3
+    if atr_15m_pct > 1.8 or abs(funding_rate_pct) >= 0.05:
+        return 3
+    if atr_15m_pct > 1.1:
+        return 4
+    return 5
+
+
+def calculate_position_size(
+    account_balance: float,
+    risk_pct: float,
+    entry_price: float,
+    stop_loss: float,
+    step_size: float = 0.001,
+    atr_15m_pct: float = 1.0,
+    funding_rate_pct: float = 0.01,
+    funding_interval_hours: int = 8,
+    trap_codes: Optional[List[str]] = None,
+    leverage_override: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Deterministic Isolated Margin Position Sizer with liquidation safety buffer."""
+    trap_codes = trap_codes or []
+    if account_balance <= 0 or entry_price <= 0 or stop_loss <= 0 or entry_price == stop_loss:
+        return {
+            "valid": False,
+            "error": "Account balance, entry price, and distinct stop-loss must be > 0.",
+        }
+
+    side = "LONG" if entry_price > stop_loss else "SHORT"
+    risk_usd = account_balance * (max(risk_pct, 0.05) / 100.0)
+    stop_dist = abs(entry_price - stop_loss)
+    stop_dist_pct = (stop_dist / entry_price) * 100.0
+
+    rec_lev = recommend_isolated_leverage(atr_15m_pct, funding_rate_pct, trap_codes)
+    lev = int(leverage_override) if leverage_override and 1 <= leverage_override <= 20 else rec_lev
+
+    raw_qty = risk_usd / stop_dist
+    # Cap notional if margin exceeds 95% of equity at chosen leverage
+    max_notional = account_balance * 0.95 * lev
+    capped_by_margin = False
+    if raw_qty * entry_price > max_notional:
+        raw_qty = max_notional / entry_price
+        capped_by_margin = True
+
+    if step_size > 0:
+        steps = math.floor((raw_qty + 1e-12) / step_size)
+        qty_coins = max(steps * step_size, 0.0)
+    else:
+        qty_coins = raw_qty
+
+    notional_usdt = qty_coins * entry_price
+    margin_usdt = notional_usdt / max(lev, 1)
+    actual_risk_usd = qty_coins * stop_dist
+
+    # Isolated liquidation approximation (accounting for ~0.50% maintenance margin + fee buffer)
+    maint_buffer_pct = 0.60
+    est_liq_dist_pct = max(0.2, (100.0 / max(lev, 1)) - maint_buffer_pct)
+    if side == "LONG":
+        est_liq_price = entry_price * (1.0 - est_liq_dist_pct / 100.0)
+    else:
+        est_liq_price = entry_price * (1.0 + est_liq_dist_pct / 100.0)
+
+    safety_buffer_pct = round(est_liq_dist_pct - stop_dist_pct, 2)
+    liq_safe = safety_buffer_pct >= max(stop_dist_pct * 0.35, 1.5)
+
+    # Funding impact per hour (positive = cost paid, negative = rebate earned)
+    # Longs pay when funding > 0; Shorts pay when funding < 0
+    interval_h = max(int(funding_interval_hours), 1)
+    signed_rate = funding_rate_pct if side == "LONG" else -funding_rate_pct
+    hourly_funding_usd = notional_usdt * (signed_rate / 100.0) / float(interval_h)
+
+    return {
+        "valid": qty_coins > 0,
+        "side": side,
+        "risk_usd": round(actual_risk_usd, 2),
+        "target_risk_usd": round(risk_usd, 2),
+        "qty_coins": round(qty_coins, 8),
+        "notional_usdt": round(notional_usdt, 2),
+        "margin_required_usdt": round(margin_usdt, 2),
+        "recommended_leverage": rec_lev,
+        "applied_leverage": lev,
+        "stop_distance_pct": round(stop_dist_pct, 2),
+        "est_liq_price": est_liq_price,
+        "est_liq_distance_pct": round(est_liq_dist_pct, 2),
+        "liq_safety_buffer_pct": safety_buffer_pct,
+        "liq_buffer_safe": liq_safe,
+        "capped_by_margin": capped_by_margin,
+        "hourly_funding_usd": round(hourly_funding_usd, 4),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. Master Analyst Verdict & Play A (Long) / Play B (Short) Generator
+# ---------------------------------------------------------------------------
+
+def generate_master_verdict(
+    symbol: str,
+    tf_15m: Dict[str, Any],
+    tf_1h: Dict[str, Any],
+    macro: Dict[str, Any],
+    traps: Dict[str, Any],
+    deriv: Dict[str, Any],
+    funding_rate_pct: float,
+    tick_size: float = 0.01,
+    squeeze_intel: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Deterministic 0-100 Confluence Scoring & Play A / Play B Execution Card Builder."""
+    s15 = tf_15m.get("summary", {})
+    s1h = tf_1h.get("summary", {})
+    st15 = tf_15m.get("structure", {})
+
+    price = float(s15.get("last_close", 0.0) or 0.0)
+    atr15 = float(s15.get("atr14", price * 0.006) or price * 0.006)
+    atr15_pct = float(s15.get("atr_pct", 1.0) or 1.0)
+    trap_codes = traps.get("flag_codes", [])
+    rec_lev = recommend_isolated_leverage(atr15_pct, funding_rate_pct, trap_codes)
+
+    # Directional sub-scores (Long vs Short out of 100)
+    long_pts = 25
+    short_pts = 25
+    reasons: List[str] = []
+
+    # 1) Macro 1D / 4H alignment (up to 25 pts)
+    if macro["bias_1d"] == "BULLISH":
+        long_pts += 14
+        reasons.append("1D Macro Bias BULLISH")
+    elif macro["bias_1d"] == "BEARISH":
+        short_pts += 14
+        reasons.append("1D Macro Bias BEARISH")
+
+    if macro["trend_4h"] == "UPTREND":
+        long_pts += 11
+    elif macro["trend_4h"] == "DOWNTREND":
+        short_pts += 11
+
+    # 2) 1H Structure & VWAP (up to 20 pts)
+    if s1h.get("trend") == "UPTREND":
+        long_pts += 10
+    elif s1h.get("trend") == "DOWNTREND":
+        short_pts += 10
+
+    vwap15 = s15.get("vwap")
+    if vwap15:
+        if price >= vwap15:
+            long_pts += 8
+        else:
+            short_pts += 8
+
+    # 3) 15m SMC Execution Triggers: Recency-weighted Sweeps, BOS/CHoCH, FVGs, RSI Div (up to 32 pts)
+    n_bars = len(tf_15m.get("candles", []))
+    sweeps = st15.get("sweeps", [])
+    if sweeps:
+        # Weight recent sweeps (within last 8 bars) at 100%, older ones at 35% so stale signals don't cancel fresh setups
+        for sw in sweeps[-2:]:
+            age = max(0, (n_bars - 1) - int(sw.get("index", n_bars - 1)))
+            w = 1.0 if age <= 8 else (0.55 if age <= 16 else 0.25)
+            pts = int(round(15 * w))
+            if sw["direction"] == "LONG":
+                long_pts += pts
+                if age <= 10:
+                    reasons.append(f"Fresh 15m {sw['label']}")
+            else:
+                short_pts += pts
+                if age <= 10:
+                    reasons.append(f"Fresh 15m {sw['label']}")
+
+    bos_list = st15.get("bos_choch", [])
+    if bos_list:
+        last_bos = bos_list[-1]
+        age_b = max(0, (n_bars - 1) - int(last_bos.get("index", n_bars - 1)))
+        wb = 1.0 if age_b <= 10 else 0.45
+        b_pts = int(round(11 * wb))
+        if last_bos["direction"] == "BULL":
+            long_pts += b_pts
+            if age_b <= 12:
+                reasons.append(f"15m {last_bos['label']} confirmed")
+        else:
+            short_pts += b_pts
+            if age_b <= 12:
+                reasons.append(f"15m {last_bos['label']} confirmed")
+
+    # MA(7) / MA(25) momentum stack bonus
+    ma7_v = s15.get("ma7")
+    ma25_v = s15.get("ma25")
+    if ma7_v and ma25_v:
+        if price > ma7_v >= ma25_v:
+            long_pts += 7
+        elif price < ma7_v <= ma25_v:
+            short_pts += 7
+
+    rsi_div = st15.get("rsi_divergence", {})
+    if rsi_div.get("type") == "BULLISH_DIV":
+        long_pts += 8
+        reasons.append(rsi_div["label"])
+    elif rsi_div.get("type") == "BEARISH_DIV":
+        short_pts += 8
+        reasons.append(rsi_div["label"])
+
+    # 4) Volume & Taker / OI Flow (up to 15 pts)
+    taker_ratio = float(deriv.get("taker_buy_sell_ratio", 1.0) or 1.0)
+    if taker_ratio >= 1.08:
+        long_pts += 7
+    elif taker_ratio <= 0.92:
+        short_pts += 7
+
+    if s15.get("vol_spike"):
+        if s15.get("bar_change_pct", 0) > 0:
+            long_pts += 6
+        else:
+            short_pts += 6
+
+    # 4b) Institutional Whale Short / Long Liquidity Map & Magnet Draw (up to 12 pts)
+    oi_delta_1h = float(deriv.get("oi_delta_1h_pct", 0.0) or 0.0)
+    candles_15m_raw = tf_15m.get("candles", [])
+    candles_1h_raw = tf_1h.get("candles", [])
+    liq_15m = analyze_liquidity_map(
+        candles_15m_raw,
+        current_price=price,
+        atr_val=atr15,
+        timeframe="15m",
+        funding_rate_pct=funding_rate_pct,
+        oi_delta_1h_pct=oi_delta_1h,
+    )
+    if isinstance(st15, dict):
+        st15["liquidity_map"] = liq_15m
+
+    atr1h = float(s1h.get("atr14", atr15 * 2.0) or atr15 * 2.0)
+    liq_1h = analyze_liquidity_map(
+        candles_1h_raw,
+        current_price=price,
+        atr_val=atr1h,
+        timeframe="1h",
+        funding_rate_pct=funding_rate_pct,
+        oi_delta_1h_pct=oi_delta_1h,
+    )
+    if isinstance(tf_1h.get("structure"), dict) and candles_1h_raw:
+        tf_1h["structure"]["liquidity_map"] = liq_1h
+
+    draw_pts = int(liq_15m.get("draw_bias_pts", 0))
+    if draw_pts > 0:
+        long_pts += draw_pts
+        if liq_1h.get("liquidity_draw") == "SHORT_LIQ_MAGNET_UP":
+            long_pts += 4
+        reasons.append(liq_15m["draw_summary"])
+    elif draw_pts < 0:
+        short_pts += abs(draw_pts)
+        if liq_1h.get("liquidity_draw") == "LONG_LIQ_MAGNET_DOWN":
+            short_pts += 4
+        reasons.append(liq_15m["draw_summary"])
+
+    # 5) Derivatives Traps & Overextension Penalties
+    if "FUNDING_WHIPSAW" in trap_codes:
+        long_pts -= 12
+        short_pts -= 12
+        reasons.append("Funding Whipsaw (<15m to settlement)")
+    if "4H_OVEREXTENDED" in trap_codes:
+        if macro["stretch_4h_ma25_pct"] > 0:
+            long_pts -= 15
+            reasons.append("4H Overextended above MA25 — do not chase longs")
+        else:
+            short_pts -= 15
+            reasons.append("4H Overextended below MA25 — do not chase shorts")
+    if "SHORT_SQUEEZE_RISK" in trap_codes:
+        short_pts -= 14
+        long_pts += 6
+        reasons.append("Negative funding squeeze fuel")
+
+    # 5b) Multi-Phase Squeeze & Exhaustion Lifecycle Alignment
+    sq = squeeze_intel or {"phase": "NEUTRAL", "action_side": "WAIT", "stage": "NONE", "score": 0, "badge": "NEUTRAL", "reason": ""}
+    sq_phase = str(sq.get("phase", "NEUTRAL"))
+    if sq_phase == "FIRING_SHORT_SQUEEZE":
+        long_pts += 11
+        short_pts -= 10
+        reasons.insert(0, f"{sq.get('badge')}: {sq.get('reason')}")
+    elif sq_phase == "GETTING_READY_LONG":
+        long_pts += 8
+        short_pts -= 5
+        reasons.insert(0, f"{sq.get('badge')}: {sq.get('reason')}")
+    elif sq_phase == "EXHAUSTED_DOWN_LONG_NEXT":
+        long_pts += 10
+        short_pts -= 14
+        reasons.insert(0, f"{sq.get('badge')}: {sq.get('reason')}")
+    elif sq_phase == "FIRING_LONG_SQUEEZE":
+        short_pts += 11
+        long_pts -= 10
+        reasons.insert(0, f"{sq.get('badge')}: {sq.get('reason')}")
+    elif sq_phase == "GETTING_READY_SHORT":
+        short_pts += 8
+        long_pts -= 5
+        reasons.insert(0, f"{sq.get('badge')}: {sq.get('reason')}")
+    elif sq_phase == "EXHAUSTED_UP_SHORT_NEXT":
+        short_pts += 10
+        long_pts -= 14
+        reasons.insert(0, f"{sq.get('badge')}: {sq.get('reason')}")
+
+    long_pts = int(max(5, min(98, long_pts)))
+    short_pts = int(max(5, min(98, short_pts)))
+
+    # Construct Play A (Long) & Play B (Short) levels from 15m + 4H/1D S/R, FVGs & Whale Liquidity Pools
+    zones_15m = st15.get("sr_zones", [])
+    fvgs_15m = st15.get("fvgs", [])
+    short_liq_pools = liq_15m.get("short_liq_pools", [])
+    long_liq_pools = liq_15m.get("long_liq_pools", [])
+    nearest_short_liq = liq_15m.get("nearest_short_liq")
+    nearest_long_liq = liq_15m.get("nearest_long_liq")
+
+    def _round_tick(val: float) -> float:
+        if tick_size <= 0 or price <= 0:
+            return round(val, 6)
+        prec = max(0, int(round(-math.log10(tick_size)))) if tick_size < 1 else 0
+        steps = round(val / tick_size)
+        return round(steps * tick_size, prec + 1)
+
+    # --- Play A (Long Setup) ---
+    bull_fvgs_below = [f for f in fvgs_15m if f["direction"] == "BULL" and f["top"] <= price * 1.002]
+    sup_15m = [z for z in zones_15m if z["mid"] <= price]
+    macro_floor = macro.get("nearest_floor")
+    macro_ceil = macro.get("nearest_ceiling")
+
+    if bull_fvgs_below:
+        anchor_a = bull_fvgs_below[-1]
+        a_entry_low = anchor_a["bottom"]
+        a_entry_high = anchor_a["top"]
+        a_trigger = f"15m pullback into Bull FVG ({_round_tick(a_entry_low)}–{_round_tick(a_entry_high)}) + bullish hold"
+    elif sup_15m:
+        anchor_a = sorted(sup_15m, key=lambda z: abs(price - z["mid"]))[0]
+        a_entry_low = anchor_a["bottom"]
+        a_entry_high = anchor_a["top"]
+        a_trigger = f"Sweep & 15m close above {_round_tick(anchor_a['bottom'])} support shelf"
+    elif macro_floor:
+        a_entry_low = macro_floor["bottom"]
+        a_entry_high = macro_floor["top"]
+        a_trigger = f"Retest of {macro_floor['timeframe']} Floor ({_round_tick(a_entry_high)}) + 15m CHoCH ↑"
+    else:
+        a_entry_low = price - 0.85 * atr15
+        a_entry_high = price - 0.35 * atr15
+        a_trigger = f"15m pullback hold above {_round_tick(a_entry_low)} + BOS ↑"
+
+    a_entry_mid = (a_entry_low + a_entry_high) / 2.0
+    # Crisp noise-resistant structural invalidation stop + Whale Stop-Hunt Protection behind local SSL Long Stops
+    min_stop_dist = max(0.75 * atr15, a_entry_mid * 0.0040)
+    max_stop_dist = max(1.60 * atr15, a_entry_mid * 0.012)
+    raw_a_sl = a_entry_low - 0.45 * atr15
+    a_sl = min(a_entry_mid - min_stop_dist, max(raw_a_sl, a_entry_mid - max_stop_dist))
+
+    a_sl_protected = False
+    a_sl_guard = "Structural 15m ATR Invalidation Guard"
+    for lp in long_liq_pools:
+        lp_low = float(lp["band_low"])
+        if (a_sl - 0.35 * atr15) <= lp_low <= a_entry_low:
+            cand_sl = lp_low - 0.14 * atr15
+            if (a_entry_mid - cand_sl) <= max_stop_dist:
+                if not (macro_ceil and macro_ceil["bottom"] > a_entry_mid and (macro_ceil["bottom"] - a_entry_mid) < 2.0 * (a_entry_mid - cand_sl)):
+                    a_sl = min(a_sl, cand_sl)
+                a_sl_protected = True
+                a_sl_guard = f"Protected below {lp['leverage_tag']} Long Liq ({_round_tick(lp['price'])})"
+                break
+        elif a_sl < lp_low:
+            a_sl_protected = True
+            a_sl_guard = f"Protected clear of {lp['leverage_tag']} Long Liq ({_round_tick(lp['price'])})"
+            break
+
+    a_risk = max(a_entry_mid - a_sl, tick_size)
+
+    res_above = sorted([z for z in zones_15m if z["mid"] > a_entry_mid + 0.9 * a_risk], key=lambda z: z["mid"])
+    a_tp1 = res_above[0]["bottom"] if res_above else (a_entry_mid + 1.5 * a_risk)
+    if a_tp1 <= a_entry_mid + 1.05 * a_risk:
+        a_tp1 = a_entry_mid + 1.45 * a_risk
+
+    has_bull_15m_trigger = s15.get("trend") == "UPTREND" or any(
+        sw.get("direction") == "LONG" for sw in sweeps[-2:]
+    )
+    higher_macro_ceils = sorted(
+        [
+            z
+            for z in macro.get("projected_zones", [])
+            if (a_entry_mid + 2.0 * a_risk) < z.get("bottom", 0) <= (a_entry_mid + 5.5 * a_risk)
+        ],
+        key=lambda z: z["bottom"],
+    )
+
+    a_target_magnet_lbl = "2.5R Structural Extension"
+    macro_compressed_a = False
+    if macro_ceil and macro_ceil["bottom"] > a_entry_mid:
+        if macro_ceil["bottom"] >= a_entry_mid + 2.0 * a_risk:
+            a_tp2 = macro_ceil["bottom"]
+            a_target_magnet_lbl = f"{macro_ceil['timeframe']} Ceiling ({_round_tick(a_tp2)})"
+        elif (
+            macro_ceil["bottom"] >= a_entry_mid + 1.15 * a_risk
+            and higher_macro_ceils
+            and has_bull_15m_trigger
+            and (macro["bias_1d"] == "BULLISH" or macro["trend_4h"] == "UPTREND" or long_pts >= 64)
+        ):
+            a_tp1 = macro_ceil["bottom"]
+            a_tp2 = higher_macro_ceils[0]["bottom"]
+            a_target_magnet_lbl = f"{higher_macro_ceils[0]['timeframe']} Liquidity Shelf"
+        elif (
+            macro_ceil["bottom"] >= a_entry_mid + 1.2 * a_risk
+            and has_bull_15m_trigger
+            and macro["bias_1d"] == "BULLISH"
+            and macro["trend_4h"] == "UPTREND"
+            and macro_ceil.get("touches", 2) <= 1
+        ):
+            a_tp1 = macro_ceil["bottom"]
+            a_tp2 = a_entry_mid + 2.45 * a_risk
+            a_target_magnet_lbl = "HTF Breakout Short-Liq Extension"
+        else:
+            a_tp2 = macro_ceil["bottom"]
+            macro_compressed_a = True
+            a_target_magnet_lbl = f"Capped by {macro_ceil['timeframe']} Resistance"
+        a_tp1 = min(a_tp1, a_entry_mid + 0.58 * max(tick_size, a_tp2 - a_entry_mid))
+    elif len(res_above) >= 2 and res_above[1]["mid"] >= a_entry_mid + 2.0 * a_risk:
+        a_tp2 = res_above[1]["mid"]
+        a_target_magnet_lbl = "15m Resistance Cluster"
+    else:
+        a_tp2 = a_entry_mid + 2.5 * a_risk
+
+    # Anchor TP1 & TP2 into overhead Short Liquidity Pools (BSL / 50x-25x Short Liq) when not macro-compressed
+    if not macro_compressed_a and short_liq_pools:
+        tp1_liqs = [
+            p for p in short_liq_pools
+            if (a_entry_mid + 1.18 * a_risk) <= p["price"] <= (a_entry_mid + 2.05 * a_risk)
+        ]
+        if tp1_liqs:
+            a_tp1 = tp1_liqs[0]["price"]
+        ceil_cap = macro_ceil["bottom"] if (macro_ceil and macro_ceil["bottom"] >= a_entry_mid + 2.05 * a_risk) else (a_entry_mid + 3.8 * a_risk)
+        tp2_liqs = [
+            p for p in short_liq_pools
+            if (a_entry_mid + 2.05 * a_risk) <= p["price"] <= min(ceil_cap, a_entry_mid + 3.8 * a_risk)
+        ]
+        if tp2_liqs:
+            best_mag_a = max(tp2_liqs, key=lambda p: p["heat"])
+            a_tp2 = best_mag_a["price"]
+            a_target_magnet_lbl = f"{best_mag_a['label']} ({_round_tick(a_tp2)})"
+
+    # Cap TP2 at realistic 3.8R intraday swing horizon so distant 1D shelves don't distort R:R
+    a_tp2 = min(a_tp2, a_entry_mid + 3.8 * a_risk)
+    a_tp1 = min(a_tp1, a_entry_mid + 0.58 * max(tick_size, a_tp2 - a_entry_mid))
+    if a_tp1 <= a_entry_mid + 1.05 * a_risk and not macro_compressed_a:
+        a_tp1 = min(a_tp2 - 0.25 * a_risk, a_entry_mid + 1.35 * a_risk)
+
+    a_rr = round((a_tp2 - a_entry_mid) / max(a_risk, 1e-12), 2)
+    a_valid = a_rr >= config.MIN_RR_RATIO
+    a_dist_atr = abs(price - a_entry_mid) / max(atr15, 1e-12)
+    a_exec_label = "ENTER NOW (IN ZONE)" if (a_valid and a_dist_atr <= 0.45) else ("ARMED LIMIT" if a_valid else f"REJECTED (R:R {a_rr:.2f} < 1:2.0)")
+
+    play_a = {
+        "id": "PLAY_A",
+        "title": "Play A — Long Setup",
+        "side": "LONG",
+        "valid": a_valid,
+        "status": a_exec_label,
+        "trigger": a_trigger,
+        "entry_zone": [_round_tick(a_entry_low), _round_tick(a_entry_high)],
+        "entry_price": _round_tick(a_entry_mid),
+        "stop_loss": _round_tick(a_sl),
+        "tp1": _round_tick(a_tp1),
+        "tp2": _round_tick(a_tp2),
+        "rr_ratio": a_rr,
+        "max_leverage": rec_lev,
+        "invalidation": f"Mark price 15m close below {_round_tick(a_sl)}",
+        "liquidity": {
+            "short_liq_above": (
+                {
+                    "price": _round_tick(nearest_short_liq["price"]),
+                    "label": nearest_short_liq["label"],
+                    "distance_pct": nearest_short_liq["distance_pct"],
+                    "heat": nearest_short_liq["heat"],
+                }
+                if nearest_short_liq
+                else None
+            ),
+            "long_liq_below": (
+                {
+                    "price": _round_tick(nearest_long_liq["price"]),
+                    "label": nearest_long_liq["label"],
+                    "distance_pct": nearest_long_liq["distance_pct"],
+                    "heat": nearest_long_liq["heat"],
+                }
+                if nearest_long_liq
+                else None
+            ),
+            "target_magnet": a_target_magnet_lbl,
+            "sl_protected": a_sl_protected,
+            "sl_guard": a_sl_guard,
+            "liquidity_draw": liq_15m["liquidity_draw"],
+        },
+        "management": {
+            "entry_plan": f"Scale Maker bids {_round_tick(a_entry_low)}–{_round_tick(a_entry_high)}",
+            "be_lock_price": _round_tick(a_entry_mid + 0.85 * a_risk),
+            "tp1_plan": f"Take 50% at {_round_tick(a_tp1)} (Short Liq) & move SL → Breakeven",
+            "trail_trigger_price": _round_tick(a_entry_mid + 1.45 * a_risk),
+            "tp2_plan": f"Trail 50% runner into {_round_tick(a_tp2)} ({a_target_magnet_lbl})",
+            "time_stop_label": "Max 20×15m bars (5h) if flat",
+            "early_abort": "Abort on 15m Bear CHoCH or >2.5% OI long flush",
+        },
+    }
+
+    # --- Play B (Short Setup) ---
+    bear_fvgs_above = [f for f in fvgs_15m if f["direction"] == "BEAR" and f["bottom"] >= price * 0.998]
+    res_15m = [z for z in zones_15m if z["mid"] >= price]
+
+    if bear_fvgs_above:
+        anchor_b = bear_fvgs_above[-1]
+        b_entry_low = anchor_b["bottom"]
+        b_entry_high = anchor_b["top"]
+        b_trigger = f"15m retest of Bear FVG ({_round_tick(b_entry_low)}–{_round_tick(b_entry_high)}) + rejection wick"
+    elif res_15m:
+        anchor_b = sorted(res_15m, key=lambda z: abs(z["mid"] - price))[0]
+        b_entry_low = anchor_b["bottom"]
+        b_entry_high = anchor_b["top"]
+        b_trigger = f"Liquidity sweep & 15m close back below {_round_tick(anchor_b['top'])}"
+    elif macro_ceil:
+        b_entry_low = macro_ceil["bottom"]
+        b_entry_high = macro_ceil["top"]
+        b_trigger = f"Rejection at {macro_ceil['timeframe']} Ceiling ({_round_tick(b_entry_low)}) + 15m CHoCH ↓"
+    else:
+        b_entry_low = price + 0.30 * atr15
+        b_entry_high = price + 0.75 * atr15
+        b_trigger = f"15m lower-high rejection below {_round_tick(b_entry_high)} + BOS ↓"
+
+    b_entry_mid = (b_entry_low + b_entry_high) / 2.0
+    min_b_stop = max(0.75 * atr15, b_entry_mid * 0.0040)
+    max_b_stop = max(1.60 * atr15, b_entry_mid * 0.012)
+    raw_b_sl = b_entry_high + 0.45 * atr15
+    b_sl = max(b_entry_mid + min_b_stop, min(raw_b_sl, b_entry_mid + max_b_stop))
+
+    b_sl_protected = False
+    b_sl_guard = "Structural 15m ATR Invalidation Guard"
+    for sp in short_liq_pools:
+        sp_high = float(sp["band_high"])
+        if b_entry_high <= sp_high <= (b_sl + 0.35 * atr15):
+            cand_b_sl = sp_high + 0.14 * atr15
+            if (cand_b_sl - b_entry_mid) <= max_b_stop:
+                if not (macro_floor and macro_floor["top"] < b_entry_mid and (b_entry_mid - macro_floor["top"]) < 2.0 * (cand_b_sl - b_entry_mid)):
+                    b_sl = max(b_sl, cand_b_sl)
+                b_sl_protected = True
+                b_sl_guard = f"Protected above {sp['leverage_tag']} Short Liq ({_round_tick(sp['price'])})"
+                break
+        elif b_sl > sp_high:
+            b_sl_protected = True
+            b_sl_guard = f"Protected clear of {sp['leverage_tag']} Short Liq ({_round_tick(sp['price'])})"
+            break
+
+    b_risk = max(b_sl - b_entry_mid, tick_size)
+
+    sup_below = sorted(
+        [z for z in zones_15m if z["mid"] < b_entry_mid - 0.9 * b_risk],
+        key=lambda z: z["mid"],
+        reverse=True,
+    )
+    b_tp1 = sup_below[0]["top"] if sup_below else (b_entry_mid - 1.5 * b_risk)
+    if b_tp1 >= b_entry_mid - 1.05 * b_risk:
+        b_tp1 = b_entry_mid - 1.45 * b_risk
+
+    has_bear_15m_trigger = s15.get("trend") == "DOWNTREND" or any(
+        sw.get("direction") == "SHORT" for sw in sweeps[-2:]
+    )
+    lower_macro_floors = sorted(
+        [
+            z
+            for z in macro.get("projected_zones", [])
+            if max(0.0, b_entry_mid - 5.5 * b_risk) <= z.get("top", 0) < (b_entry_mid - 2.0 * b_risk)
+        ],
+        key=lambda z: z["top"],
+        reverse=True,
+    )
+
+    b_target_magnet_lbl = "2.5R Structural Extension"
+    macro_compressed_b = False
+    if macro_floor and macro_floor["top"] < b_entry_mid:
+        if macro_floor["top"] <= b_entry_mid - 2.0 * b_risk:
+            b_tp2 = macro_floor["top"]
+            b_target_magnet_lbl = f"{macro_floor['timeframe']} Floor ({_round_tick(b_tp2)})"
+        elif (
+            macro_floor["top"] <= b_entry_mid - 1.15 * b_risk
+            and lower_macro_floors
+            and has_bear_15m_trigger
+            and (macro["bias_1d"] == "BEARISH" or macro["trend_4h"] == "DOWNTREND" or short_pts >= 64)
+        ):
+            b_tp1 = macro_floor["top"]
+            b_tp2 = lower_macro_floors[0]["top"]
+            b_target_magnet_lbl = f"{lower_macro_floors[0]['timeframe']} Liquidity Shelf"
+        elif (
+            macro_floor["top"] <= b_entry_mid - 1.2 * b_risk
+            and has_bear_15m_trigger
+            and macro["bias_1d"] == "BEARISH"
+            and macro["trend_4h"] == "DOWNTREND"
+            and macro_floor.get("touches", 2) <= 1
+        ):
+            b_tp1 = macro_floor["top"]
+            b_tp2 = b_entry_mid - 2.45 * b_risk
+            b_target_magnet_lbl = "HTF Breakdown Long-Liq Extension"
+        else:
+            b_tp2 = macro_floor["top"]
+            macro_compressed_b = True
+            b_target_magnet_lbl = f"Capped by {macro_floor['timeframe']} Support"
+        b_tp1 = max(b_tp1, b_entry_mid - 0.58 * max(tick_size, b_entry_mid - b_tp2))
+    elif len(sup_below) >= 2 and sup_below[1]["mid"] <= b_entry_mid - 2.0 * b_risk:
+        b_tp2 = sup_below[1]["mid"]
+        b_target_magnet_lbl = "15m Support Cluster"
+    else:
+        b_tp2 = b_entry_mid - 2.5 * b_risk
+
+    if not macro_compressed_b and long_liq_pools:
+        tp1_liqs_b = [
+            p for p in long_liq_pools
+            if (b_entry_mid - 2.05 * b_risk) <= p["price"] <= (b_entry_mid - 1.18 * b_risk)
+        ]
+        if tp1_liqs_b:
+            b_tp1 = tp1_liqs_b[0]["price"]
+        flr_cap = macro_floor["top"] if (macro_floor and macro_floor["top"] <= b_entry_mid - 2.05 * b_risk) else max(tick_size, b_entry_mid - 3.8 * b_risk)
+        tp2_liqs_b = [
+            p for p in long_liq_pools
+            if max(flr_cap, b_entry_mid - 3.8 * b_risk) <= p["price"] <= (b_entry_mid - 2.05 * b_risk)
+        ]
+        if tp2_liqs_b:
+            best_mag_b = max(tp2_liqs_b, key=lambda p: p["heat"])
+            b_tp2 = best_mag_b["price"]
+            b_target_magnet_lbl = f"{best_mag_b['label']} ({_round_tick(b_tp2)})"
+
+    b_tp2 = max(tick_size, max(b_tp2, b_entry_mid - 3.8 * b_risk))
+    b_tp1 = max(b_tp1, b_entry_mid - 0.58 * max(tick_size, b_entry_mid - b_tp2))
+    if b_tp1 >= b_entry_mid - 1.05 * b_risk and not macro_compressed_b:
+        b_tp1 = max(b_tp2 + 0.25 * b_risk, b_entry_mid - 1.35 * b_risk)
+
+    b_rr = round((b_entry_mid - b_tp2) / max(b_risk, 1e-12), 2)
+    b_valid = b_rr >= config.MIN_RR_RATIO
+    b_dist_atr = abs(price - b_entry_mid) / max(atr15, 1e-12)
+    b_exec_label = "ENTER NOW (IN ZONE)" if (b_valid and b_dist_atr <= 0.45) else ("ARMED LIMIT" if b_valid else f"REJECTED (R:R {b_rr:.2f} < 1:2.0)")
+
+    play_b = {
+        "id": "PLAY_B",
+        "title": "Play B — Short Setup",
+        "side": "SHORT",
+        "valid": b_valid,
+        "status": b_exec_label,
+        "trigger": b_trigger,
+        "entry_zone": [_round_tick(b_entry_low), _round_tick(b_entry_high)],
+        "entry_price": _round_tick(b_entry_mid),
+        "stop_loss": _round_tick(b_sl),
+        "tp1": _round_tick(b_tp1),
+        "tp2": _round_tick(b_tp2),
+        "rr_ratio": b_rr,
+        "max_leverage": rec_lev,
+        "invalidation": f"Mark price 15m close above {_round_tick(b_sl)}",
+        "liquidity": {
+            "short_liq_above": (
+                {
+                    "price": _round_tick(nearest_short_liq["price"]),
+                    "label": nearest_short_liq["label"],
+                    "distance_pct": nearest_short_liq["distance_pct"],
+                    "heat": nearest_short_liq["heat"],
+                }
+                if nearest_short_liq
+                else None
+            ),
+            "long_liq_below": (
+                {
+                    "price": _round_tick(nearest_long_liq["price"]),
+                    "label": nearest_long_liq["label"],
+                    "distance_pct": nearest_long_liq["distance_pct"],
+                    "heat": nearest_long_liq["heat"],
+                }
+                if nearest_long_liq
+                else None
+            ),
+            "target_magnet": b_target_magnet_lbl,
+            "sl_protected": b_sl_protected,
+            "sl_guard": b_sl_guard,
+            "liquidity_draw": liq_15m["liquidity_draw"],
+        },
+        "management": {
+            "entry_plan": f"Scale Maker asks {_round_tick(b_entry_low)}–{_round_tick(b_entry_high)}",
+            "be_lock_price": _round_tick(b_entry_mid - 0.85 * b_risk),
+            "tp1_plan": f"Take 50% at {_round_tick(b_tp1)} (Long Liq) & move SL → Breakeven",
+            "trail_trigger_price": _round_tick(b_entry_mid - 1.45 * b_risk),
+            "tp2_plan": f"Trail 50% runner into {_round_tick(b_tp2)} ({b_target_magnet_lbl})",
+            "time_stop_label": "Max 20×15m bars (5h) if flat",
+            "early_abort": "Abort on 15m Bull CHoCH or short-squeeze cascade",
+        },
+    }
+
+    # Walk-Forward Bayesian Prediction Calibration for both plays
+    from backend.signal_predictor import calibrate_setup_prediction, walk_forward_backtest
+
+    candles_15m = tf_15m.get("candles", [])
+    wf_long = walk_forward_backtest(candles_15m, side="LONG", horizon_bars=20)
+    wf_short = walk_forward_backtest(candles_15m, side="SHORT", horizon_bars=20)
+    rvol15 = float(s15.get("effective_rvol", s15.get("rvol", 1.0)) or 1.0)
+
+    sq_a_adj = (0.14 if sq_phase in ("FIRING_SHORT_SQUEEZE", "GETTING_READY_LONG", "EXHAUSTED_DOWN_LONG_NEXT") else (-0.18 if sq_phase in ("EXHAUSTED_UP_SHORT_NEXT", "FIRING_LONG_SQUEEZE") else 0.0))
+    sq_b_adj = (0.14 if sq_phase in ("FIRING_LONG_SQUEEZE", "GETTING_READY_SHORT", "EXHAUSTED_UP_SHORT_NEXT") else (-0.18 if sq_phase in ("EXHAUSTED_DOWN_LONG_NEXT", "FIRING_SHORT_SQUEEZE") else 0.0))
+    a_liq_logit = (0.14 if liq_15m["liquidity_draw"] == "SHORT_LIQ_MAGNET_UP" else (-0.10 if liq_15m["liquidity_draw"] == "LONG_LIQ_MAGNET_DOWN" else 0.0)) + (0.06 if a_sl_protected else 0.0) + sq_a_adj
+    b_liq_logit = (0.14 if liq_15m["liquidity_draw"] == "LONG_LIQ_MAGNET_DOWN" else (-0.10 if liq_15m["liquidity_draw"] == "SHORT_LIQ_MAGNET_UP" else 0.0)) + (0.06 if b_sl_protected else 0.0) + sq_b_adj
+
+    play_a["prediction"] = calibrate_setup_prediction(
+        confluence_score=long_pts,
+        counter_score=short_pts,
+        rr_ratio=a_rr,
+        entry_distance_atr=a_dist_atr,
+        atr_pct=atr15_pct,
+        rvol=rvol15,
+        wf_stats=wf_long,
+        trap_codes=trap_codes,
+        side="LONG",
+        funding_rate_pct=funding_rate_pct,
+        liquidity_bonus_logit=a_liq_logit,
+        symbol=symbol,
+        timeframe="15m",
+        liquidity_context=play_a["liquidity"],
+        squeeze_intel=sq,
+    )
+    play_b["prediction"] = calibrate_setup_prediction(
+        confluence_score=short_pts,
+        counter_score=long_pts,
+        rr_ratio=b_rr,
+        entry_distance_atr=b_dist_atr,
+        atr_pct=atr15_pct,
+        rvol=rvol15,
+        wf_stats=wf_short,
+        trap_codes=trap_codes,
+        side="SHORT",
+        funding_rate_pct=funding_rate_pct,
+        liquidity_bonus_logit=b_liq_logit,
+        symbol=symbol,
+        timeframe="15m",
+        liquidity_context=play_b["liquidity"],
+        squeeze_intel=sq,
+    )
+
+    # Final Verdict Resolution (Actionable & Decisive!)
+    dominant_score = max(long_pts, short_pts)
+    spread = abs(long_pts - short_pts)
+
+    if "FUNDING_WHIPSAW" in trap_codes:
+        verdict = "HIGH-RISK SQUEEZE"
+    elif "SQUEEZE_ALERT" in trap_codes and funding_rate_pct <= -0.10 and play_a["valid"] and long_pts >= short_pts:
+        verdict = "SQUEEZE LONG"
+    elif dominant_score < 50 or spread < 6:
+        verdict = "WAIT / NO-TRADE"
+    elif long_pts >= short_pts:
+        if play_a["valid"]:
+            verdict = "EXECUTE LONG" if a_dist_atr <= 0.45 else "LONG BIAS"
+        elif play_b["valid"] and short_pts >= 56:
+            verdict = "SHORT BIAS"
+        else:
+            verdict = "WAIT / NO-TRADE"
+    else:
+        if play_b["valid"]:
+            verdict = "EXECUTE SHORT" if b_dist_atr <= 0.45 else "SHORT BIAS"
+        elif play_a["valid"] and long_pts >= 56:
+            verdict = "LONG BIAS"
+        else:
+            verdict = "WAIT / NO-TRADE"
+
+    maj_short = liq_15m.get("major_short_magnet") or nearest_short_liq
+    maj_long = liq_15m.get("major_long_magnet") or nearest_long_liq
+    liquidity_overview = {
+        "liquidity_draw": liq_15m["liquidity_draw"],
+        "draw_summary": liq_15m["draw_summary"],
+        "htf_1h_draw": liq_1h["liquidity_draw"],
+        "short_liq_magnet": (
+            {
+                "price": _round_tick(maj_short["price"]),
+                "label": maj_short["label"],
+                "distance_pct": maj_short["distance_pct"],
+                "heat": maj_short["heat"],
+            }
+            if maj_short
+            else None
+        ),
+        "long_liq_magnet": (
+            {
+                "price": _round_tick(maj_long["price"]),
+                "label": maj_long["label"],
+                "distance_pct": maj_long["distance_pct"],
+                "heat": maj_long["heat"],
+            }
+            if maj_long
+            else None
+        ),
+    }
+
+    return {
+        "symbol": symbol,
+        "confluence_score": dominant_score,
+        "long_score": long_pts,
+        "short_score": short_pts,
+        "verdict": verdict,
+        "recommended_max_leverage": rec_lev,
+        "rationale": reasons[:5] if reasons else ["Neutral multi-timeframe consolidation; wait for zone sweep"],
+        "liquidity_overview": liquidity_overview,
+        "squeeze_intel": sq,
+        "play_a": play_a,
+        "play_b": play_b,
+    }

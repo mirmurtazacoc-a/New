@@ -1,0 +1,1040 @@
+"""
+Tab 2 Backend Module: 3m / 5m Scalping Engine, CVD, Order Book Imbalance (OBI),
+Spread Guard, Fee-Adjusted Position Sizer, and On-Demand Routed WebSocket Manager.
+
+Strictly separated from Tab 1 (15m/1H): high-frequency aggTrade, bookTicker, and
+depth10@100ms streams are subscribed ONLY while Tab 2 is active.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import time
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+
+import aiohttp
+import numpy as np
+
+from backend import config
+from backend.analyzer import (
+    _series_points,
+    analyze_liquidity_map,
+    cluster_sr_zones,
+    compute_atr,
+    compute_rsi,
+    compute_session_vwap,
+    compute_sma,
+    detect_bos_choch,
+    detect_fvgs,
+    detect_liquidity_sweeps,
+    detect_pivots,
+)
+from backend.binance_client import BinanceFuturesClient, parse_ws_kline
+
+logger = logging.getLogger("perppulse.scalp")
+
+
+# ---------------------------------------------------------------------------
+# 1. Scalping Indicators: EMA(9), EMA(21), Session VWAP & Cumulative Volume Delta (CVD)
+# ---------------------------------------------------------------------------
+
+def compute_ema(values: np.ndarray, period: int) -> np.ndarray:
+    """Standard Exponential Moving Average seeded with initial SMA."""
+    n = len(values)
+    out = np.full(n, np.nan, dtype=float)
+    if n == 0 or period <= 0:
+        return out
+    if n < period:
+        out[-1] = float(np.mean(values))
+        return out
+    sma_seed = float(np.mean(values[:period]))
+    out[period - 1] = sma_seed
+    k = 2.0 / (period + 1.0)
+    for i in range(period, n):
+        out[i] = values[i] * k + out[i - 1] * (1.0 - k)
+    return out
+
+
+def compute_cvd_from_klines(candles: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Compute Cumulative Volume Delta (in USDT notional) anchored to 00:00 UTC session
+    using Binance kline taker_buy_quote vs total quote_volume.
+    bar_delta_usdt = taker_buy_quote - taker_sell_quote = 2 * taker_buy_quote - quote_volume
+    """
+    series: List[Dict[str, Any]] = []
+    if not candles:
+        return series, {"cvd_now": 0.0, "delta_last_bar": 0.0, "divergence": "NONE"}
+
+    cum_cvd = 0.0
+    current_day: Optional[int] = None
+    cvd_vals: List[float] = []
+
+    for c in candles:
+        day_bucket = int(c["time"]) // 86400
+        if day_bucket != current_day:
+            current_day = day_bucket
+            cum_cvd = 0.0
+        q_vol = float(c.get("quote_volume", 0.0) or 0.0)
+        tb_quote = float(c.get("taker_buy_quote", q_vol * 0.5) or 0.0)
+        bar_delta = 2.0 * tb_quote - q_vol
+        cum_cvd += bar_delta
+        cvd_vals.append(cum_cvd)
+        series.append(
+            {
+                "time": int(c["time"]),
+                "value": round(cum_cvd, 2),
+                "delta": round(bar_delta, 2),
+            }
+        )
+
+    # Detect micro CVD absorption / exhaustion over recent 12 bars vs 12 bars prior
+    divergence = "NONE"
+    if len(candles) >= 24:
+        p_prev = min(float(x["low"]) for x in candles[-24:-12])
+        p_recent = min(float(x["low"]) for x in candles[-12:])
+        c_prev = min(cvd_vals[-24:-12])
+        c_recent = min(cvd_vals[-12:])
+        if p_recent < p_prev and c_recent > c_prev:
+            divergence = "BULL_ABSORPTION"
+        else:
+            ph_prev = max(float(x["high"]) for x in candles[-24:-12])
+            ph_recent = max(float(x["high"]) for x in candles[-12:])
+            ch_prev = max(cvd_vals[-24:-12])
+            ch_recent = max(cvd_vals[-12:])
+            if ph_recent > ph_prev and ch_recent < ch_prev:
+                divergence = "BEAR_EXHAUSTION"
+
+    return series, {
+        "cvd_now": round(cvd_vals[-1], 2),
+        "delta_last_bar": round(series[-1]["delta"], 2),
+        "divergence": divergence,
+    }
+
+
+def analyze_scalp_timeframe(candles: List[Dict[str, Any]], timeframe: str) -> Dict[str, Any]:
+    """Compute EMA(9), EMA(21), Session VWAP, ATR(14), RSI(14), and micro Sweeps/BOS/FVGs for 3m or 5m."""
+    if not candles:
+        return {"timeframe": timeframe, "candles": [], "indicators": {}, "structure": {}, "summary": {}}
+
+    closes = np.array([float(c["close"]) for c in candles], dtype=float)
+    highs = np.array([float(c["high"]) for c in candles], dtype=float)
+    lows = np.array([float(c["low"]) for c in candles], dtype=float)
+    vols = np.array([float(c["volume"]) for c in candles], dtype=float)
+
+    ema9 = compute_ema(closes, 9)
+    ema21 = compute_ema(closes, 21)
+    vwap = compute_session_vwap(candles)
+    rsi14 = compute_rsi(closes, 14)
+    atr14 = compute_atr(highs, lows, closes, 14)
+    vol_sma20 = compute_sma(vols, 20)
+
+    sh, sl = detect_pivots(candles, left=2, right=2)
+    atr_now = float(atr14[-1]) if not np.isnan(atr14[-1]) else float(closes[-1]) * 0.0025
+    sr_zones = cluster_sr_zones(candles, timeframe=timeframe, atr_val=atr_now, max_zones=4)
+    sweeps = detect_liquidity_sweeps(candles, sh, sl, vol_sma20, lookback_bars=45)
+    bos_events, micro_trend = detect_bos_choch(candles, sh, sl)
+    fvgs = detect_fvgs(candles, max_zones=5)
+    liquidity_map = analyze_liquidity_map(candles, float(closes[-1]), atr_now, timeframe=timeframe)
+
+    last_close = float(closes[-1])
+    e9 = None if np.isnan(ema9[-1]) else float(ema9[-1])
+    e21 = None if np.isnan(ema21[-1]) else float(ema21[-1])
+    ema_cross = "BULL" if (e9 and e21 and e9 >= e21) else ("BEAR" if (e9 and e21) else "FLAT")
+    v_base = float(np.mean(vols[-21:-1])) if len(vols) >= 22 else float(np.mean(vols))
+    rvol = float(vols[-1]) / max(v_base, 1e-12)
+
+    return {
+        "timeframe": timeframe,
+        "candles": candles,
+        "indicators": {
+            "ema9": _series_points(candles, ema9),
+            "ema21": _series_points(candles, ema21),
+            "vwap": _series_points(candles, vwap),
+        },
+        "structure": {
+            "sr_zones": sr_zones,
+            "sweeps": sweeps,
+            "bos_choch": bos_events,
+            "fvgs": fvgs,
+            "liquidity_map": liquidity_map,
+        },
+        "summary": {
+            "last_close": last_close,
+            "trend": micro_trend,
+            "ema_alignment": ema_cross,
+            "ema9": e9,
+            "ema21": e21,
+            "vwap": None if np.isnan(vwap[-1]) else float(vwap[-1]),
+            "rsi14": 50.0 if np.isnan(rsi14[-1]) else round(float(rsi14[-1]), 2),
+            "atr14": atr_now,
+            "atr_pct": round((atr_now / max(last_close, 1e-12)) * 100.0, 3),
+            "rvol": round(rvol, 2),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Silent 15m / 1H / 4H Guardrail Scanner (Zero Higher-TF Candles Sent to Tab 2)
+# ---------------------------------------------------------------------------
+
+def analyze_silent_scalp_guardrails(
+    k15m: List[Dict[str, Any]],
+    k1h: List[Dict[str, Any]],
+    k4h: List[Dict[str, Any]],
+    current_price: float,
+) -> Dict[str, Any]:
+    """Compute silent 15m, 1H, and 4H directional guardrails & nearest overhead/underfoot zones."""
+    def _tf_bias(klines: List[Dict[str, Any]]) -> str:
+        if len(klines) < 25:
+            return "RANGE"
+        c = np.array([float(x["close"]) for x in klines], dtype=float)
+        e9 = compute_ema(c, 9)
+        e21 = compute_ema(c, 21)
+        if np.isnan(e21[-1]):
+            return "RANGE"
+        if current_price > e21[-1] and e9[-1] >= e21[-1]:
+            return "BULLISH"
+        if current_price < e21[-1] and e9[-1] <= e21[-1]:
+            return "BEARISH"
+        return "RANGE"
+
+    bias_15m = _tf_bias(k15m)
+    bias_1h = _tf_bias(k1h)
+    bias_4h = _tf_bias(k4h)
+
+    zones_15m = cluster_sr_zones(k15m, timeframe="15m", max_zones=4) if k15m else []
+    zones_1h = cluster_sr_zones(k1h, timeframe="1H", max_zones=4) if k1h else []
+    zones_4h = cluster_sr_zones(k4h, timeframe="4H", max_zones=4) if k4h else []
+
+    all_htf = zones_15m + zones_1h + zones_4h
+    ceilings = sorted([z for z in all_htf if z["bottom"] > current_price], key=lambda z: z["bottom"] - current_price)
+    floors = sorted([z for z in all_htf if z["top"] < current_price], key=lambda z: current_price - z["top"])
+    inside = [z for z in all_htf if z["bottom"] <= current_price <= z["top"]]
+
+    projected = (inside[:2] + ceilings[:2] + floors[:2])[:5]
+    return {
+        "bias_15m": bias_15m,
+        "bias_1h": bias_1h,
+        "bias_4h": bias_4h,
+        "in_htf_zone": len(inside) > 0,
+        "nearest_ceiling": ceilings[0] if ceilings else (inside[0] if inside else None),
+        "nearest_floor": floors[0] if floors else (inside[0] if inside else None),
+        "projected_zones": projected,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. Order Book Imbalance (Top-10 OBI) & Live Spread Guard
+# ---------------------------------------------------------------------------
+
+def evaluate_orderbook_and_spread(
+    best_bid: float,
+    best_ask: float,
+    bids: List[Tuple[float, float]],
+    asks: List[Tuple[float, float]],
+) -> Dict[str, Any]:
+    """Compute live Bid-Ask Spread % (>0.04% warning) and Top-10 Order Book Imbalance."""
+    if best_bid <= 0 and bids:
+        best_bid = bids[0][0]
+    if best_ask <= 0 and asks:
+        best_ask = asks[0][0]
+
+    mid = (best_bid + best_ask) / 2.0 if (best_bid > 0 and best_ask > 0) else max(best_bid, best_ask, 0.0)
+    spread_abs = max(0.0, best_ask - best_bid) if (best_bid > 0 and best_ask > 0) else 0.0
+    spread_pct = (spread_abs / mid * 100.0) if mid > 0 else 0.0
+    spread_warning = spread_pct > config.SCALP_SPREAD_WARN_PCT
+
+    bid_10_usd = sum(float(p) * float(q) for p, q in bids[:10])
+    ask_10_usd = sum(float(p) * float(q) for p, q in asks[:10])
+    total_depth = bid_10_usd + ask_10_usd
+    obi = ((bid_10_usd - ask_10_usd) / total_depth) if total_depth > 0 else 0.0
+    bid_share_pct = ((bid_10_usd / total_depth) * 100.0) if total_depth > 0 else 50.0
+
+    if obi >= 0.25:
+        obi_state = "BID_WALL"
+    elif obi <= -0.25:
+        obi_state = "ASK_WALL"
+    else:
+        obi_state = "BALANCED"
+
+    return {
+        "best_bid": best_bid,
+        "best_ask": best_ask,
+        "spread_abs": spread_abs,
+        "spread_pct": round(spread_pct, 5),
+        "spread_warning": spread_warning,
+        "bid_10_usd": round(bid_10_usd, 2),
+        "ask_10_usd": round(ask_10_usd, 2),
+        "obi": round(obi, 4),
+        "bid_share_pct": round(bid_share_pct, 1),
+        "obi_state": obi_state,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Fee-Adjusted Scalp Position Calculator (0.5% Default Risk, Maker/Taker + BNB 10%)
+# ---------------------------------------------------------------------------
+
+def get_effective_fee_rates(
+    entry_mode: str = "MAKER",
+    exit_mode: str = "TAKER",
+    bnb_discount: bool = False,
+) -> Tuple[float, float, float]:
+    """Return (entry_fee_pct, exit_fee_pct, round_trip_fee_pct) in percentage points."""
+    e_pct = config.MAKER_FEE_PCT if entry_mode.upper() == "MAKER" else config.TAKER_FEE_PCT
+    x_pct = config.MAKER_FEE_PCT if exit_mode.upper() == "MAKER" else config.TAKER_FEE_PCT
+    if bnb_discount:
+        e_pct *= config.BNB_DISCOUNT_MULT
+        x_pct *= config.BNB_DISCOUNT_MULT
+    return round(e_pct, 5), round(x_pct, 5), round(e_pct + x_pct, 5)
+
+
+def calculate_fee_adjusted_scalp_size(
+    account_balance: float,
+    risk_pct: float = config.SCALP_DEFAULT_RISK_PCT,
+    entry_price: float = 0.0,
+    stop_loss: float = 0.0,
+    take_profit: float = 0.0,
+    entry_mode: str = "MAKER",
+    exit_mode: str = "TAKER",
+    bnb_discount: bool = False,
+    step_size: float = 0.001,
+    atr_3m_pct: float = 0.4,
+    spread_pct: float = 0.01,
+) -> Dict[str, Any]:
+    """
+    Fee-Adjusted Scalp Position Sizer:
+    Sizes coin quantity so (Price Stop Distance + Entry/Exit Fees) <= Target Risk USD,
+    and computes Net R:R after round-trip exchange fees.
+    """
+    if account_balance <= 0 or entry_price <= 0 or stop_loss <= 0 or entry_price == stop_loss:
+        return {"valid": False, "error": "Equity, entry, and distinct stop-loss must be > 0."}
+
+    side = "LONG" if entry_price > stop_loss else "SHORT"
+    target_risk_usd = account_balance * (max(risk_pct, 0.05) / 100.0)
+    stop_dist = abs(entry_price - stop_loss)
+    stop_dist_pct = (stop_dist / entry_price) * 100.0
+
+    e_fee_pct, x_fee_pct, rt_fee_pct = get_effective_fee_rates(entry_mode, exit_mode, bnb_discount)
+    fee_per_coin = entry_price * (rt_fee_pct / 100.0)
+    effective_loss_per_coin = stop_dist + fee_per_coin
+
+    # Conservative scalp leverage (throttled on wide spread or volatile 3m ATR)
+    if spread_pct > config.SCALP_SPREAD_WARN_PCT or atr_3m_pct > 1.2:
+        rec_lev = 2
+    elif atr_3m_pct > 0.7:
+        rec_lev = 3
+    elif atr_3m_pct > 0.4:
+        rec_lev = 5
+    else:
+        rec_lev = 5
+
+    raw_qty = target_risk_usd / effective_loss_per_coin
+    max_notional = account_balance * 0.95 * rec_lev
+    capped = False
+    if raw_qty * entry_price > max_notional:
+        raw_qty = max_notional / entry_price
+        capped = True
+
+    qty = math.floor((raw_qty + 1e-12) / step_size) * step_size if step_size > 0 else raw_qty
+    notional_usdt = qty * entry_price
+    round_trip_fee_usd = notional_usdt * (rt_fee_pct / 100.0)
+    price_loss_usd = qty * stop_dist
+    total_net_risk_usd = price_loss_usd + round_trip_fee_usd
+    fee_drag_of_risk_pct = (round_trip_fee_usd / max(total_net_risk_usd, 1e-9)) * 100.0
+    breakeven_move_pct = rt_fee_pct
+
+    gross_rr = 0.0
+    net_rr = 0.0
+    if take_profit > 0:
+        tp_dist = (take_profit - entry_price) if side == "LONG" else (entry_price - take_profit)
+        if tp_dist > 0:
+            gross_rr = tp_dist / max(stop_dist, 1e-12)
+            net_profit_per_coin = max(0.0, tp_dist - fee_per_coin)
+            net_rr = net_profit_per_coin / max(effective_loss_per_coin, 1e-12)
+
+    return {
+        "valid": qty > 0,
+        "side": side,
+        "target_risk_usd": round(target_risk_usd, 2),
+        "qty_coins": round(qty, 8),
+        "notional_usdt": round(notional_usdt, 2),
+        "margin_required_usdt": round(notional_usdt / rec_lev, 2),
+        "recommended_leverage": rec_lev,
+        "stop_distance_pct": round(stop_dist_pct, 3),
+        "entry_fee_pct": e_fee_pct,
+        "exit_fee_pct": x_fee_pct,
+        "round_trip_fee_pct": rt_fee_pct,
+        "round_trip_fee_usd": round(round_trip_fee_usd, 3),
+        "price_risk_usd": round(price_loss_usd, 2),
+        "net_risk_including_fees_usd": round(total_net_risk_usd, 2),
+        "fee_drag_pct": round(fee_drag_of_risk_pct, 1),
+        "breakeven_move_pct": round(breakeven_move_pct, 4),
+        "gross_rr": round(gross_rr, 2),
+        "net_rr": round(net_rr, 2),
+        "capped_by_margin": capped,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. Scalp Setup & Verdict Generator (3m / 5m + CVD + OBI + Guardrails)
+# ---------------------------------------------------------------------------
+
+def generate_scalp_verdict(
+    symbol: str,
+    tf_3m: Dict[str, Any],
+    tf_5m: Dict[str, Any],
+    cvd_meta: Dict[str, Any],
+    guardrails: Dict[str, Any],
+    ob_metrics: Dict[str, Any],
+    tick_size: float = 0.01,
+    funding_rate_pct: float = 0.0,
+) -> Dict[str, Any]:
+    s3 = tf_3m.get("summary", {})
+    s5 = tf_5m.get("summary", {})
+    st3 = tf_3m.get("structure", {})
+    st5 = tf_5m.get("structure", {})
+
+    price = float(s3.get("last_close", 0.0) or 0.0)
+    atr3 = float(s3.get("atr14", price * 0.0025) or price * 0.0025)
+    atr5 = float(s5.get("atr14", atr3 * 1.35) or atr3 * 1.35)
+
+    def _rt(v: float) -> float:
+        if tick_size <= 0 or price <= 0:
+            return round(v, 6)
+        prec = max(0, int(round(-math.log10(tick_size)))) if tick_size < 1 else 0
+        return round(round(v / tick_size) * tick_size, prec + 1)
+
+    long_pts = 25
+    short_pts = 25
+    notes: List[str] = []
+
+    # HTF 15m / 1H Guardrails
+    if guardrails["bias_15m"] == "BULLISH":
+        long_pts += 14
+    elif guardrails["bias_15m"] == "BEARISH":
+        short_pts += 14
+    if guardrails["bias_1h"] == "BULLISH":
+        long_pts += 10
+    elif guardrails["bias_1h"] == "BEARISH":
+        short_pts += 10
+
+    # 3m / 5m EMA(9/21) + Session VWAP alignment
+    if s3.get("ema_alignment") == "BULL" and s5.get("ema_alignment") == "BULL":
+        long_pts += 14
+        notes.append("3m & 5m EMA(9 > 21) bullish momentum stack")
+    elif s3.get("ema_alignment") == "BEAR" and s5.get("ema_alignment") == "BEAR":
+        short_pts += 14
+        notes.append("3m & 5m EMA(9 < 21) bearish momentum stack")
+
+    vwap3 = s3.get("vwap")
+    if vwap3:
+        if price >= vwap3:
+            long_pts += 8
+        else:
+            short_pts += 8
+
+    # CVD + OBI Microstructure
+    if cvd_meta.get("divergence") == "BULL_ABSORPTION":
+        long_pts += 12
+        notes.append("CVD Bullish Absorption (bids absorbing market sells)")
+    elif cvd_meta.get("divergence") == "BEAR_EXHAUSTION":
+        short_pts += 12
+        notes.append("CVD Bearish Exhaustion (buyers stalling at highs)")
+    elif float(cvd_meta.get("delta_last_bar", 0.0)) > 0:
+        long_pts += 5
+    elif float(cvd_meta.get("delta_last_bar", 0.0)) < 0:
+        short_pts += 5
+
+    obi = float(ob_metrics.get("obi", 0.0) or 0.0)
+    if obi >= 0.20:
+        long_pts += 9
+        notes.append(f"Top-10 Book Bid-Heavy ({ob_metrics.get('bid_share_pct', 50):.0f}% Bids)")
+    elif obi <= -0.20:
+        short_pts += 9
+        notes.append(f"Top-10 Book Ask-Heavy ({100 - float(ob_metrics.get('bid_share_pct', 50)):.0f}% Asks)")
+
+    sweeps3 = st3.get("sweeps", [])
+    if sweeps3:
+        ls = sweeps3[-1]
+        if ls["direction"] == "LONG":
+            long_pts += 10
+            notes.append(f"3m {ls['label']}")
+        else:
+            short_pts += 10
+            notes.append(f"3m {ls['label']}")
+
+    # Micro Whale Short / Long Liquidity Pools (3m + 5m EQH/EQL + 100x/50x Scalp Liquidation Pockets)
+    c3_raw = tf_3m.get("candles", [])
+    c5_raw = tf_5m.get("candles", [])
+    liq_3m = analyze_liquidity_map(c3_raw, price, atr3, timeframe="3m", funding_rate_pct=funding_rate_pct)
+    liq_5m = analyze_liquidity_map(c5_raw, price, atr5, timeframe="5m", funding_rate_pct=funding_rate_pct)
+    if isinstance(st3, dict) and c3_raw:
+        st3["liquidity_map"] = liq_3m
+    if isinstance(st5, dict) and c5_raw:
+        st5["liquidity_map"] = liq_5m
+
+    sc_draw_pts = int(liq_3m.get("draw_bias_pts", 0))
+    if sc_draw_pts > 0:
+        long_pts += min(8, sc_draw_pts)
+        if liq_5m.get("liquidity_draw") == "SHORT_LIQ_MAGNET_UP":
+            long_pts += 3
+        notes.append(liq_3m["draw_summary"])
+    elif sc_draw_pts < 0:
+        short_pts += min(8, abs(sc_draw_pts))
+        if liq_5m.get("liquidity_draw") == "LONG_LIQ_MAGNET_DOWN":
+            short_pts += 3
+        notes.append(liq_3m["draw_summary"])
+
+    if ob_metrics.get("spread_warning"):
+        long_pts -= 20
+        short_pts -= 20
+        notes.append(f"SPREAD GUARD ACTIVE ({ob_metrics['spread_pct']:.3f}% > 0.04%)")
+
+    long_pts = int(max(5, min(98, long_pts)))
+    short_pts = int(max(5, min(98, short_pts)))
+
+    short_pools = liq_3m.get("short_liq_pools", []) or liq_5m.get("short_liq_pools", [])
+    long_pools = liq_3m.get("long_liq_pools", []) or liq_5m.get("long_liq_pools", [])
+    near_s_liq = liq_3m.get("nearest_short_liq") or liq_5m.get("nearest_short_liq")
+    near_l_liq = liq_3m.get("nearest_long_liq") or liq_5m.get("nearest_long_liq")
+
+    # Build Scalp Play A (Long) & Scalp Play B (Short) with Decoupled Stop-Hunt Guard & Realistic Magnet Targets
+    e9 = float(s3.get("ema9") or price)
+    e21 = float(s3.get("ema21") or price)
+    pullback_long = min(price, (e9 * 0.6 + e21 * 0.4)) - 0.08 * atr3
+    base_unit_a = max(1.05 * atr3, tick_size)
+    sl_long = pullback_long - 1.08 * atr3
+    a_sl_protected = False
+    a_sl_guard = "Micro 1.08x ATR Invalidation"
+    for lp in long_pools:
+        lp_low = float(lp["band_low"])
+        if (sl_long - 0.25 * atr3) <= lp_low <= pullback_long:
+            cand_sl = lp_low - 0.20 * atr3
+            if (pullback_long - cand_sl) <= 1.38 * atr3:
+                sl_long = min(sl_long, cand_sl)
+                a_sl_protected = True
+                a_sl_guard = f"Protected 0.20x ATR below {lp['leverage_tag']} SSL ({_rt(lp['price'])})"
+                break
+        elif sl_long < lp_low - 0.08 * atr3:
+            a_sl_protected = True
+            a_sl_guard = f"Clear below {lp['leverage_tag']} SSL"
+            break
+
+    risk_a = max(pullback_long - sl_long, tick_size)
+    ceil = guardrails.get("nearest_ceiling")
+    higher_ceils = sorted(
+        [z for z in guardrails.get("projected_zones", []) if z.get("bottom", 0) > pullback_long + 1.75 * risk_a],
+        key=lambda z: z["bottom"],
+    )
+    # Anchor TP1/TP2 to realistic micro ATR volatility unit (do NOT inflate target distance when SL widens!)
+    tp1_a = pullback_long + max(1.35 * base_unit_a, 1.15 * risk_a)
+    a_mag_lbl = "2.35x ATR Micro Extension"
+    if ceil and ceil["bottom"] >= pullback_long + 1.80 * risk_a:
+        tp2_a = ceil["bottom"]
+        a_mag_lbl = f"{ceil['timeframe']} Guardrail ({_rt(tp2_a)})"
+    elif higher_ceils and long_pts >= 56:
+        if ceil and ceil["bottom"] > pullback_long + 1.05 * risk_a:
+            tp1_a = ceil["bottom"]
+        tp2_a = higher_ceils[0]["bottom"]
+        a_mag_lbl = f"{higher_ceils[0]['timeframe']} Liquidity Shelf"
+    elif ceil and ceil["bottom"] > pullback_long and long_pts < 56:
+        tp2_a = ceil["bottom"]
+        a_mag_lbl = f"Capped by {ceil['timeframe']} Ceiling"
+    else:
+        tp2_a = pullback_long + max(2.35 * base_unit_a, 1.95 * risk_a)
+
+    # Snap scalp TP1/TP2 to overhead Short Liquidity Pools (EQH / 100x-50x Short Liq) when clean
+    if short_pools and tp2_a >= pullback_long + 1.75 * risk_a:
+        s_tp1 = [p for p in short_pools if (pullback_long + 1.10 * base_unit_a) <= p["price"] <= (pullback_long + 1.85 * base_unit_a)]
+        if s_tp1:
+            tp1_a = s_tp1[0]["price"]
+        s_tp2 = [p for p in short_pools if (pullback_long + 1.80 * risk_a) <= p["price"] <= (pullback_long + 3.20 * base_unit_a)]
+        if s_tp2:
+            best_s = max(s_tp2, key=lambda p: p["heat"])
+            tp2_a = best_s["price"]
+            a_mag_lbl = f"{best_s['label']} ({_rt(tp2_a)})"
+
+    tp2_a = min(tp2_a, pullback_long + 3.2 * base_unit_a)
+    tp1_a = min(tp1_a, pullback_long + 0.56 * max(tick_size, tp2_a - pullback_long))
+    fee_calc_a = calculate_fee_adjusted_scalp_size(1000.0, 0.5, pullback_long, sl_long, tp2_a, "MAKER", "TAKER", False, 0.0001)
+    a_in_zone = abs(price - pullback_long) <= 0.45 * atr3
+    a_dist_atr = abs(price - pullback_long) / max(atr3, 1e-12)
+
+    play_a = {
+        "id": "SCALP_A",
+        "side": "LONG",
+        "valid": fee_calc_a["net_rr"] >= 1.45 and not ob_metrics.get("spread_warning"),
+        "status": ("ENTER NOW" if a_in_zone else "ARMED LIMIT")
+        if (fee_calc_a["net_rr"] >= 1.45 and not ob_metrics.get("spread_warning"))
+        else f"FILTERED (Net R:R {fee_calc_a['net_rr']:.2f})",
+        "trigger": f"3m limit bid on EMA(9/21) retest ({_rt(pullback_long)}) + positive CVD delta",
+        "entry_price": _rt(pullback_long),
+        "stop_loss": _rt(sl_long),
+        "tp1": _rt(tp1_a),
+        "tp2": _rt(tp2_a),
+        "gross_rr": fee_calc_a["gross_rr"],
+        "net_rr": fee_calc_a["net_rr"],
+        "liquidity": {
+            "short_liq_above": (
+                {"price": _rt(near_s_liq["price"]), "label": near_s_liq["label"], "distance_pct": near_s_liq["distance_pct"], "heat": near_s_liq["heat"]}
+                if near_s_liq else None
+            ),
+            "long_liq_below": (
+                {"price": _rt(near_l_liq["price"]), "label": near_l_liq["label"], "distance_pct": near_l_liq["distance_pct"], "heat": near_l_liq["heat"]}
+                if near_l_liq else None
+            ),
+            "target_magnet": a_mag_lbl,
+            "sl_protected": a_sl_protected,
+            "sl_guard": a_sl_guard,
+            "liquidity_draw": liq_3m["liquidity_draw"],
+        },
+        "management": {
+            "be_lock_price": _rt(pullback_long + 0.85 * risk_a),
+            "tp1_plan": f"Scale 50% at {_rt(tp1_a)} & lock SL → BE+Fees",
+            "tp2_plan": f"Ride 50% into {_rt(tp2_a)} ({a_mag_lbl})",
+            "time_stop_label": "15m Stale-Scalp Guard",
+        },
+    }
+
+    pullback_short = max(price, (e9 * 0.6 + e21 * 0.4)) + 0.08 * atr3
+    base_unit_b = max(1.05 * atr3, tick_size)
+    sl_short = pullback_short + 1.08 * atr3
+    b_sl_protected = False
+    b_sl_guard = "Micro 1.08x ATR Invalidation"
+    for sp in short_pools:
+        sp_high = float(sp["band_high"])
+        if pullback_short <= sp_high <= (sl_short + 0.25 * atr3):
+            cand_b_sl = sp_high + 0.20 * atr3
+            if (cand_b_sl - pullback_short) <= 1.38 * atr3:
+                sl_short = max(sl_short, cand_b_sl)
+                b_sl_protected = True
+                b_sl_guard = f"Protected 0.20x ATR above {sp['leverage_tag']} BSL ({_rt(sp['price'])})"
+                break
+        elif sl_short > sp_high + 0.08 * atr3:
+            b_sl_protected = True
+            b_sl_guard = f"Clear above {sp['leverage_tag']} BSL"
+            break
+
+    risk_b = max(sl_short - pullback_short, tick_size)
+    flr = guardrails.get("nearest_floor")
+    lower_floors = sorted(
+        [z for z in guardrails.get("projected_zones", []) if 0 < z.get("top", 0) < pullback_short - 1.75 * risk_b],
+        key=lambda z: z["top"],
+        reverse=True,
+    )
+    tp1_b = pullback_short - max(1.35 * base_unit_b, 1.15 * risk_b)
+    b_mag_lbl = "2.35x ATR Micro Extension"
+    if flr and flr["top"] <= pullback_short - 1.80 * risk_b:
+        tp2_b = flr["top"]
+        b_mag_lbl = f"{flr['timeframe']} Guardrail ({_rt(tp2_b)})"
+    elif lower_floors and short_pts >= 56:
+        if flr and flr["top"] < pullback_short - 1.05 * risk_b:
+            tp1_b = flr["top"]
+        tp2_b = lower_floors[0]["top"]
+        b_mag_lbl = f"{lower_floors[0]['timeframe']} Liquidity Shelf"
+    elif flr and flr["top"] < pullback_short and short_pts < 56:
+        tp2_b = flr["top"]
+        b_mag_lbl = f"Capped by {flr['timeframe']} Floor"
+    else:
+        tp2_b = max(tick_size, pullback_short - max(2.35 * base_unit_b, 1.95 * risk_b))
+
+    if long_pools and tp2_b <= pullback_short - 1.75 * risk_b:
+        l_tp1 = [p for p in long_pools if (pullback_short - 1.85 * base_unit_b) <= p["price"] <= (pullback_short - 1.10 * base_unit_b)]
+        if l_tp1:
+            tp1_b = l_tp1[0]["price"]
+        l_tp2 = [p for p in long_pools if max(tick_size, pullback_short - 3.20 * base_unit_b) <= p["price"] <= (pullback_short - 1.80 * risk_b)]
+        if l_tp2:
+            best_l = max(l_tp2, key=lambda p: p["heat"])
+            tp2_b = best_l["price"]
+            b_mag_lbl = f"{best_l['label']} ({_rt(tp2_b)})"
+
+    tp2_b = max(tick_size, max(tp2_b, pullback_short - 3.2 * base_unit_b))
+    tp1_b = max(tp1_b, pullback_short - 0.56 * max(tick_size, pullback_short - tp2_b))
+    fee_calc_b = calculate_fee_adjusted_scalp_size(1000.0, 0.5, pullback_short, sl_short, tp2_b, "MAKER", "TAKER", False, 0.0001)
+    b_in_zone = abs(price - pullback_short) <= 0.45 * atr3
+    b_dist_atr = abs(price - pullback_short) / max(atr3, 1e-12)
+
+    play_b = {
+        "id": "SCALP_B",
+        "side": "SHORT",
+        "valid": fee_calc_b["net_rr"] >= 1.45 and not ob_metrics.get("spread_warning"),
+        "status": ("ENTER NOW" if b_in_zone else "ARMED LIMIT")
+        if (fee_calc_b["net_rr"] >= 1.45 and not ob_metrics.get("spread_warning"))
+        else f"FILTERED (Net R:R {fee_calc_b['net_rr']:.2f})",
+        "trigger": f"3m limit ask at EMA(9/21) bounce ({_rt(pullback_short)}) + negative CVD delta",
+        "entry_price": _rt(pullback_short),
+        "stop_loss": _rt(sl_short),
+        "tp1": _rt(tp1_b),
+        "tp2": _rt(tp2_b),
+        "gross_rr": fee_calc_b["gross_rr"],
+        "net_rr": fee_calc_b["net_rr"],
+        "liquidity": {
+            "short_liq_above": (
+                {"price": _rt(near_s_liq["price"]), "label": near_s_liq["label"], "distance_pct": near_s_liq["distance_pct"], "heat": near_s_liq["heat"]}
+                if near_s_liq else None
+            ),
+            "long_liq_below": (
+                {"price": _rt(near_l_liq["price"]), "label": near_l_liq["label"], "distance_pct": near_l_liq["distance_pct"], "heat": near_l_liq["heat"]}
+                if near_l_liq else None
+            ),
+            "target_magnet": b_mag_lbl,
+            "sl_protected": b_sl_protected,
+            "sl_guard": b_sl_guard,
+            "liquidity_draw": liq_3m["liquidity_draw"],
+        },
+        "management": {
+            "be_lock_price": _rt(pullback_short - 0.85 * risk_b),
+            "tp1_plan": f"Scale 50% at {_rt(tp1_b)} & lock SL → BE+Fees",
+            "tp2_plan": f"Ride 50% into {_rt(tp2_b)} ({b_mag_lbl})",
+            "time_stop_label": "15m Stale-Scalp Guard",
+        },
+    }
+
+    # Walk-Forward Bayesian Calibration on 3m/5m Scalp Plays
+    from backend.signal_predictor import calibrate_setup_prediction, walk_forward_backtest
+
+    wf_src = c5_raw if len(c5_raw) >= 55 else c3_raw
+    wf_a = walk_forward_backtest(wf_src, side="LONG", horizon_bars=16)
+    wf_b = walk_forward_backtest(wf_src, side="SHORT", horizon_bars=16)
+    rvol3 = float(s3.get("rvol", 1.0) or 1.0)
+    atr3_pct = float(s3.get("atr_pct", 0.4) or 0.4)
+    sc_traps = ["FUNDING_WHIPSAW"] if ob_metrics.get("spread_warning") else []
+    a_sc_logit = (0.14 if liq_3m["liquidity_draw"] == "SHORT_LIQ_MAGNET_UP" else (-0.18 if liq_3m["liquidity_draw"] == "LONG_LIQ_MAGNET_DOWN" else 0.0)) + (0.10 if obi >= 0.15 else (-0.12 if obi < 0.0 else 0.0))
+    b_sc_logit = (0.14 if liq_3m["liquidity_draw"] == "LONG_LIQ_MAGNET_DOWN" else (-0.18 if liq_3m["liquidity_draw"] == "SHORT_LIQ_MAGNET_UP" else 0.0)) + (0.10 if obi <= -0.15 else (-0.12 if obi > 0.0 else 0.0))
+
+    play_a["prediction"] = calibrate_setup_prediction(
+        confluence_score=long_pts,
+        counter_score=short_pts,
+        rr_ratio=max(1.5, float(fee_calc_a["gross_rr"])),
+        entry_distance_atr=a_dist_atr,
+        atr_pct=max(0.20, atr3_pct),
+        rvol=rvol3,
+        wf_stats=wf_a,
+        trap_codes=sc_traps,
+        side="LONG",
+        funding_rate_pct=funding_rate_pct,
+        liquidity_bonus_logit=a_sc_logit,
+        symbol=symbol,
+        timeframe="5m",
+        liquidity_context=play_a["liquidity"],
+        obi=obi,
+    )
+    play_b["prediction"] = calibrate_setup_prediction(
+        confluence_score=short_pts,
+        counter_score=long_pts,
+        rr_ratio=max(1.5, float(fee_calc_b["gross_rr"])),
+        entry_distance_atr=b_dist_atr,
+        atr_pct=max(0.20, atr3_pct),
+        rvol=rvol3,
+        wf_stats=wf_b,
+        trap_codes=sc_traps,
+        side="SHORT",
+        funding_rate_pct=funding_rate_pct,
+        liquidity_bonus_logit=b_sc_logit,
+        symbol=symbol,
+        timeframe="5m",
+        liquidity_context=play_b["liquidity"],
+        obi=obi,
+    )
+
+    dom = max(long_pts, short_pts)
+    if ob_metrics.get("spread_warning"):
+        verdict = "SPREAD BLOCKED"
+    elif dom < 50 or abs(long_pts - short_pts) < 5:
+        verdict = "WAIT MICRO-SWEEP"
+    elif long_pts >= short_pts:
+        verdict = ("EXECUTE SCALP LONG" if a_in_zone else "SCALP LONG") if play_a["valid"] else "WAIT MICRO-SWEEP"
+    else:
+        verdict = ("EXECUTE SCALP SHORT" if b_in_zone else "SCALP SHORT") if play_b["valid"] else "WAIT MICRO-SWEEP"
+
+    maj_s = liq_3m.get("major_short_magnet") or near_s_liq
+    maj_l = liq_3m.get("major_long_magnet") or near_l_liq
+
+    return {
+        "symbol": symbol,
+        "confluence_score": dom,
+        "long_score": long_pts,
+        "short_score": short_pts,
+        "verdict": verdict,
+        "rationale": notes[:4] if notes else ["Balanced 3m/5m tape; wait for OBI wall + sweep"],
+        "liquidity_overview": {
+            "liquidity_draw": liq_3m["liquidity_draw"],
+            "draw_summary": liq_3m["draw_summary"],
+            "htf_5m_draw": liq_5m["liquidity_draw"],
+            "short_liq_magnet": (
+                {"price": _rt(maj_s["price"]), "label": maj_s["label"], "distance_pct": maj_s["distance_pct"], "heat": maj_s["heat"]}
+                if maj_s else None
+            ),
+            "long_liq_magnet": (
+                {"price": _rt(maj_l["price"]), "label": maj_l["label"], "distance_pct": maj_l["distance_pct"], "heat": maj_l["heat"]}
+                if maj_l else None
+            ),
+        },
+        "play_a": play_a,
+        "play_b": play_b,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. On-Demand Routed WebSocket Manager (Tab 2 ONLY — Zero Overhead on Tab 1)
+# ---------------------------------------------------------------------------
+
+def is_allowed_stream_status(payload: Dict[str, Any]) -> bool:
+    """Respect Binance stream status filter: if 'st' is present, require st == 1 (TRADING)."""
+    if "st" in payload and int(payload["st"]) != 1:
+        return False
+    return True
+
+
+async def connect_routed_endpoint(
+    session: aiohttp.ClientSession,
+    primary_base: str,
+    streams_query: str,
+) -> Tuple[aiohttp.ClientWebSocketResponse, str]:
+    """Connect to Binance routed endpoint (/market/stream or /public/stream) with clean fallback."""
+    urls = [
+        f"{primary_base}?streams={streams_query}",
+        f"{config.BINANCE_WS_COMBINED_FALLBACK}?streams={streams_query}",
+    ]
+    last_exc: Optional[Exception] = None
+    for url in urls:
+        try:
+            ws = await session.ws_connect(
+                url,
+                heartbeat=20.0,
+                timeout=aiohttp.ClientWSTimeout(ws_receive=45.0),
+            )
+            return ws, url
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("Routed WS handshake failed on %s (%s)", url, exc)
+    assert last_exc is not None
+    raise last_exc
+
+
+class OnDemandScalpStreamManager:
+    """
+    Subscribes to high-frequency Tab 2 streams ONLY when >=1 browser client is viewing Tab 2:
+      - Market Routed: wss://fstream.binance.com/market/stream?streams=<sym>@kline_3m/<sym>@kline_5m/<sym>@aggTrade
+      - Public Routed: wss://fstream.binance.com/public/stream?streams=<sym>@bookTicker/<sym>@depth10@100ms
+    Cleanly closes both sockets immediately when switching back to Tab 1.
+    """
+
+    def __init__(
+        self,
+        client: BinanceFuturesClient,
+        on_scalp_event: Callable[[str, Dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        self.client = client
+        self.on_scalp_event = on_scalp_event
+        self.symbol: str = "BTCUSDT"
+        self.is_running: bool = False
+
+        # Live microstructure accumulators
+        self.best_bid: float = 0.0
+        self.best_ask: float = 0.0
+        self.bids_10: List[Tuple[float, float]] = []
+        self.asks_10: List[Tuple[float, float]] = []
+        self.cvd_base_prior_bars: float = 0.0
+        self.current_bar_open_sec: int = 0
+        self.live_bar_agg_delta_usd: float = 0.0
+        self.tape_buy_usd_60s: float = 0.0
+        self.tape_sell_usd_60s: float = 0.0
+
+        self.market_url: str = ""
+        self.public_url: str = ""
+        self.frame_counts: Dict[str, int] = {
+            "kline_3m": 0,
+            "kline_5m": 0,
+            "aggTrade": 0,
+            "bookTicker": 0,
+            "depth10": 0,
+        }
+
+        self._tasks: List[asyncio.Task] = []
+        self._stop_evt = asyncio.Event()
+
+    def seed_cvd_baseline(self, cvd_series: List[Dict[str, Any]]) -> None:
+        if not cvd_series:
+            self.cvd_base_prior_bars = 0.0
+            self.live_bar_agg_delta_usd = 0.0
+            return
+        last_pt = cvd_series[-1]
+        self.current_bar_open_sec = int(last_pt["time"])
+        self.cvd_base_prior_bars = float(last_pt["value"]) - float(last_pt["delta"])
+        self.live_bar_agg_delta_usd = float(last_pt["delta"])
+
+    def get_live_microstructure(self) -> Dict[str, Any]:
+        ob = evaluate_orderbook_and_spread(self.best_bid, self.best_ask, self.bids_10, self.asks_10)
+        return {
+            **ob,
+            "cvd_live": round(self.cvd_base_prior_bars + self.live_bar_agg_delta_usd, 2),
+            "bar_delta_live": round(self.live_bar_agg_delta_usd, 2),
+            "current_bar_time": self.current_bar_open_sec,
+            "is_streaming": self.is_running,
+            "market_url": self.market_url,
+            "public_url": self.public_url,
+            "frame_counts": dict(self.frame_counts),
+        }
+
+    async def activate(self, symbol: str) -> None:
+        sym = symbol.upper()
+        if self.is_running and sym == self.symbol:
+            return
+        if self.is_running:
+            await self.deactivate()
+
+        self.symbol = sym
+        self.best_bid = 0.0
+        self.best_ask = 0.0
+        self.bids_10 = []
+        self.asks_10 = []
+        self._stop_evt.clear()
+        self.is_running = True
+        logger.info("Activating Tab 2 On-Demand Scalp Streams for %s", sym)
+        self._tasks = [
+            asyncio.create_task(self._market_loop(sym), name=f"scalp-market-{sym}"),
+            asyncio.create_task(self._public_loop(sym), name=f"scalp-public-{sym}"),
+            asyncio.create_task(self._throttled_ui_emit_loop(sym), name=f"scalp-emit-{sym}"),
+        ]
+
+    async def deactivate(self) -> None:
+        if not self.is_running and not self._tasks:
+            return
+        logger.info("Deactivating Tab 2 High-Frequency Scalp Streams (Tab 1 lightweight mode)")
+        self.is_running = False
+        self._stop_evt.set()
+        for t in self._tasks:
+            if not t.done():
+                t.cancel()
+        for t in self._tasks:
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
+        self._tasks.clear()
+        self.market_url = ""
+        self.public_url = ""
+
+    async def _market_loop(self, symbol: str) -> None:
+        s_low = symbol.lower()
+        streams = f"{s_low}@kline_3m/{s_low}@kline_5m/{s_low}@aggTrade"
+        backoff = 1.0
+        while not self._stop_evt.is_set():
+            try:
+                session = await self.client.ensure_session()
+                ws, url = await connect_routed_endpoint(session, config.BINANCE_WS_MARKET_ROUTED, streams)
+                self.market_url = url
+                logger.info("Scalp Market Stream connected (%s) -> %s", symbol, url)
+                backoff = 1.0
+                try:
+                    async for msg in ws:
+                        if self._stop_evt.is_set():
+                            break
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            raw = json.loads(msg.data)
+                            data = raw.get("data", raw)
+                            if not isinstance(data, dict) or not is_allowed_stream_status(data):
+                                continue
+                            ev = data.get("e")
+                            if ev == "kline":
+                                k = data.get("k", {})
+                                iv = k.get("i", "3m")
+                                candle = parse_ws_kline(k)
+                                if iv == "3m":
+                                    self.frame_counts["kline_3m"] += 1
+                                    if candle["time"] > self.current_bar_open_sec and self.current_bar_open_sec > 0:
+                                        self.cvd_base_prior_bars += self.live_bar_agg_delta_usd
+                                        self.live_bar_agg_delta_usd = 0.0
+                                    self.current_bar_open_sec = candle["time"]
+                                else:
+                                    self.frame_counts["kline_5m"] += 1
+                                await self.on_scalp_event(
+                                    "scalp_kline",
+                                    {"symbol": symbol, "interval": iv, "candle": candle},
+                                )
+                            elif ev == "aggTrade":
+                                self.frame_counts["aggTrade"] += 1
+                                px = float(data.get("p", 0.0) or 0.0)
+                                qty = float(data.get("q", 0.0) or 0.0)
+                                usd = px * qty
+                                # m == True => buyer is market maker => aggressive SELL
+                                # m == False => buyer is taker => aggressive BUY
+                                is_buyer_maker = bool(data.get("m", False))
+                                if is_buyer_maker:
+                                    self.live_bar_agg_delta_usd -= usd
+                                else:
+                                    self.live_bar_agg_delta_usd += usd
+                        elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            break
+                finally:
+                    await ws.close()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                if self._stop_evt.is_set():
+                    break
+                logger.debug("Scalp market stream retry (%s): %s", symbol, exc)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 1.7, 10.0)
+
+    async def _public_loop(self, symbol: str) -> None:
+        s_low = symbol.lower()
+        streams = f"{s_low}@bookTicker/{s_low}@depth10@100ms"
+        backoff = 1.0
+        while not self._stop_evt.is_set():
+            try:
+                session = await self.client.ensure_session()
+                ws, url = await connect_routed_endpoint(session, config.BINANCE_WS_PUBLIC_ROUTED, streams)
+                self.public_url = url
+                logger.info("Scalp Public Book Stream connected (%s) -> %s", symbol, url)
+                backoff = 1.0
+                try:
+                    async for msg in ws:
+                        if self._stop_evt.is_set():
+                            break
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            raw = json.loads(msg.data)
+                            stream_name = str(raw.get("stream", ""))
+                            data = raw.get("data", raw)
+                            if not isinstance(data, dict) or not is_allowed_stream_status(data):
+                                continue
+                            if "bookTicker" in stream_name or data.get("e") == "bookTicker":
+                                self.frame_counts["bookTicker"] += 1
+                                self.best_bid = float(data.get("b", self.best_bid) or 0.0)
+                                self.best_ask = float(data.get("a", self.best_ask) or 0.0)
+                            elif "depth10" in stream_name or data.get("e") == "depthUpdate":
+                                self.frame_counts["depth10"] += 1
+                                b_raw = data.get("b", data.get("bids", []))
+                                a_raw = data.get("a", data.get("asks", []))
+                                self.bids_10 = [(float(p), float(q)) for p, q in b_raw[:10]]
+                                self.asks_10 = [(float(p), float(q)) for p, q in a_raw[:10]]
+                                if self.bids_10 and self.best_bid <= 0:
+                                    self.best_bid = self.bids_10[0][0]
+                                if self.asks_10 and self.best_ask <= 0:
+                                    self.best_ask = self.asks_10[0][0]
+                        elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            break
+                finally:
+                    await ws.close()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                if self._stop_evt.is_set():
+                    break
+                logger.debug("Scalp public stream retry (%s): %s", symbol, exc)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 1.7, 10.0)
+
+    async def _throttled_ui_emit_loop(self, symbol: str) -> None:
+        """Coalesce 100ms depth/aggTrade bursts into smooth 5Hz UI pushes."""
+        while not self._stop_evt.is_set():
+            await asyncio.sleep(0.20)
+            if self._stop_evt.is_set():
+                break
+            micro = self.get_live_microstructure()
+            micro["symbol"] = symbol
+            await self.on_scalp_event("scalp_micro", micro)

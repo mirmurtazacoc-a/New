@@ -1,0 +1,209 @@
+/**
+ * Workspace Tab Controller: Next Long & Next Short Ignition Session (TAG/USDT Breakout & Breakdown Hunter)
+ */
+(function () {
+  function fmtUsdShort(val) {
+    const n = Number(val || 0);
+    if (n >= 1e9) return `$${(n / 1e9).toFixed(2)}B`;
+    if (n >= 1e6) return `$${(n / 1e6).toFixed(1)}M`;
+    if (n >= 1e3) return `$${(n / 1e3).toFixed(0)}K`;
+    return `$${Math.round(n)}`;
+  }
+
+  class MoversTabUI {
+    constructor() {
+      this.payload = null;
+      this.filter = 'ALL';
+      this.searchQuery = '';
+      this.minVol = 1500000;
+      this.onOpenSetup = null;
+    }
+
+    init({ onOpenSetup }) {
+      this.onOpenSetup = onOpenSetup;
+
+      document.querySelectorAll('#mov-tab-filter-bar .pf-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('#mov-tab-filter-bar .pf-btn').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+          this.filter = btn.dataset.mf || 'ALL';
+          this.render();
+        });
+      });
+
+      const searchEl = document.getElementById('mov-tab-search');
+      searchEl?.addEventListener('input', () => {
+        this.searchQuery = (searchEl.value || '').trim().toUpperCase();
+        this.render();
+      });
+
+      const volSel = document.getElementById('mov-tab-minvol');
+      volSel?.addEventListener('change', async () => {
+        this.minVol = Number(volSel.value || 1500000);
+        await this.fetchLatest();
+      });
+
+      const scanBtn = document.getElementById('btn-mov-rescan');
+      scanBtn?.addEventListener('click', async () => {
+        scanBtn.disabled = true;
+        scanBtn.textContent = 'Scanning 522...';
+        try {
+          const res = await fetch(`/api/movers/scan?min_vol=${this.minVol}`, { method: 'POST' });
+          const data = await res.json();
+          this.update(data);
+        } catch (err) {
+          console.error('Manual movers scan failed:', err);
+        } finally {
+          scanBtn.disabled = false;
+          scanBtn.textContent = '↻ Deep Scan';
+        }
+      });
+    }
+
+    async fetchLatest() {
+      try {
+        const res = await fetch(`/api/movers?min_vol=${this.minVol}`);
+        const data = await res.json();
+        this.update(data);
+      } catch (err) {
+        console.error('Failed loading /api/movers:', err);
+      }
+    }
+
+    update(data) {
+      if (!data) return;
+      this.payload = data;
+      const sum = data.summary || {};
+
+      const navCnt = document.getElementById('nav-mov-count');
+      if (navCnt) navCnt.textContent = sum.total_movers ?? 0;
+
+      const setTxt = (id, v) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = v;
+      };
+      setTxt('mov-kpi-total', sum.total_movers ?? 0);
+      setTxt('mov-kpi-long', sum.going_long_count ?? 0);
+      setTxt('mov-kpi-short', sum.going_short_count ?? 0);
+      setTxt('mov-kpi-igniting', sum.igniting_now_count ?? 0);
+      setTxt('mov-kpi-coiling', sum.coiling_ready_count ?? 0);
+
+      this.render();
+    }
+
+    _matchesFilter(r) {
+      if (this.searchQuery && !r.symbol.includes(this.searchQuery)) return false;
+      if (Number(r.quote_volume_24h || 0) > 0 && Number(r.quote_volume_24h || 0) < this.minVol) return false;
+      if (this.filter === 'IGNITING_NOW') return r.stage === 'IGNITING_NOW';
+      if (this.filter === 'GETTING_READY') return r.stage === 'GETTING_READY';
+      if (this.filter === 'GOING_LONG') return r.direction === 'LONG';
+      if (this.filter === 'GOING_SHORT') return r.direction === 'SHORT';
+      if (this.filter === 'MICRO_SAFE') return Number(r.min_notional || 5) <= 6;
+      return true;
+    }
+
+    render() {
+      if (!this.payload) return;
+      const longBox = document.getElementById('mov-long-cards');
+      const shortBox = document.getElementById('mov-short-cards');
+      if (!longBox || !shortBox) return;
+
+      const longs = (this.payload.going_long || []).filter((r) => this._matchesFilter(r));
+      const shorts = (this.payload.going_short || []).filter((r) => this._matchesFilter(r));
+
+      const longWrap = document.getElementById('mov-col-long-wrap');
+      const shortWrap = document.getElementById('mov-col-short-wrap');
+      if (longWrap && shortWrap) {
+        longWrap.classList.toggle('hidden', this.filter === 'GOING_SHORT');
+        shortWrap.classList.toggle('hidden', this.filter === 'GOING_LONG');
+      }
+
+      longBox.innerHTML = longs.length
+        ? longs.map((r) => this._renderCard(r, true)).join('')
+        : `<div class="muted" style="padding:18px;text-align:center">Scanning 522 USDT Perps for Going-LONG breakouts &amp; stealth coils...</div>`;
+
+      shortBox.innerHTML = shorts.length
+        ? shorts.map((r) => this._renderCard(r, false)).join('')
+        : `<div class="muted" style="padding:18px;text-align:center">Scanning 522 USDT Perps for Going-SHORT breakdowns &amp; weak coils...</div>`;
+
+      document.querySelectorAll('#tab-movers-view [data-mov-open]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const sym = btn.dataset.movOpen;
+          const mode = btn.dataset.movMode || 'scalp';
+          const row = [...longs, ...shorts].find((x) => x.symbol === sym);
+          if (row && this.onOpenSetup) {
+            this.onOpenSetup({
+              symbol: row.symbol,
+              side: row.direction,
+              tab_target: mode,
+              entry_price: row.entry_price,
+              stop_loss: row.stop_loss,
+              tp1: row.tp1,
+              tp2: row.tp2,
+            });
+          }
+        });
+      });
+    }
+
+    _renderCard(r, isLong) {
+      const p = r.price_precision ?? 4;
+      const stgClass = r.stage === 'IGNITING_NOW' ? 'firing' : r.stage === 'GETTING_READY' ? 'ready' : 'exhausted';
+      const c1 = Number(r.change_1m_pct || 0);
+      const c5 = Number(r.change_5m_pct || 0);
+      const c15 = Number(r.change_15m_pct || 0);
+      const tb = Math.max(5, Math.min(95, Number(r.taker_buy_pct || 50)));
+      const microTag = Number(r.min_notional || 5) <= 6 ? '<span class="tf-badge" style="color:#0ecb81">$10-SLOT OK</span>' : '';
+
+      return `<article class="sqz-board-card ${isLong ? 'long-card' : 'short-card'} ${stgClass}">
+        <div class="sqz-card-hdr">
+          <div class="sqz-sym-row">
+            <span class="sqz-score-badge ${isLong ? 'long' : 'short'}">${r.score}</span>
+            <strong class="mono" style="font-size:13.5px">${r.symbol}</strong>
+            <span class="side-tag ${isLong ? 'bull' : 'bear'}">${isLong ? '🟢 WILL GO LONG' : '🔴 WILL GO SHORT'}</span>
+            ${microTag}
+          </div>
+          <span class="sqz-stage-tag ${stgClass}">${r.badge}</span>
+        </div>
+
+        <div class="pred-price-grid mono" style="margin-top:1px">
+          <div class="pp-cell">
+            <span class="k">Entry (Live ${Number(r.last_price).toFixed(p)})</span>
+            <span class="v accent-txt">${Number(r.entry_price).toFixed(p)}</span>
+          </div>
+          <div class="pp-cell">
+            <span class="k">Protected SL</span>
+            <span class="v bear-txt">${Number(r.stop_loss).toFixed(p)}</span>
+          </div>
+          <div class="pp-cell">
+            <span class="k">TP1 (50% + BE)</span>
+            <span class="v bull-txt">${Number(r.tp1).toFixed(p)}</span>
+          </div>
+          <div class="pp-cell">
+            <span class="k">TP2 (2.35R)</span>
+            <span class="v bull-txt">${Number(r.tp2).toFixed(p)}</span>
+          </div>
+        </div>
+
+        <div class="sqz-metrics-grid mono">
+          <div><span class="k">1m / 5m / 15m Velocity</span><strong class="v ${c5 >= 0 ? 'bull-txt' : 'bear-txt'}">${c1 >= 0 ? '+' : ''}${c1}% / ${c5 >= 0 ? '+' : ''}${c5}% / ${c15 >= 0 ? '+' : ''}${c15}%</strong></div>
+          <div><span class="k">Vol Surge / 24h Vol</span><strong class="v accent-txt">${Number(r.vol_surge_mult || 1).toFixed(1)}x • ${fmtUsdShort(r.quote_volume_24h)}</strong></div>
+          <div><span class="k">Taker Tape Flow</span><strong class="v ${tb >= 52 ? 'bull-txt' : tb <= 48 ? 'bear-txt' : ''}">${tb.toFixed(0)}% Buy / ${(100 - tb).toFixed(0)}% Sell</strong></div>
+          <div><span class="k">AI Win Prob • E[R]</span><strong class="v bull-txt">${r.win_prob_pct}% • ${r.expected_r >= 0 ? '+' : ''}${r.expected_r}R</strong></div>
+        </div>
+
+        <div class="sqz-reason-box">
+          <div><strong>Why Moving:</strong> ${r.reason}</div>
+          <div class="accent-txt" style="margin-top:2px"><strong>Action:</strong> ${r.playbook}</div>
+        </div>
+
+        <div class="sqz-card-actions">
+          <button class="mini-action-btn" data-mov-open="${r.symbol}" data-mov-mode="scalp">Open 3m/5m Scalp &amp; Fill Sizer →</button>
+          <button class="mini-action-btn secondary" data-mov-open="${r.symbol}" data-mov-mode="swing">Open 15m/1H Chart →</button>
+        </div>
+      </article>`;
+    }
+  }
+
+  window.PerpPulseMoversTab = new MoversTabUI();
+})();

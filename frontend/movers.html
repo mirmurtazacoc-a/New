@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PerpPulse — Next Long &amp; Next Short Ignition Session (522 USDT Perps)</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b0e11'/%3E%3Cpath d='M7 21l6-7 5 4 7-9' stroke='%230ecb81' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/css/styles.css" />
+  <style>
+    html, body { overflow-y: auto !important; user-select: text; }
+    .standalone-shell { min-height: 100vh; display: flex; flex-direction: column; background: var(--bg-base); padding-bottom: 28px; }
+    .mov-header {
+      position: sticky; top: 0; z-index: 100; background: #111620; border-bottom: 1px solid var(--border);
+      padding: 10px 16px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .mov-body { padding: 12px 16px; display: flex; flex-direction: column; gap: 12px; max-width: 1920px; width: 100%; margin: 0 auto; }
+    .mov-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 8px; }
+    .mov-dual-board { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    @media (max-width: 1100px) { .mov-dual-board { grid-template-columns: 1fr; } }
+    .mov-cards-stack { display: grid; grid-template-columns: repeat(auto-fill, minmax(365px, 1fr)); gap: 8px; }
+  </style>
+</head>
+<body>
+  <div class="standalone-shell">
+    <header class="mov-header">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <a href="/" class="nav-external-btn" style="text-decoration:none">← Main Futures Cockpit</a>
+        <a href="/squeezes" class="nav-external-btn" style="text-decoration:none">🔥 Squeezes Page</a>
+        <a href="/spot" class="nav-external-btn" style="text-decoration:none;background:rgba(0,210,255,0.16);color:#00d2ff;border-color:rgba(0,210,255,0.5)">💎 Spot Page</a>
+        <div class="brand-logo" style="font-size:15px">
+          <span class="pulse-dot" id="mov-ws-dot"></span>
+          <span>🚀 Next LONG &amp; Next SHORT Ignition Session</span>
+        </div>
+        <span id="mov-live-clock" class="telemetry-pill mono">Scanning 522 Perps ($1.5M+ Vol)...</span>
+      </div>
+
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <input id="m-search" type="text" placeholder="Search coin (e.g. TAG, SOL)..." class="mono" style="height:30px;padding:0 10px;background:#0b0e11;border:1px solid var(--border);color:var(--text-primary);border-radius:5px;font-size:12px;width:180px" />
+        <select id="m-minvol" class="calc-select mono" style="height:30px;font-size:12px;padding:0 8px">
+          <option value="1500000" selected>Min Vol: $1.5M+ (Catches Early Gems like TAG)</option>
+          <option value="5000000">Min Vol: $5M+</option>
+          <option value="15000000">Min Vol: $15M+</option>
+          <option value="50000000">Min Vol: $50M+</option>
+        </select>
+        <div class="pred-filter-bar" id="m-filters">
+          <button class="pf-btn active" data-f="ALL">All Setups</button>
+          <button class="pf-btn" data-f="IGNITING_NOW">⚡ Igniting NOW</button>
+          <button class="pf-btn" data-f="GETTING_READY">🔋 Coiling Next</button>
+          <button class="pf-btn" data-f="GOING_LONG">🟢 Going LONG</button>
+          <button class="pf-btn" data-f="GOING_SHORT">🔴 Going SHORT</button>
+          <button class="pf-btn" data-f="MICRO_SAFE">$10-Slot Safe</button>
+        </div>
+        <button id="btn-m-scan" class="mini-action-btn" style="height:30px;padding:0 12px">↻ Deep Scan Now</button>
+      </div>
+    </header>
+
+    <main class="mov-body">
+      <section class="mov-kpis">
+        <div class="sidebar-card kpi-box">
+          <span class="chip-k">Active Breakout / Breakdown Movers</span>
+          <span id="m-kpi-total" class="kpi-big mono accent-txt" style="font-size:18px">0</span>
+        </div>
+        <div class="sidebar-card kpi-box">
+          <span class="chip-k">🟢 Coins Going LONG (Igniting + Coiling)</span>
+          <span id="m-kpi-long" class="kpi-big mono bull-txt" style="font-size:18px">0</span>
+        </div>
+        <div class="sidebar-card kpi-box">
+          <span class="chip-k">🔴 Coins Going SHORT (Dumping + Coiling)</span>
+          <span id="m-kpi-short" class="kpi-big mono bear-txt" style="font-size:18px">0</span>
+        </div>
+        <div class="sidebar-card kpi-box">
+          <span class="chip-k">⚡ Igniting Right Now (Vol + Tape Burst)</span>
+          <span id="m-kpi-igniting" class="kpi-big mono accent-txt" style="font-size:18px">0</span>
+        </div>
+        <div class="sidebar-card kpi-box">
+          <span class="chip-k">🔋 Stealth Coils (Pre-Breakout Buildup)</span>
+          <span id="m-kpi-coiling" class="kpi-big mono" style="font-size:18px;color:#00f5d4">0</span>
+        </div>
+      </section>
+
+      <section class="mov-dual-board">
+        <div class="sidebar-card" id="m-col-long">
+          <div class="card-hdr">
+            <span class="card-title" style="font-size:13px;color:#2aff9e">🟢 COINS GOING LONG — FRESH BREAKOUT IGNITIONS &amp; STEALTH PRE-PUMP COILS</span>
+          </div>
+          <div id="m-long-grid" class="mov-cards-stack"></div>
+        </div>
+
+        <div class="sidebar-card" id="m-col-short">
+          <div class="card-hdr">
+            <span class="card-title" style="font-size:13px;color:#ff8093">🔴 COINS GOING SHORT — FRESH BREAKDOWNS &amp; WEAK DISTRIBUTION COILS</span>
+          </div>
+          <div id="m-short-grid" class="mov-cards-stack"></div>
+        </div>
+      </section>
+
+      <section class="sidebar-card">
+        <div class="card-hdr">
+          <span class="card-title" style="font-size:12.5px;color:var(--text-primary)">COMPLETE 522-PERP NEXT LONG &amp; SHORT MATRIX (WITH EXACT ENTRY / SL / TP1 / TP2)</span>
+        </div>
+        <div style="overflow-x:auto">
+          <table class="radar-table" style="font-size:12px">
+            <thead>
+              <tr>
+                <th>Symbol</th>
+                <th>Direction</th>
+                <th>Stage</th>
+                <th class="num">Score</th>
+                <th class="num">AI Win%</th>
+                <th class="num">Live Price</th>
+                <th class="num">Entry</th>
+                <th class="num">Protected SL</th>
+                <th class="num">TP1 / TP2</th>
+                <th class="num">1m / 5m / 15m %</th>
+                <th class="num">Vol Surge</th>
+                <th class="num">Taker Buy%</th>
+                <th class="num">24h Vol</th>
+                <th>Why Moving</th>
+                <th>Open Chart</th>
+              </tr>
+            </thead>
+            <tbody id="m-matrix-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      function fmtUsd(v) {
+        const n = Number(v || 0);
+        if (n >= 1e9) return '$' + (n / 1e9).toFixed(2) + 'B';
+        if (n >= 1e6) return '$' + (n / 1e6).toFixed(1) + 'M';
+        if (n >= 1e3) return '$' + (n / 1e3).toFixed(0) + 'K';
+        return '$' + Math.round(n);
+      }
+
+      let stateData = null;
+      let activeFilter = 'ALL';
+      let searchQ = '';
+      let minVol = 1500000;
+
+      async function loadApi(forceScan = false) {
+        try {
+          const url = forceScan ? `/api/movers/scan?min_vol=${minVol}` : `/api/movers?min_vol=${minVol}`;
+          const res = await fetch(url, { method: forceScan ? 'POST' : 'GET' });
+          const data = await res.json();
+          applyData(data);
+        } catch (e) {
+          console.error(e);
+        }
+      }
+
+      function applyData(data) {
+        if (!data) return;
+        stateData = data;
+        const s = data.summary || {};
+        document.getElementById('m-kpi-total').textContent = s.total_movers ?? 0;
+        document.getElementById('m-kpi-long').textContent = s.going_long_count ?? 0;
+        document.getElementById('m-kpi-short').textContent = s.going_short_count ?? 0;
+        document.getElementById('m-kpi-igniting').textContent = s.igniting_now_count ?? 0;
+        document.getElementById('m-kpi-coiling').textContent = s.coiling_ready_count ?? 0;
+        document.getElementById('mov-live-clock').textContent =
+          `Live: ${s.tracked_perps || 522} Perps • Updated ${new Date().toLocaleTimeString()}`;
+        renderAll();
+      }
+
+      function matches(r) {
+        if (searchQ && !r.symbol.includes(searchQ)) return false;
+        if (Number(r.quote_volume_24h || 0) > 0 && Number(r.quote_volume_24h || 0) < minVol) return false;
+        if (activeFilter === 'IGNITING_NOW') return r.stage === 'IGNITING_NOW';
+        if (activeFilter === 'GETTING_READY') return r.stage === 'GETTING_READY';
+        if (activeFilter === 'GOING_LONG') return r.direction === 'LONG';
+        if (activeFilter === 'GOING_SHORT') return r.direction === 'SHORT';
+        if (activeFilter === 'MICRO_SAFE') return Number(r.min_notional || 5) <= 6;
+        return true;
+      }
+
+      function renderCard(r, isLong) {
+        const p = r.price_precision ?? 4;
+        const stgClass = r.stage === 'IGNITING_NOW' ? 'firing' : r.stage === 'GETTING_READY' ? 'ready' : 'exhausted';
+        const c1 = Number(r.change_1m_pct || 0);
+        const c5 = Number(r.change_5m_pct || 0);
+        const c15 = Number(r.change_15m_pct || 0);
+        const tb = Number(r.taker_buy_pct || 50);
+        return `<article class="sqz-board-card ${isLong ? 'long-card' : 'short-card'} ${stgClass}">
+          <div class="sqz-card-hdr">
+            <div class="sqz-sym-row">
+              <span class="sqz-score-badge ${isLong ? 'long' : 'short'}">${r.score}</span>
+              <strong class="mono" style="font-size:14px">${r.symbol}</strong>
+              <span class="side-tag ${isLong ? 'bull' : 'bear'}">${isLong ? '🟢 WILL GO LONG' : '🔴 WILL GO SHORT'}</span>
+            </div>
+            <span class="sqz-stage-tag ${stgClass}">${r.badge}</span>
+          </div>
+          <div class="pred-price-grid mono">
+            <div class="pp-cell"><span class="k">Entry (Live ${Number(r.last_price).toFixed(p)})</span><span class="v accent-txt">${Number(r.entry_price).toFixed(p)}</span></div>
+            <div class="pp-cell"><span class="k">Protected SL</span><span class="v bear-txt">${Number(r.stop_loss).toFixed(p)}</span></div>
+            <div class="pp-cell"><span class="k">TP1 (50% + BE)</span><span class="v bull-txt">${Number(r.tp1).toFixed(p)}</span></div>
+            <div class="pp-cell"><span class="k">TP2 (2.35R)</span><span class="v bull-txt">${Number(r.tp2).toFixed(p)}</span></div>
+          </div>
+          <div class="sqz-metrics-grid mono">
+            <div><span class="k">1m / 5m / 15m</span><strong class="v ${c5 >= 0 ? 'bull-txt' : 'bear-txt'}">${c1 >= 0 ? '+' : ''}${c1}% / ${c5 >= 0 ? '+' : ''}${c5}% / ${c15 >= 0 ? '+' : ''}${c15}%</strong></div>
+            <div><span class="k">Vol Surge / 24h</span><strong class="v accent-txt">${Number(r.vol_surge_mult || 1).toFixed(1)}x • ${fmtUsd(r.quote_volume_24h)}</strong></div>
+            <div><span class="k">Taker Flow</span><strong class="v ${tb >= 52 ? 'bull-txt' : tb <= 48 ? 'bear-txt' : ''}">${tb.toFixed(0)}% Buy / ${(100 - tb).toFixed(0)}% Sell</strong></div>
+            <div><span class="k">AI Win% • E[R]</span><strong class="v bull-txt">${r.win_prob_pct}% • ${r.expected_r >= 0 ? '+' : ''}${r.expected_r}R</strong></div>
+          </div>
+          <div class="sqz-reason-box">
+            <div><strong>Signal:</strong> ${r.reason}</div>
+            <div class="accent-txt" style="margin-top:2px"><strong>Action:</strong> ${r.playbook}</div>
+          </div>
+          <div class="sqz-card-actions">
+            <a class="mini-action-btn" style="text-decoration:none" href="/?symbol=${r.symbol}&tab=scalp">3m/5m Scalp →</a>
+            <a class="mini-action-btn secondary" style="text-decoration:none" href="/?symbol=${r.symbol}&tab=swing">15m/1H Chart →</a>
+          </div>
+        </article>`;
+      }
+
+      function renderAll() {
+        if (!stateData) return;
+        const longs = (stateData.going_long || []).filter(matches);
+        const shorts = (stateData.going_short || []).filter(matches);
+        const allRows = (stateData.rows || []).filter(matches);
+
+        document.getElementById('m-col-long').style.display = activeFilter === 'GOING_SHORT' ? 'none' : '';
+        document.getElementById('m-col-short').style.display = activeFilter === 'GOING_LONG' ? 'none' : '';
+
+        document.getElementById('m-long-grid').innerHTML = longs.length
+          ? longs.map((r) => renderCard(r, true)).join('')
+          : '<div class="muted" style="padding:18px">No Going-LONG setups match current filter.</div>';
+
+        document.getElementById('m-short-grid').innerHTML = shorts.length
+          ? shorts.map((r) => renderCard(r, false)).join('')
+          : '<div class="muted" style="padding:18px">No Going-SHORT setups match current filter.</div>';
+
+        document.getElementById('m-matrix-tbody').innerHTML = allRows
+          .map((r) => {
+            const p = r.price_precision ?? 4;
+            const isL = r.direction === 'LONG';
+            return `<tr>
+              <td class="mono"><strong>${r.symbol}</strong></td>
+              <td><span class="side-tag ${isL ? 'bull' : 'bear'}">${isL ? '🟢 LONG' : '🔴 SHORT'}</span></td>
+              <td class="mono">${r.badge}</td>
+              <td class="num"><strong>${r.score}</strong></td>
+              <td class="num bull-txt">${r.win_prob_pct}%</td>
+              <td class="num">${Number(r.last_price).toFixed(p)}</td>
+              <td class="num accent-txt">${Number(r.entry_price).toFixed(p)}</td>
+              <td class="num bear-txt">${Number(r.stop_loss).toFixed(p)}</td>
+              <td class="num bull-txt">${Number(r.tp1).toFixed(p)} / ${Number(r.tp2).toFixed(p)}</td>
+              <td class="num ${r.change_5m_pct >= 0 ? 'bull-txt' : 'bear-txt'}">${r.change_1m_pct}% / ${r.change_5m_pct}% / ${r.change_15m_pct}%</td>
+              <td class="num accent-txt">${Number(r.vol_surge_mult).toFixed(1)}x</td>
+              <td class="num">${Number(r.taker_buy_pct).toFixed(0)}%</td>
+              <td class="num">${fmtUsd(r.quote_volume_24h)}</td>
+              <td class="muted">${r.reason}</td>
+              <td><a class="mini-action-btn" style="text-decoration:none" href="/?symbol=${r.symbol}&tab=scalp">Trade →</a></td>
+            </tr>`;
+          })
+          .join('');
+      }
+
+      document.querySelectorAll('#m-filters .pf-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('#m-filters .pf-btn').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+          activeFilter = btn.dataset.f || 'ALL';
+          renderAll();
+        });
+      });
+
+      document.getElementById('m-search').addEventListener('input', (e) => {
+        searchQ = (e.target.value || '').trim().toUpperCase();
+        renderAll();
+      });
+
+      document.getElementById('m-minvol').addEventListener('change', (e) => {
+        minVol = Number(e.target.value || 1500000);
+        loadApi(false);
+      });
+
+      document.getElementById('btn-m-scan').addEventListener('click', async (e) => {
+        const b = e.target;
+        b.disabled = true;
+        b.textContent = 'Scanning...';
+        await loadApi(true);
+        b.disabled = false;
+        b.textContent = '↻ Deep Scan Now';
+      });
+
+      function connectWs() {
+        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const ws = new WebSocket(`${proto}//${location.host}/ws`);
+        ws.onopen = () => document.getElementById('mov-ws-dot')?.classList.add('connected');
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === 'movers_update') applyData(msg.data);
+          } catch (_) {}
+        };
+        ws.onclose = () => {
+          document.getElementById('mov-ws-dot')?.classList.remove('connected');
+          setTimeout(connectWs, 2500);
+        };
+      }
+
+      loadApi(true);
+      connectWs();
+    })();
+  </script>
+</body>
+</html>
