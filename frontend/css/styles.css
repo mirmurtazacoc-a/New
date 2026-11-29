@@ -1313,16 +1313,42 @@ body {
   border-color: #465675;
 }
 
-.main-nav-tab.active[data-tab="swing"] {
+.main-nav-tab.active[data-tab="swing"],
+.main-nav-tab.active[data-tab="tf15m"] {
   background: var(--accent);
   color: #0b0e11;
   border-color: var(--accent);
 }
 
-.main-nav-tab.active[data-tab="scalp"] {
+.main-nav-tab.active[data-tab="tf1h"] {
+  background: #f59e0b;
+  color: #0b0e11;
+  border-color: #f59e0b;
+}
+
+.main-nav-tab.active[data-tab="scalp"],
+.main-nav-tab.active[data-tab="tf5m"] {
   background: var(--info);
   color: #0b0e11;
   border-color: var(--info);
+}
+
+.main-nav-tab.active[data-tab="tf3m"] {
+  background: #00f5d4;
+  color: #0b0e11;
+  border-color: #00f5d4;
+}
+
+.nav-divider {
+  width: 1px;
+  height: 20px;
+  background: #2d384d;
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.single-full-chart {
+  flex: 1 1 100% !important;
 }
 
 .main-nav-tab.active[data-tab="predictions"] {

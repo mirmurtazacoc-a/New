@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/css/styles.css" />
+  <link rel="stylesheet" href="/css/styles.css?v=2.2" />
   <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
   <style>
     .spot-nav-btn {
@@ -134,11 +134,15 @@
     <!-- 1B. WORKSPACE SWITCHER BAR -->
     <div id="workspace-nav-bar">
       <div class="main-nav-tabs">
-        <a href="/" class="spot-nav-btn">📊 Futures Terminal (15m/1H &amp; 3m/5m)</a>
-        <a href="/?tab=predictions" class="spot-nav-btn">🎯 Predicted Trades</a>
-        <a href="/squeezes" class="spot-nav-btn">🔥 Squeezes &amp; Reversals</a>
-        <a href="/spot" class="spot-nav-btn active">💎 Spot Trading &amp; DCA Terminal</a>
-        <a href="/?tab=autobot" class="spot-nav-btn">🤖 $10 Auto-Bot</a>
+        <a href="/?tab=1h" class="spot-nav-btn">🕐 1H Chart</a>
+        <a href="/?tab=15m" class="spot-nav-btn">📊 15m Chart</a>
+        <a href="/?tab=5m" class="spot-nav-btn">⚡ 5m Chart</a>
+        <a href="/?tab=3m" class="spot-nav-btn">⚡ 3m Chart</a>
+        <a href="/?tab=predictions" class="spot-nav-btn">🎯 Predicted</a>
+        <a href="/movers" class="spot-nav-btn">🚀 Next Long/Short</a>
+        <a href="/squeezes" class="spot-nav-btn">🔥 Squeezes</a>
+        <a href="/spot" class="spot-nav-btn active">💎 Spot Terminal</a>
+        <a href="/?tab=autobot" class="spot-nav-btn">🤖 $10 Bot</a>
       </div>
       <div class="workspace-nav-right">
         <span id="sp-market-summary-pill" class="telemetry-pill mono">Loading Binance Spot v3...</span>
@@ -157,6 +161,9 @@
       </div>
 
       <div class="overlay-toggles">
+        <button id="sp-tab-1h" class="icon-pill active" style="font-weight:700">🕐 1H Chart</button>
+        <button id="sp-tab-4h" class="icon-pill" style="font-weight:700">🕓 4H Chart</button>
+        <label class="toggle-pill"><input type="checkbox" id="sp-tog-split" /><span>Split 1H+4H</span></label>
         <label class="toggle-pill"><input type="checkbox" id="sp-tog-vp" checked /><span>Vol Profile</span></label>
         <label class="toggle-pill"><input type="checkbox" id="sp-tog-ob" checked /><span>Order Blocks</span></label>
         <label class="toggle-pill"><input type="checkbox" id="sp-tog-dca" checked /><span>DCA &amp; TP Lines</span></label>
@@ -166,10 +173,10 @@
       </div>
     </section>
 
-    <!-- 3. MAIN SPOT SPLIT WORKSPACE (70% Dual Synced 1H + 4H Spot Charts | 30% DCA Plan, Spot Sizer & Paper Bag) -->
+    <!-- 3. MAIN SPOT SPLIT WORKSPACE (70% Dedicated Full-Height 1H or 4H Spot Chart | 30% DCA Plan, Spot Sizer & Paper Bag) -->
     <main id="workspace-grid">
       <section id="charts-column">
-        <div class="chart-card" style="flex:55">
+        <div id="sp-card-1h" class="chart-card single-full-chart" style="flex:55">
           <div class="chart-header">
             <div class="chart-title-group">
               <span class="tf-badge" style="background:#00d2ff;color:#0b0e11">1H SPOT EXECUTION</span>
@@ -184,7 +191,7 @@
           </div>
         </div>
 
-        <div class="chart-card" style="flex:45">
+        <div id="sp-card-4h" class="chart-card single-full-chart hidden" style="flex:45">
           <div class="chart-header">
             <div class="chart-title-group">
               <span class="tf-badge">4H SPOT SWING STRUCTURE</span>
@@ -370,7 +377,7 @@
   </div>
 
   <div id="toast-container" class="toast-container"></div>
-  <script src="/js/charts.js"></script>
-  <script src="/js/spot_page.js"></script>
+  <script src="/js/charts.js?v=2.2"></script>
+  <script src="/js/spot_page.js?v=2.2"></script>
 </body>
 </html>

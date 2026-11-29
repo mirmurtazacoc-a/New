@@ -17,6 +17,9 @@
     constructor() {
       this.initialized = false;
       this.isActive = false;
+      this.activeTf = '3m';
+      this.splitMode = false;
+      this.showCvd = false;
       this.snapshot = null;
       this.selectedPlay = 'A';
       this.toggles = {
@@ -208,9 +211,18 @@
       const pCvd = this.cvdPanel;
       if (!p3 || !p5 || !pCvd) return;
 
-      // Sync visible logical range strictly between 3m and 3m-CVD sub-pane
+      // Sync visible logical range between active scalp chart (3m or 5m) and CVD sub-pane
       p3.chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
-        if (this._syncing || !range) return;
+        if (this._syncing || !range || this.activeTf !== '3m') return;
+        this._syncing = true;
+        try {
+          pCvd.chart.timeScale().setVisibleLogicalRange(range);
+        } catch (_) {}
+        this._syncing = false;
+      });
+
+      p5.chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+        if (this._syncing || !range || (this.activeTf !== '5m' || this.splitMode)) return;
         this._syncing = true;
         try {
           pCvd.chart.timeScale().setVisibleLogicalRange(range);
@@ -222,7 +234,8 @@
         if (this._syncing || !range) return;
         this._syncing = true;
         try {
-          p3.chart.timeScale().setVisibleLogicalRange(range);
+          const target = this.activeTf === '5m' && !this.splitMode ? p5 : p3;
+          target.chart.timeScale().setVisibleLogicalRange(range);
         } catch (_) {}
         this._syncing = false;
       });
@@ -271,6 +284,24 @@
         });
       }
 
+      document.getElementById('tog-sc-cvd')?.addEventListener('change', (e) => {
+        this.showCvd = !!e.target.checked;
+        this._applyPaneVisibility();
+      });
+      document.getElementById('tog-sc-split')?.addEventListener('change', (e) => {
+        this.splitMode = !!e.target.checked;
+        this._applyPaneVisibility();
+      });
+      document.getElementById('btn-max-chart-scalp')?.addEventListener('click', () => {
+        const drawer = document.getElementById('radar-drawer');
+        if (drawer) {
+          drawer.classList.toggle('collapsed');
+          const btn = document.getElementById('btn-drawer-collapse');
+          if (btn) btn.textContent = drawer.classList.contains('collapsed') ? '▴' : '▾';
+          setTimeout(() => this.onTabReveal(), 200);
+        }
+      });
+
       document.getElementById('sc-tab-a')?.addEventListener('click', () => this.selectPlay('A', true));
       document.getElementById('sc-tab-b')?.addEventListener('click', () => this.selectPlay('B', true));
       document.getElementById('btn-sc-apply')?.addEventListener('click', () => this.selectPlay(this.selectedPlay, true));
@@ -310,6 +341,49 @@
       });
     }
 
+    setTimeframeMode(tf, splitMode = null) {
+      this.init();
+      if (tf === '3m' || tf === '5m') {
+        this.activeTf = tf;
+      }
+      if (splitMode !== null) {
+        this.splitMode = !!splitMode;
+      }
+      const splitChk = document.getElementById('tog-sc-split');
+      if (splitChk) splitChk.checked = this.splitMode;
+      this._applyPaneVisibility();
+      if (this.snapshot) {
+        const prec = this.snapshot.meta?.pricePrecision ?? 4;
+        const activeStruct = this.activeTf === '5m' ? this.snapshot.tf_5m?.structure : this.snapshot.tf_3m?.structure;
+        this._renderMicroSmcVpSidebar(activeStruct, prec, this.activeTf);
+      }
+    }
+
+    _applyPaneVisibility() {
+      const card3 = document.getElementById('card-3m');
+      const card5 = document.getElementById('card-5m');
+      const cardCvd = document.getElementById('card-cvd');
+      const show3 = this.splitMode || this.activeTf === '3m';
+      const show5 = this.splitMode || this.activeTf === '5m';
+      card3?.classList.toggle('hidden', !show3);
+      card5?.classList.toggle('hidden', !show5);
+      cardCvd?.classList.toggle('hidden', !this.showCvd);
+
+      const pureSingle = !this.splitMode && !this.showCvd;
+      card3?.classList.toggle('single-full-chart', pureSingle);
+      card5?.classList.toggle('single-full-chart', pureSingle);
+      if (!this.splitMode && this.showCvd) {
+        if (card3) card3.style.flex = '78';
+        if (card5) card5.style.flex = '78';
+        if (cardCvd) cardCvd.style.flex = '22';
+      } else {
+        if (card3) card3.style.flex = '';
+        if (card5) card5.style.flex = '';
+        if (cardCvd) cardCvd.style.flex = '';
+      }
+      if (this.isActive) this.onTabReveal();
+    }
+
     onTabReveal() {
       this.init();
       this.isActive = true;
@@ -317,6 +391,7 @@
         for (const panel of Object.values(this.panels)) {
           const rect = panel.stage?.getBoundingClientRect();
           if (rect && rect.width > 0 && rect.height > 0) {
+            panel.chart.applyOptions({ width: rect.width, height: rect.height });
             const dpr = window.devicePixelRatio || 1;
             panel.canvas.width = Math.floor(rect.width * dpr);
             panel.canvas.height = Math.floor(rect.height * dpr);
@@ -326,7 +401,11 @@
             this._drawOverlay(panel);
           }
         }
-        this.cvdPanel?.chart.timeScale().fitContent();
+        const cvdRect = this.cvdPanel?.stage?.getBoundingClientRect();
+        if (cvdRect && cvdRect.width > 0 && cvdRect.height > 0) {
+          this.cvdPanel.chart.applyOptions({ width: cvdRect.width, height: cvdRect.height });
+          this.cvdPanel.chart.timeScale().fitContent();
+        }
       });
     }
 
@@ -384,7 +463,8 @@
       document.getElementById('hdr-5m-stats').textContent = `EMA(9/21): ${s5.ema_alignment ?? '—'} | RSI: ${s5.rsi14 ?? '—'} | RVOL: ${s5.rvol ?? '—'}x`;
       this._renderMicroSmcTags('hdr-3m-smc', snap.tf_3m?.structure, prec);
       this._renderMicroSmcTags('hdr-5m-smc', snap.tf_5m?.structure, prec);
-      this._renderMicroSmcVpSidebar(snap.tf_3m?.structure, prec);
+      const activeStruct = this.activeTf === '5m' ? snap.tf_5m?.structure : snap.tf_3m?.structure;
+      this._renderMicroSmcVpSidebar(activeStruct, prec, this.activeTf);
 
       // Initial Orderbook + CVD readout
       this.updateLiveMicro({
@@ -438,11 +518,20 @@
       wrap.innerHTML = tags.join('');
     }
 
-    _renderMicroSmcVpSidebar(struct, prec = 4) {
+    _renderMicroSmcVpSidebar(struct, prec = 4, tfLabel = '3m') {
       if (!struct) return;
       const vp = struct.volume_profile || {};
       const obs = struct.order_blocks || [];
       const sweeps = struct.sweeps || [];
+
+      const titleEl = document.getElementById('sc-vp-card-title');
+      if (titleEl) titleEl.textContent = `📊 MICRO VOL PROFILE, OB & SWEEPS (${tfLabel})`;
+      const lPoc = document.getElementById('sc-vp-poc-lbl');
+      const lVah = document.getElementById('sc-vp-vah-lbl');
+      const lVal = document.getElementById('sc-vp-val-lbl');
+      if (lPoc) lPoc.textContent = `${tfLabel} POC`;
+      if (lVah) lVah.textContent = `${tfLabel} VAH`;
+      if (lVal) lVal.textContent = `${tfLabel} VAL`;
 
       const posEl = document.getElementById('sc-vp-pos-badge');
       if (posEl) {

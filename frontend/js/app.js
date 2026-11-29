@@ -23,7 +23,7 @@
   class PerpPulseApp {
     constructor() {
       this.activeSymbol = 'BTCUSDT';
-      this.activeTab = 'swing'; // 'swing' (Tab 1: 15m/1H default) | 'scalp' (Tab 2: 3m/5m)
+      this.activeTab = 'tf15m'; // 'tf1h' | 'tf15m' | 'tf5m' | 'tf3m' | 'predictions' | 'movers' | 'squeezes' | 'autobot'
       this.selectedPlay = 'A';
       this.snapshot = null;
       this.allSymbols = [];
@@ -33,6 +33,16 @@
       this.notifEnabled = false;
       this.audioCtx = null;
       this._cooldowns = new Map();
+    }
+
+    _backendTabFor(tab) {
+      if (tab === 'tf3m' || tab === 'tf5m' || tab === 'scalp') return 'scalp';
+      if (tab === 'tf15m' || tab === 'tf1h' || tab === 'swing') return 'swing';
+      return tab;
+    }
+
+    _isScalpActive() {
+      return this._backendTabFor(this.activeTab) === 'scalp';
     }
 
     async boot() {
@@ -51,7 +61,7 @@
       });
       window.PerpPulseSqueezesTab.init({
         onOpenSymbol: async (sym, mode) => {
-          await this.switchWorkspaceTab(mode === 'scalp' ? 'scalp' : 'swing');
+          await this.switchWorkspaceTab(mode === 'scalp' ? 'tf5m' : 'tf15m');
           await this.switchSymbol(sym);
         },
       });
@@ -68,8 +78,10 @@
 
       await this._loadSymbolsList();
       await this.switchSymbol(urlSym || 'BTCUSDT');
-      if (urlTab && ['swing', 'scalp', 'predictions', 'movers', 'squeezes', 'autobot'].includes(urlTab)) {
+      if (urlTab) {
         await this.switchWorkspaceTab(urlTab);
+      } else {
+        window.PerpPulseCharts.setTimeframeMode('15m', false);
       }
       this._loadInitialPredictions();
       window.PerpPulseMoversTab.fetchLatest();
@@ -79,13 +91,28 @@
     }
 
     _bindUIControls() {
-      // Main Workspace Navigation Tabs
-      document.getElementById('nav-tab-swing')?.addEventListener('click', () => this.switchWorkspaceTab('swing'));
-      document.getElementById('nav-tab-scalp')?.addEventListener('click', () => this.switchWorkspaceTab('scalp'));
+      // Main Workspace Navigation Tabs (Separate 1H, 15m, 5m, 3m Chart Tabs + Scanner Tabs)
+      document.getElementById('nav-tab-1h')?.addEventListener('click', () => this.switchWorkspaceTab('tf1h'));
+      document.getElementById('nav-tab-15m')?.addEventListener('click', () => this.switchWorkspaceTab('tf15m'));
+      document.getElementById('nav-tab-5m')?.addEventListener('click', () => this.switchWorkspaceTab('tf5m'));
+      document.getElementById('nav-tab-3m')?.addEventListener('click', () => this.switchWorkspaceTab('tf3m'));
       document.getElementById('nav-tab-predictions')?.addEventListener('click', () => this.switchWorkspaceTab('predictions'));
       document.getElementById('nav-tab-movers')?.addEventListener('click', () => this.switchWorkspaceTab('movers'));
       document.getElementById('nav-tab-squeezes')?.addEventListener('click', () => this.switchWorkspaceTab('squeezes'));
       document.getElementById('nav-tab-autobot')?.addEventListener('click', () => this.switchWorkspaceTab('autobot'));
+
+      document.getElementById('tog-swing-split')?.addEventListener('change', (e) => {
+        window.PerpPulseCharts.setTimeframeMode(null, e.target.checked);
+      });
+      document.getElementById('btn-max-chart-swing')?.addEventListener('click', () => {
+        const drawer = document.getElementById('radar-drawer');
+        if (drawer) {
+          drawer.classList.toggle('collapsed');
+          const btn = document.getElementById('btn-drawer-collapse');
+          if (btn) btn.textContent = drawer.classList.contains('collapsed') ? '▴' : '▾';
+          setTimeout(() => window.PerpPulseCharts.onTabReveal(), 200);
+        }
+      });
 
       // Overlay checkboxes
       const map = {
@@ -231,12 +258,17 @@
     }
 
     async openPredictedSetup(sig) {
-      const targetTab = sig.tab_target === 'scalp' ? 'scalp' : 'swing';
+      const tfRaw = String(sig.timeframe || '').toLowerCase();
+      let targetTab = 'tf15m';
+      if (tfRaw === '3m') targetTab = 'tf3m';
+      else if (tfRaw === '5m' || sig.tab_target === 'scalp') targetTab = 'tf5m';
+      else if (tfRaw === '1h') targetTab = 'tf1h';
+
       const playKey = sig.side === 'SHORT' ? 'B' : 'A';
       this.activeSymbol = sig.symbol.toUpperCase();
       await this.switchWorkspaceTab(targetTab);
       await this.switchSymbol(sig.symbol);
-      if (targetTab === 'scalp') {
+      if (this._isScalpActive()) {
         window.PerpPulseScalpTab.selectPlay(playKey, false);
         document.getElementById('sc-entry').value = sig.entry_price;
         document.getElementById('sc-sl').value = sig.active_stop_loss || sig.stop_loss;
@@ -251,31 +283,49 @@
     }
 
     async switchWorkspaceTab(tab) {
-      const target = ['swing', 'scalp', 'predictions', 'movers', 'squeezes', 'autobot'].includes(tab) ? tab : 'swing';
+      const aliasMap = {
+        swing: 'tf15m',
+        '15m': 'tf15m',
+        '1h': 'tf1h',
+        scalp: 'tf5m',
+        '5m': 'tf5m',
+        '3m': 'tf3m',
+      };
+      const normalized = aliasMap[tab] || tab;
+      const validTabs = ['tf1h', 'tf15m', 'tf5m', 'tf3m', 'predictions', 'movers', 'squeezes', 'autobot'];
+      const target = validTabs.includes(normalized) ? normalized : 'tf15m';
+      const prevBackendTab = this._backendTabFor(this.activeTab);
       this.activeTab = target;
+      const backendTab = this._backendTabFor(target);
 
-      document.getElementById('nav-tab-swing')?.classList.toggle('active', target === 'swing');
-      document.getElementById('nav-tab-scalp')?.classList.toggle('active', target === 'scalp');
+      document.getElementById('nav-tab-1h')?.classList.toggle('active', target === 'tf1h');
+      document.getElementById('nav-tab-15m')?.classList.toggle('active', target === 'tf15m');
+      document.getElementById('nav-tab-5m')?.classList.toggle('active', target === 'tf5m');
+      document.getElementById('nav-tab-3m')?.classList.toggle('active', target === 'tf3m');
       document.getElementById('nav-tab-predictions')?.classList.toggle('active', target === 'predictions');
       document.getElementById('nav-tab-movers')?.classList.toggle('active', target === 'movers');
       document.getElementById('nav-tab-squeezes')?.classList.toggle('active', target === 'squeezes');
       document.getElementById('nav-tab-autobot')?.classList.toggle('active', target === 'autobot');
 
-      document.getElementById('tab-swing-view')?.classList.toggle('hidden', target !== 'swing');
-      document.getElementById('tab-scalp-view')?.classList.toggle('hidden', target !== 'scalp');
+      document.getElementById('tab-swing-view')?.classList.toggle('hidden', backendTab !== 'swing');
+      document.getElementById('tab-scalp-view')?.classList.toggle('hidden', backendTab !== 'scalp');
       document.getElementById('tab-predictions-view')?.classList.toggle('hidden', target !== 'predictions');
       document.getElementById('tab-movers-view')?.classList.toggle('hidden', target !== 'movers');
       document.getElementById('tab-squeezes-view')?.classList.toggle('hidden', target !== 'squeezes');
       document.getElementById('tab-autobot-view')?.classList.toggle('hidden', target !== 'autobot');
 
       // Notify backend to start or stop on-demand high-frequency Tab 2 streams
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ action: 'set_active_tab', tab: target }));
+      if (this.ws && this.ws.readyState === WebSocket.OPEN && prevBackendTab !== backendTab) {
+        this.ws.send(JSON.stringify({ action: 'set_active_tab', tab: backendTab }));
       }
 
-      if (target === 'scalp') {
+      if (backendTab === 'scalp') {
+        const tf = target === 'tf3m' ? '3m' : '5m';
+        window.PerpPulseScalpTab.setTimeframeMode(tf, false);
         window.PerpPulseScalpTab.onTabReveal();
-        await this._fetchScalpSnapshot(this.activeSymbol, true);
+        if (prevBackendTab !== 'scalp' || !window.PerpPulseScalpTab.snapshot || window.PerpPulseScalpTab.snapshot.symbol !== this.activeSymbol) {
+          await this._fetchScalpSnapshot(this.activeSymbol, true);
+        }
       } else if (target === 'predictions') {
         window.PerpPulseScalpTab.onTabHide();
         await this._loadInitialPredictions();
@@ -291,7 +341,13 @@
         await this._loadInitialAutoBot();
       } else {
         window.PerpPulseScalpTab.onTabHide();
-        window.PerpPulseCharts.onTabReveal();
+        const swingTf = target === 'tf1h' ? '1h' : '15m';
+        window.PerpPulseCharts.setTimeframeMode(swingTf, false);
+        if (this.snapshot) {
+          const prec = this.snapshot.meta?.pricePrecision ?? 4;
+          const st = swingTf === '1h' ? this.snapshot.tf_1h?.structure : this.snapshot.tf_15m?.structure;
+          this._renderSmcVpSidebar(st, prec, swingTf === '1h' ? '1H' : '15m');
+        }
       }
     }
 
@@ -321,7 +377,7 @@
           r.json().then((d) => ({ ok: r.ok, data: d }))
         );
         const scalpPromise =
-          this.activeTab === 'scalp' ? this._fetchScalpSnapshot(sym, true) : Promise.resolve();
+          this._isScalpActive() ? this._fetchScalpSnapshot(sym, true) : Promise.resolve();
 
         const [{ ok, data }] = await Promise.all([snapPromise, scalpPromise]);
         if (!ok || data.error) {
@@ -418,7 +474,8 @@
 
       this._renderChartSmcBadges('hdr-15m-smc', snap.tf_15m?.structure, prec);
       this._renderChartSmcBadges('hdr-1h-smc', snap.tf_1h?.structure, prec);
-      this._renderSmcVpSidebar(snap.tf_15m?.structure, prec);
+      const is1h = this.activeTab === 'tf1h';
+      this._renderSmcVpSidebar(is1h ? snap.tf_1h?.structure : snap.tf_15m?.structure, prec, is1h ? '1H' : '15m');
 
       // Charts + Verdict + Calculator
       window.PerpPulseRiskCalc.updateSymbolContext(snap);
@@ -516,11 +573,14 @@
       wrap.innerHTML = pills.join('');
     }
 
-    _renderSmcVpSidebar(struct, prec = 4) {
+    _renderSmcVpSidebar(struct, prec = 4, tfLabel = '15m') {
       if (!struct) return;
       const vp = struct.volume_profile || {};
       const obs = struct.order_blocks || [];
       const sweeps = struct.sweeps || [];
+
+      const titleEl = document.getElementById('vp-card-title');
+      if (titleEl) titleEl.textContent = `📊 VOLUME PROFILE, OB & LIQ SWEEPS (${tfLabel})`;
 
       const posBadge = document.getElementById('vp-pos-badge');
       if (posBadge) {
@@ -752,7 +812,7 @@
 
       ws.onopen = () => {
         dot?.classList.remove('disconnected');
-        ws.send(JSON.stringify({ action: 'set_active_tab', tab: this.activeTab }));
+        ws.send(JSON.stringify({ action: 'set_active_tab', tab: this._backendTabFor(this.activeTab) }));
       };
 
       ws.onmessage = (evt) => {
@@ -761,15 +821,15 @@
           if (msg.type === 'snapshot' && msg.data?.symbol === this.activeSymbol) {
             this._applySnapshot(msg.data, false);
           } else if (msg.type === 'scalp_snapshot' && msg.data?.symbol === this.activeSymbol) {
-            if (this.activeTab === 'scalp') {
+            if (this._isScalpActive()) {
               window.PerpPulseScalpTab.loadSnapshot(msg.data, false);
             }
           } else if (msg.type === 'scalp_kline' && msg.data?.symbol === this.activeSymbol) {
-            if (this.activeTab === 'scalp') {
+            if (this._isScalpActive()) {
               window.PerpPulseScalpTab.updateLiveKline(msg.data.interval, msg.data.candle);
             }
           } else if (msg.type === 'scalp_micro' && msg.data?.symbol === this.activeSymbol) {
-            if (this.activeTab === 'scalp') {
+            if (this._isScalpActive()) {
               window.PerpPulseScalpTab.updateLiveMicro(msg.data);
             }
           } else if (msg.type === 'kline_tick' && msg.data?.symbol === this.activeSymbol) {

@@ -19,6 +19,8 @@
       this.overview = null;
       this.filter = 'ALL';
       this.minVol = 5000000;
+      this.activeTf = '1h';
+      this.splitMode = false;
       this.toggles = { vp: true, ob: true, dca: true, zones: true, mas: true, fvg: true };
       this.panels = {};
       this._syncing = false;
@@ -169,6 +171,39 @@
           for (const p of Object.values(this.panels)) this._drawOverlay(p);
         });
       }
+
+      const applySpotTf = (tf, split = null) => {
+        if (tf) this.activeTf = tf;
+        if (split !== null) this.splitMode = !!split;
+        document.getElementById('sp-tab-1h')?.classList.toggle('active', !this.splitMode && this.activeTf === '1h');
+        document.getElementById('sp-tab-4h')?.classList.toggle('active', !this.splitMode && this.activeTf === '4h');
+        const c1 = document.getElementById('sp-card-1h');
+        const c4 = document.getElementById('sp-card-4h');
+        c1?.classList.toggle('hidden', !(this.splitMode || this.activeTf === '1h'));
+        c4?.classList.toggle('hidden', !(this.splitMode || this.activeTf === '4h'));
+        c1?.classList.toggle('single-full-chart', !this.splitMode);
+        c4?.classList.toggle('single-full-chart', !this.splitMode);
+        const spChk = document.getElementById('sp-tog-split');
+        if (spChk) spChk.checked = this.splitMode;
+        requestAnimationFrame(() => {
+          for (const p of Object.values(this.panels)) {
+            const rect = p.stage?.getBoundingClientRect();
+            if (rect && rect.width > 0 && rect.height > 0) {
+              p.chart.applyOptions({ width: rect.width, height: rect.height });
+              const dpr = window.devicePixelRatio || 1;
+              p.canvas.width = Math.floor(rect.width * dpr);
+              p.canvas.height = Math.floor(rect.height * dpr);
+              p.canvas.style.width = rect.width + 'px';
+              p.canvas.style.height = rect.height + 'px';
+              p.chart.timeScale().fitContent();
+              this._drawOverlay(p);
+            }
+          }
+        });
+      };
+      document.getElementById('sp-tab-1h')?.addEventListener('click', () => applySpotTf('1h', false));
+      document.getElementById('sp-tab-4h')?.addEventListener('click', () => applySpotTf('4h', false));
+      document.getElementById('sp-tog-split')?.addEventListener('change', (e) => applySpotTf(null, e.target.checked));
 
       for (const id of ['sp-calc-port', 'sp-calc-alloc', 'sp-calc-entry', 'sp-calc-sl', 'sp-bnb-disc']) {
         document.getElementById(id)?.addEventListener('input', () => this.recalcAllocation());

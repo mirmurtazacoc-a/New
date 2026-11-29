@@ -255,9 +255,31 @@
         plays: true,
       };
       this.selectedPlay = 'A';
+      this.activeTf = '15m';
+      this.splitMode = false;
       this.snapshot = null;
       this.panels = {};
       this._syncing = false;
+    }
+
+    setTimeframeMode(tf, splitMode = null) {
+      if (tf === '15m' || tf === '1h') {
+        this.activeTf = tf;
+      }
+      if (splitMode !== null) {
+        this.splitMode = !!splitMode;
+      }
+      const card15 = document.getElementById('card-15m');
+      const card1h = document.getElementById('card-1h');
+      const show15 = this.splitMode || this.activeTf === '15m';
+      const show1h = this.splitMode || this.activeTf === '1h';
+      card15?.classList.toggle('hidden', !show15);
+      card1h?.classList.toggle('hidden', !show1h);
+      card15?.classList.toggle('single-full-chart', !this.splitMode);
+      card1h?.classList.toggle('single-full-chart', !this.splitMode);
+      const splitChk = document.getElementById('tog-swing-split');
+      if (splitChk) splitChk.checked = this.splitMode;
+      this.onTabReveal();
     }
 
     init() {
@@ -569,6 +591,7 @@
         for (const panel of Object.values(this.panels)) {
           const rect = panel.stage?.getBoundingClientRect();
           if (rect && rect.width > 0 && rect.height > 0) {
+            panel.chart.applyOptions({ width: rect.width, height: rect.height });
             const dpr = window.devicePixelRatio || 1;
             panel.canvas.width = Math.floor(rect.width * dpr);
             panel.canvas.height = Math.floor(rect.height * dpr);
