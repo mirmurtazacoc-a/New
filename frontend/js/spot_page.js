@@ -19,7 +19,7 @@
       this.overview = null;
       this.filter = 'ALL';
       this.minVol = 5000000;
-      this.toggles = { dca: true, zones: true, mas: true, fvg: true };
+      this.toggles = { vp: true, ob: true, dca: true, zones: true, mas: true, fvg: true };
       this.panels = {};
       this._syncing = false;
     }
@@ -146,7 +146,14 @@
         if (!e.target.closest('.symbol-search-box')) dd?.classList.add('hidden');
       });
 
-      const togMap = { 'sp-tog-dca': 'dca', 'sp-tog-zones': 'zones', 'sp-tog-mas': 'mas', 'sp-tog-fvg': 'fvg' };
+      const togMap = {
+        'sp-tog-vp': 'vp',
+        'sp-tog-ob': 'ob',
+        'sp-tog-dca': 'dca',
+        'sp-tog-zones': 'zones',
+        'sp-tog-mas': 'mas',
+        'sp-tog-fvg': 'fvg',
+      };
       for (const [id, key] of Object.entries(togMap)) {
         document.getElementById(id)?.addEventListener('change', (e) => {
           this.toggles[key] = e.target.checked;
@@ -458,6 +465,12 @@
 
       const series = panel.candleSeries;
       const timeScale = panel.chart.timeScale();
+      const prec = this.snapshot.meta?.pricePrecision ?? 4;
+      const renderer = window.PerpPulseSmcVpRenderer;
+
+      if (this.toggles.vp && renderer && panel.tfData.structure?.volume_profile) {
+        renderer.drawVolumeProfile(ctx, series, timeScale, panel.tfData.structure.volume_profile, plotW, plotH, prec);
+      }
 
       if (this.toggles.zones && this.snapshot.macro?.projected_zones) {
         for (const z of this.snapshot.macro.projected_zones) {
@@ -476,6 +489,14 @@
           ctx.fillStyle = isSup ? '#0ecb81' : '#f6465d';
           ctx.fillText(z.label, 8, Math.max(12, y1 + 11));
         }
+      }
+
+      if (this.toggles.ob && renderer && panel.tfData.structure?.order_blocks) {
+        renderer.drawOrderBlocks(ctx, series, timeScale, panel.tfData.structure.order_blocks, plotW, plotH);
+      }
+
+      if (this.toggles.fvg && renderer && panel.tfData.structure?.sweeps) {
+        renderer.drawLiquiditySweeps(ctx, series, timeScale, panel.tfData.structure.sweeps, plotW, plotH);
       }
 
       if (this.toggles.fvg && panel.tfData.structure?.fvgs) {

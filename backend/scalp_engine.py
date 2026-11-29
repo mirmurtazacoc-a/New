@@ -26,9 +26,11 @@ from backend.analyzer import (
     compute_rsi,
     compute_session_vwap,
     compute_sma,
+    compute_volume_profile,
     detect_bos_choch,
     detect_fvgs,
     detect_liquidity_sweeps,
+    detect_order_blocks,
     detect_pivots,
 )
 from backend.binance_client import BinanceFuturesClient, parse_ws_kline
@@ -136,6 +138,8 @@ def analyze_scalp_timeframe(candles: List[Dict[str, Any]], timeframe: str) -> Di
     sweeps = detect_liquidity_sweeps(candles, sh, sl, vol_sma20, lookback_bars=45)
     bos_events, micro_trend = detect_bos_choch(candles, sh, sl)
     fvgs = detect_fvgs(candles, max_zones=5)
+    order_blocks = detect_order_blocks(candles, atr_val=atr_now, bos_events=bos_events, max_blocks=4)
+    volume_profile = compute_volume_profile(candles, num_bins=22, lookback_bars=100)
     liquidity_map = analyze_liquidity_map(candles, float(closes[-1]), atr_now, timeframe=timeframe)
 
     last_close = float(closes[-1])
@@ -158,6 +162,8 @@ def analyze_scalp_timeframe(candles: List[Dict[str, Any]], timeframe: str) -> Di
             "sweeps": sweeps,
             "bos_choch": bos_events,
             "fvgs": fvgs,
+            "order_blocks": order_blocks,
+            "volume_profile": volume_profile,
             "liquidity_map": liquidity_map,
         },
         "summary": {
@@ -465,6 +471,23 @@ def generate_scalp_verdict(
         else:
             short_pts += 10
             notes.append(f"3m {ls['label']}")
+
+    obs3 = st3.get("order_blocks", [])
+    for b in obs3[:2]:
+        if b.get("direction") == "BULL" and b["bottom"] <= price <= b["top"] + 0.50 * atr3:
+            long_pts += 7
+            notes.append(f"3m {b['label']} hold")
+            break
+        if b.get("direction") == "BEAR" and b["bottom"] - 0.50 * atr3 <= price <= b["top"]:
+            short_pts += 7
+            notes.append(f"3m {b['label']} rejection")
+            break
+
+    vp3 = st3.get("volume_profile") or {}
+    if vp3.get("price_position") in ("ABOVE_VAH", "UPPER_VA"):
+        long_pts += 4
+    elif vp3.get("price_position") in ("BELOW_VAL", "LOWER_VA"):
+        short_pts += 4
 
     # Micro Whale Short / Long Liquidity Pools (3m + 5m EQH/EQL + 100x/50x Scalp Liquidation Pockets)
     c3_raw = tf_3m.get("candles", [])

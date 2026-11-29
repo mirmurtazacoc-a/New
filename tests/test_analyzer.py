@@ -13,9 +13,11 @@ from backend.analyzer import (
     analyze_timeframe,
     calculate_position_size,
     cluster_sr_zones,
+    compute_volume_profile,
     detect_bos_choch,
     detect_fvgs,
     detect_liquidity_sweeps,
+    detect_order_blocks,
     detect_pivots,
     evaluate_derivatives_traps,
     generate_master_verdict,
@@ -242,6 +244,55 @@ def test_whale_liquidity_map_eqh_eql_and_liquidation_clusters() -> None:
     assert any("EQL" in p["leverage_tag"] or "50x" in p["leverage_tag"] for p in lmap["long_liq_pools"])
     assert lmap["nearest_short_liq"] is not None
     assert lmap["nearest_long_liq"] is not None
+
+
+def test_order_block_detection_mitigation_and_breaker_flip() -> None:
+    candles: List[Dict[str, Any]] = []
+    # Quiet consolidation around 100.0
+    for i in range(10):
+        candles.append(_make_candle(i, 100.2, 100.5, 99.7, 100.0, v=1000.0))
+
+    # Index 10: Bearish Order Block candle (open=100.1, high=100.3, low=99.0, close=99.2)
+    candles.append(_make_candle(10, 100.1, 100.3, 99.0, 99.2, v=1300.0))
+    # Index 11-13: Strong bullish displacement + FVG (c[12].low = 101.2 > c[10].high = 100.3)
+    candles.append(_make_candle(11, 99.2, 102.6, 99.2, 102.4, v=3200.0))
+    candles.append(_make_candle(12, 102.4, 103.5, 101.2, 103.1, v=2400.0))
+    candles.append(_make_candle(13, 103.1, 103.6, 102.5, 103.0, v=1400.0))
+
+    obs_fresh = detect_order_blocks(candles, atr_val=1.0, max_blocks=5)
+    # Price is 103.0, Bull OB is around [99.0, 100.1] -> check raw detection when price pulls back closer
+    candles.append(_make_candle(14, 102.8, 102.9, 99.6, 100.4, v=1200.0))
+    obs_retest = detect_order_blocks(candles, atr_val=1.0, max_blocks=5)
+    bull_obs = [b for b in obs_retest if b["type"] == "BULL_OB"]
+    assert len(bull_obs) >= 1
+    ob = bull_obs[0]
+    assert math.isclose(ob["bottom"], 99.0)
+    assert ob["has_fvg"] is True
+    assert ob["mitigated_pct"] > 0.0
+
+    # Decisive breakdown below 99.0 flips failed Bull OB into a Bearish Breaker Block
+    candles.append(_make_candle(15, 100.2, 100.3, 97.6, 97.9, v=2900.0))
+    obs_breaker = detect_order_blocks(candles, atr_val=1.0, max_blocks=5)
+    assert any(b["type"] == "BEAR_BREAKER" and b["is_breaker"] is True for b in obs_breaker)
+
+
+def test_volume_profile_poc_value_area_and_buy_sell_split() -> None:
+    candles: List[Dict[str, Any]] = []
+    # Concentrate heavy volume at 100.0 (POC), light volume at 95 and 105
+    for i in range(20):
+        candles.append(_make_candle(i, 99.8, 100.3, 99.7, 100.1, v=5000.0))
+    for i in range(20, 26):
+        candles.append(_make_candle(i, 95.0, 96.0, 94.8, 95.5, v=400.0))
+    for i in range(26, 32):
+        candles.append(_make_candle(i, 104.0, 105.2, 103.8, 104.8, v=400.0))
+
+    vp = compute_volume_profile(candles, num_bins=20, lookback_bars=50)
+    assert vp["poc"] is not None
+    assert 99.2 <= vp["poc"] <= 100.8
+    assert vp["val"] <= vp["poc"] <= vp["vah"]
+    assert vp["price_position"] == "ABOVE_VAH"
+    assert len(vp["bins"]) == 20
+    assert any(b["is_poc"] for b in vp["bins"])
 
 
 @pytest.mark.asyncio

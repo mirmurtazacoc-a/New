@@ -2334,3 +2334,85 @@ body {
   padding-top: 2px;
   border-top: 1px dashed rgba(38, 46, 61, 0.75);
 }
+
+/* SMC ORDER BLOCKS, LIQUIDITY SWEEPS & VOLUME PROFILE SIDEBAR CARD */
+.smc-vp-card {
+  border-color: rgba(240, 185, 11, 0.32);
+  background: linear-gradient(180deg, rgba(19, 25, 36, 0.96), rgba(14, 18, 26, 0.98));
+}
+
+.vp-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+  margin-bottom: 6px;
+}
+
+.vp-cell {
+  background: rgba(11, 14, 17, 0.72);
+  border: 1px solid #263042;
+  border-radius: 4px;
+  padding: 4px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.vp-cell.poc-cell {
+  border-top: 2px solid #f0b90b;
+}
+
+.vp-cell .k {
+  font-size: 8.5px;
+  color: var(--text-muted);
+}
+
+.vp-cell .v {
+  font-size: 11px;
+  font-weight: 700;
+  color: #eaecef;
+}
+
+.smc-ob-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.smc-ob-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  background: rgba(11, 14, 17, 0.62);
+  border-left: 2.5px solid #2b3548;
+}
+
+.smc-ob-row.bull-ob-row {
+  border-left-color: #00e676;
+}
+
+.smc-ob-row.bear-ob-row {
+  border-left-color: #ff4081;
+}
+
+.smc-ob-row.sweep-ob-row {
+  border-left-color: #f0b90b;
+}
+
+.smc-ob-row .ob-tag {
+  font-weight: 700;
+  font-size: 9.5px;
+  white-space: nowrap;
+}
+
+.smc-ob-row .ob-val {
+  color: #dce3ec;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

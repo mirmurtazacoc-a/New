@@ -3,9 +3,250 @@
  * + Synchronized HTML5 Canvas Overlay for 4H/1D S/R Zones, FVGs, BOS/CHoCH, Sweeps, and Play Lines.
  */
 (function () {
+  const SmcVpRenderer = {
+    drawVolumeProfile(ctx, series, timeScale, vp, plotW, plotH, precision = 4) {
+      if (!vp || !Array.isArray(vp.bins) || !vp.bins.length || plotW < 120) return;
+      const maxBarW = Math.min(86, Math.max(42, plotW * 0.16));
+      const xRight = plotW - 2;
+      const xStartRaw = vp.start_time ? timeScale.timeToCoordinate(vp.start_time) : null;
+      const rayStartX = xStartRaw !== null ? Math.max(plotW * 0.34, xStartRaw) : plotW * 0.42;
+
+      ctx.save();
+      // 1) Draw horizontal Buy/Sell split histogram bins anchored on right margin
+      for (const b of vp.bins) {
+        const yTop = series.priceToCoordinate(b.top);
+        const yBot = series.priceToCoordinate(b.bottom);
+        if (yTop === null || yBot === null) continue;
+        const y1 = Math.min(yTop, yBot);
+        const rawH = Math.abs(yBot - yTop);
+        if (y1 > plotH || y1 + rawH < 0) continue;
+        const bh = Math.max(1.5, rawH - 0.8);
+
+        const sellW = ((b.sell_pct_of_max || 0) / 100.0) * maxBarW;
+        const buyW = ((b.buy_pct_of_max || 0) / 100.0) * maxBarW;
+        const totW = sellW + buyW;
+        if (totW < 0.8) continue;
+
+        const alpha = b.is_poc ? 0.58 : b.in_value_area ? 0.36 : 0.16;
+        // Sell portion at right, Buy portion immediately to its left
+        if (sellW > 0.3) {
+          ctx.fillStyle = `rgba(246, 70, 93, ${alpha})`;
+          ctx.fillRect(xRight - sellW, y1, sellW, bh);
+        }
+        if (buyW > 0.3) {
+          ctx.fillStyle = `rgba(14, 203, 129, ${alpha})`;
+          ctx.fillRect(xRight - sellW - buyW, y1, buyW, bh);
+        }
+        if (b.is_poc) {
+          ctx.strokeStyle = 'rgba(240, 185, 11, 0.92)';
+          ctx.lineWidth = 1.1;
+          ctx.strokeRect(xRight - totW, y1, totW, bh);
+        } else if (b.node_type === 'LVN' && y1 > 14 && y1 < plotH - 14) {
+          ctx.fillStyle = 'rgba(179, 136, 255, 0.65)';
+          ctx.fillRect(xRight - Math.max(totW + 4, 8), y1 + bh * 0.4, 4, 1.5);
+        }
+      }
+
+      // 2) VAH & VAL 70% Value Area Rays
+      const drawVaLine = (px, lbl) => {
+        if (!px) return;
+        const y = series.priceToCoordinate(px);
+        if (y === null || y < 8 || y > plotH - 6) return;
+        ctx.save();
+        ctx.strokeStyle = 'rgba(130, 177, 255, 0.68)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(rayStartX, y);
+        ctx.lineTo(xRight, y);
+        ctx.stroke();
+        ctx.font = '700 8.5px JetBrains Mono, monospace';
+        const tw = ctx.measureText(lbl).width;
+        ctx.fillStyle = 'rgba(13, 17, 24, 0.84)';
+        ctx.fillRect(rayStartX + 2, y - 9, tw + 6, 10);
+        ctx.fillStyle = '#82b1ff';
+        ctx.fillText(lbl, rayStartX + 5, y - 1);
+        ctx.restore();
+      };
+      drawVaLine(vp.vah, 'VAH 70%');
+      drawVaLine(vp.val, 'VAL 70%');
+
+      // 3) Point of Control (POC) Ray + Price Pill
+      if (vp.poc) {
+        const yPoc = series.priceToCoordinate(vp.poc);
+        if (yPoc !== null && yPoc >= 8 && yPoc <= plotH - 6) {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(240, 185, 11, 0.90)';
+          ctx.lineWidth = 1.4;
+          ctx.setLineDash([6, 3]);
+          ctx.beginPath();
+          ctx.moveTo(rayStartX, yPoc);
+          ctx.lineTo(xRight, yPoc);
+          ctx.stroke();
+
+          const pocTxt = `POC ${Number(vp.poc).toFixed(precision)}`;
+          ctx.font = '700 9px JetBrains Mono, monospace';
+          const tw = ctx.measureText(pocTxt).width;
+          const bx = Math.max(6, rayStartX + 2);
+          ctx.fillStyle = 'rgba(24, 20, 8, 0.90)';
+          ctx.strokeStyle = 'rgba(240, 185, 11, 0.75)';
+          ctx.setLineDash([]);
+          ctx.lineWidth = 1;
+          ctx.fillRect(bx, yPoc - 10, tw + 8, 11);
+          ctx.strokeRect(bx, yPoc - 10, tw + 8, 11);
+          ctx.fillStyle = '#f0b90b';
+          ctx.fillText(pocTxt, bx + 4, yPoc - 1.5);
+          ctx.restore();
+        }
+      }
+      ctx.restore();
+    },
+
+    drawOrderBlocks(ctx, series, timeScale, orderBlocks, plotW, plotH) {
+      if (!Array.isArray(orderBlocks) || !orderBlocks.length) return;
+      const obLabelYs = [];
+      for (const ob of orderBlocks) {
+        const yTop = series.priceToCoordinate(ob.top);
+        const yBot = series.priceToCoordinate(ob.bottom);
+        const yMid = series.priceToCoordinate(ob.mid);
+        if (yTop === null || yBot === null) continue;
+        const y1 = Math.min(yTop, yBot);
+        const h = Math.max(3, Math.abs(yBot - yTop));
+        if (y1 > plotH || y1 + h < 0) continue;
+
+        const xStart = ob.start_time ? timeScale.timeToCoordinate(ob.start_time) : null;
+        const x1 = xStart !== null ? Math.max(0, xStart) : plotW * 0.24;
+        const w = Math.max(0, plotW - x1);
+        if (w < 8) continue;
+
+        const isBull = ob.direction === 'BULL';
+        const isBreaker = !!ob.is_breaker;
+        const activeAlpha = ob.status === 'IN_ZONE' || ob.status === 'FRESH' ? 0.16 : 0.10;
+
+        let fillCol, borderCol, textCol;
+        if (isBreaker) {
+          fillCol = isBull ? 'rgba(179, 136, 255, 0.13)' : 'rgba(255, 171, 64, 0.13)';
+          borderCol = isBull ? 'rgba(179, 136, 255, 0.78)' : 'rgba(255, 171, 64, 0.78)';
+          textCol = isBull ? '#b388ff' : '#ffab40';
+        } else if (isBull) {
+          fillCol = `rgba(0, 230, 118, ${activeAlpha})`;
+          borderCol = 'rgba(0, 230, 118, 0.75)';
+          textCol = '#00e676';
+        } else {
+          fillCol = `rgba(255, 64, 129, ${activeAlpha})`;
+          borderCol = 'rgba(255, 64, 129, 0.75)';
+          textCol = '#ff6090';
+        }
+
+        ctx.save();
+        ctx.fillStyle = fillCol;
+        ctx.fillRect(x1, y1, w, h);
+
+        // Institutional 3px origin candle spine + top/bottom borders
+        ctx.fillStyle = borderCol;
+        ctx.fillRect(x1, y1, 3, h);
+
+        ctx.strokeStyle = borderCol;
+        ctx.lineWidth = 1;
+        if (isBreaker) ctx.setLineDash([4, 3]);
+        ctx.strokeRect(x1, y1, w, h);
+
+        // 50% Equilibrium / Mean Threshold dotted line inside OB
+        if (yMid !== null && h >= 8) {
+          ctx.strokeStyle = borderCol;
+          ctx.lineWidth = 0.85;
+          ctx.setLineDash([2, 3]);
+          ctx.beginPath();
+          ctx.moveTo(x1 + 3, yMid);
+          ctx.lineTo(x1 + w, yMid);
+          ctx.stroke();
+        }
+
+        let ly = Math.max(11, Math.min(plotH - 5, y1 + 10));
+        while (obLabelYs.some((uy) => Math.abs(uy - ly) < 11)) ly += 11;
+        if (ly < plotH - 4) {
+          obLabelYs.push(ly);
+          const lbl = `📦 ${ob.label}`;
+          ctx.font = '700 9px JetBrains Mono, monospace';
+          const lx = Math.min(plotW - ctx.measureText(lbl).width - 8, x1 + 6);
+          if (lx > 2) {
+            ctx.fillStyle = 'rgba(13, 17, 24, 0.80)';
+            ctx.fillRect(lx - 2, ly - 8.5, ctx.measureText(lbl).width + 4, 10.5);
+            ctx.fillStyle = textCol;
+            ctx.fillText(lbl, lx, ly);
+          }
+        }
+        ctx.restore();
+      }
+    },
+
+    drawLiquiditySweeps(ctx, series, timeScale, sweeps, plotW, plotH) {
+      if (!Array.isArray(sweeps) || !sweeps.length) return;
+      for (const sw of sweeps.slice(-4)) {
+        const yLvl = series.priceToCoordinate(sw.swept_level);
+        const yWick = series.priceToCoordinate(sw.wick_extreme);
+        const xSweep = timeScale.timeToCoordinate(sw.time);
+        if (yLvl === null || xSweep === null || xSweep < 4 || xSweep > plotW) continue;
+
+        const xPivot = sw.pivot_time ? timeScale.timeToCoordinate(sw.pivot_time) : null;
+        const sx = xPivot !== null ? Math.max(4, xPivot) : Math.max(4, xSweep - 55);
+        const isBull = sw.direction === 'LONG';
+
+        ctx.save();
+        // 1) Horizontal Swept Stop-Pool Ray from prior swing high/low to the sweep wick
+        if (xSweep > sx + 4 && yLvl >= 4 && yLvl <= plotH - 4) {
+          ctx.strokeStyle = isBull ? 'rgba(0, 245, 212, 0.88)' : 'rgba(255, 213, 79, 0.88)';
+          ctx.lineWidth = 1.25;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(sx, yLvl);
+          ctx.lineTo(xSweep, yLvl);
+          ctx.stroke();
+        }
+
+        // 2) Wick Stop-Hunt Trap Capsule + Rejection Dot
+        if (yWick !== null) {
+          const trapTop = Math.min(yLvl, yWick);
+          const trapH = Math.max(3, Math.abs(yWick - yLvl));
+          ctx.fillStyle = isBull ? 'rgba(14, 203, 129, 0.30)' : 'rgba(246, 70, 93, 0.30)';
+          ctx.strokeStyle = isBull ? '#00e676' : '#ff5252';
+          ctx.setLineDash([]);
+          ctx.lineWidth = 1;
+          ctx.fillRect(xSweep - 4.5, trapTop, 9, trapH);
+          ctx.strokeRect(xSweep - 4.5, trapTop, 9, trapH);
+
+          ctx.beginPath();
+          ctx.arc(xSweep, yWick, 3.2, 0, Math.PI * 2);
+          ctx.fillStyle = isBull ? '#00ffaa' : '#ff5252';
+          ctx.fill();
+
+          // Callout badge on freshest sweeps
+          if ((sw.bars_ago ?? 99) <= 18) {
+            const tag = isBull
+              ? `⚡ ${sw.pool_kind === 'EQL_SWEEP' ? 'EQL' : 'SSL'} SWEPT ↑ (${sw.rvol}x)`
+              : `⚡ ${sw.pool_kind === 'EQH_SWEEP' ? 'EQH' : 'BSL'} SWEPT ↓ (${sw.rvol}x)`;
+            ctx.font = '700 8.5px JetBrains Mono, monospace';
+            const tw = ctx.measureText(tag).width;
+            const bx = Math.max(4, Math.min(plotW - tw - 8, xSweep - tw / 2));
+            const by = isBull ? Math.min(plotH - 6, yWick + 13) : Math.max(11, yWick - 7);
+            ctx.fillStyle = 'rgba(11, 14, 20, 0.88)';
+            ctx.fillRect(bx - 3, by - 8.5, tw + 6, 10.5);
+            ctx.fillStyle = isBull ? '#2aff9e' : '#ff8093';
+            ctx.fillText(tag, bx, by);
+          }
+        }
+        ctx.restore();
+      }
+    },
+  };
+
+  window.PerpPulseSmcVpRenderer = SmcVpRenderer;
+
   class DualExecutionCharts {
     constructor() {
       this.toggles = {
+        vp: true,
+        ob: true,
         liq: true,
         zones: true,
         mas: true,
@@ -367,6 +608,20 @@
 
       const series = panel.candleSeries;
       const timeScale = panel.chart.timeScale();
+      const prec = this.snapshot.meta?.pricePrecision ?? 4;
+
+      // 0. Institutional Buy/Sell Volume Profile (POC, 70% VAH/VAL, HVN/LVN)
+      if (this.toggles.vp && panel.tfData.structure?.volume_profile) {
+        SmcVpRenderer.drawVolumeProfile(
+          ctx,
+          series,
+          timeScale,
+          panel.tfData.structure.volume_profile,
+          plotW,
+          plotH,
+          prec
+        );
+      }
 
       // 1. Projected Nearest 4H / 1D Macro S/R Price Bands (with vertical anti-overlap label placement)
       const usedLabelYs = [];
@@ -431,7 +686,15 @@
         }
       }
 
-      // 3. BOS / CHoCH Structural Break Segments
+      // 2b. Institutional Order Blocks (Bullish OB / Bearish OB / Breaker Blocks + 50% Equilibrium)
+      if (this.toggles.ob && panel.tfData.structure?.order_blocks) {
+        SmcVpRenderer.drawOrderBlocks(ctx, series, timeScale, panel.tfData.structure.order_blocks, plotW, plotH);
+      }
+
+      // 3. BOS / CHoCH Structural Break Segments + Swept Liquidity Rays & Wick Trap Boxes
+      if (this.toggles.smc && panel.tfData.structure?.sweeps) {
+        SmcVpRenderer.drawLiquiditySweeps(ctx, series, timeScale, panel.tfData.structure.sweeps, plotW, plotH);
+      }
       if (this.toggles.smc && panel.tfData.structure?.bos_choch) {
         for (const ev of panel.tfData.structure.bos_choch) {
           const y = series.priceToCoordinate(ev.price);

@@ -89,6 +89,8 @@
 
       // Overlay checkboxes
       const map = {
+        'tog-vp': 'vp',
+        'tog-ob': 'ob',
         'tog-liq': 'liq',
         'tog-zones': 'zones',
         'tog-mas': 'mas',
@@ -414,8 +416,9 @@
       document.getElementById('hdr-15m-stats').textContent = `RSI(14): ${s15.rsi14 ?? '—'} | ATR: ${s15.atr_pct ?? '—'}% | RVOL: ${s15.rvol ?? '—'}x`;
       document.getElementById('hdr-1h-stats').textContent = `Trend: ${s1h.trend ?? '—'} | RSI(14): ${s1h.rsi14 ?? '—'} | RVOL: ${s1h.rvol ?? '—'}x`;
 
-      this._renderChartSmcBadges('hdr-15m-smc', snap.tf_15m?.structure);
-      this._renderChartSmcBadges('hdr-1h-smc', snap.tf_1h?.structure);
+      this._renderChartSmcBadges('hdr-15m-smc', snap.tf_15m?.structure, prec);
+      this._renderChartSmcBadges('hdr-1h-smc', snap.tf_1h?.structure, prec);
+      this._renderSmcVpSidebar(snap.tf_15m?.structure, prec);
 
       // Charts + Verdict + Calculator
       window.PerpPulseRiskCalc.updateSymbolContext(snap);
@@ -473,26 +476,35 @@
       wrap.innerHTML = pills.join('');
     }
 
-    _renderChartSmcBadges(elId, struct) {
+    _renderChartSmcBadges(elId, struct, prec = 4) {
       const wrap = document.getElementById(elId);
       if (!wrap || !struct) return;
       const pills = [];
       const sweeps = struct.sweeps || [];
       const bos = struct.bos_choch || [];
+      const obs = struct.order_blocks || [];
+      const vp = struct.volume_profile;
       const fvgs = struct.fvgs || [];
       const div = struct.rsi_divergence;
       if (sweeps.length) {
         const ls = sweeps[sweeps.length - 1];
-        pills.push(`<span class="smc-mini-tag ${ls.direction === 'LONG' ? 'badge-bull' : 'badge-bear'}">${ls.label}</span>`);
+        pills.push(`<span class="smc-mini-tag ${ls.direction === 'LONG' ? 'badge-bull' : 'badge-bear'}">⚡ ${ls.label}</span>`);
+      }
+      if (obs.length) {
+        const activeOb = obs.find((b) => b.status === 'IN_ZONE') || obs[0];
+        pills.push(`<span class="smc-mini-tag ${activeOb.direction === 'BULL' ? 'badge-bull' : 'badge-bear'}">📦 ${activeOb.label}</span>`);
+      }
+      if (vp?.poc) {
+        pills.push(`<span class="smc-mini-tag badge-neutral" title="${vp.position_label || ''}">POC ${Number(vp.poc).toFixed(prec)}</span>`);
       }
       if (bos.length) {
         const lb = bos[bos.length - 1];
         pills.push(`<span class="smc-mini-tag ${lb.direction === 'BULL' ? 'badge-bull' : 'badge-bear'}">${lb.label}</span>`);
       }
-      if (fvgs.length) {
-        pills.push(`<span class="smc-mini-tag badge-neutral">${fvgs.length} Active FVG</span>`);
+      if (fvgs.length && pills.length < 4) {
+        pills.push(`<span class="smc-mini-tag badge-neutral">${fvgs.length} FVG</span>`);
       }
-      if (div && div.type !== 'NONE') {
+      if (div && div.type !== 'NONE' && pills.length < 5) {
         pills.push(`<span class="smc-mini-tag badge-bull">${div.label}</span>`);
       }
       const lmap = struct.liquidity_map;
@@ -502,6 +514,73 @@
         pills.push(`<span class="smc-mini-tag badge-bear">🧲 Long Liq ↓</span>`);
       }
       wrap.innerHTML = pills.join('');
+    }
+
+    _renderSmcVpSidebar(struct, prec = 4) {
+      if (!struct) return;
+      const vp = struct.volume_profile || {};
+      const obs = struct.order_blocks || [];
+      const sweeps = struct.sweeps || [];
+
+      const posBadge = document.getElementById('vp-pos-badge');
+      if (posBadge) {
+        const pCode = vp.price_position || 'NEUTRAL';
+        posBadge.textContent =
+          pCode === 'ABOVE_VAH'
+            ? 'ABOVE VAH ↑'
+            : pCode === 'BELOW_VAL'
+            ? 'BELOW VAL ↓'
+            : pCode === 'UPPER_VA'
+            ? 'UPPER VA'
+            : pCode === 'LOWER_VA'
+            ? 'LOWER VA'
+            : 'IN VA';
+        posBadge.className =
+          'smc-mini-tag mono ' +
+          (pCode === 'ABOVE_VAH' || pCode === 'UPPER_VA'
+            ? 'badge-bull'
+            : pCode === 'BELOW_VAL' || pCode === 'LOWER_VA'
+            ? 'badge-bear'
+            : 'badge-neutral');
+        posBadge.title = vp.position_label || '';
+      }
+
+      const pocEl = document.getElementById('vp-15m-poc');
+      const vahEl = document.getElementById('vp-15m-vah');
+      const valEl = document.getElementById('vp-15m-val');
+      if (pocEl) pocEl.textContent = vp.poc ? `${Number(vp.poc).toFixed(prec)} (${vp.poc_distance_pct >= 0 ? '+' : ''}${vp.poc_distance_pct}%)` : '—';
+      if (vahEl) vahEl.textContent = vp.vah ? Number(vp.vah).toFixed(prec) : '—';
+      if (valEl) valEl.textContent = vp.val ? Number(vp.val).toFixed(prec) : '—';
+
+      const bullOb = obs.find((b) => b.direction === 'BULL');
+      const bearOb = obs.find((b) => b.direction === 'BEAR');
+      const bullEl = document.getElementById('ob-15m-bull');
+      const bearEl = document.getElementById('ob-15m-bear');
+      if (bullEl) {
+        bullEl.textContent = bullOb
+          ? `${Number(bullOb.bottom).toFixed(prec)}–${Number(bullOb.top).toFixed(prec)} • ${bullOb.status === 'IN_ZONE' ? 'IN OB NOW' : bullOb.status} (${bullOb.distance_pct}%)`
+          : 'None near price';
+        bullEl.title = bullOb ? bullOb.label : '';
+      }
+      if (bearEl) {
+        bearEl.textContent = bearOb
+          ? `${Number(bearOb.bottom).toFixed(prec)}–${Number(bearOb.top).toFixed(prec)} • ${bearOb.status === 'IN_ZONE' ? 'IN OB NOW' : bearOb.status} (+${Math.abs(bearOb.distance_pct)}%)`
+          : 'None near price';
+        bearEl.title = bearOb ? bearOb.label : '';
+      }
+
+      const swpEl = document.getElementById('swp-15m-last');
+      if (swpEl) {
+        if (sweeps.length) {
+          const ls = sweeps[sweeps.length - 1];
+          const arrow = ls.direction === 'LONG' ? 'SSL ↑' : 'BSL ↓';
+          swpEl.textContent = `${arrow} @ ${Number(ls.swept_level).toFixed(prec)} (${ls.rvol}x Vol • ${ls.bars_ago ?? 0}b ago)`;
+          swpEl.className = 'ob-val ' + (ls.direction === 'LONG' ? 'bull-txt' : 'bear-txt');
+        } else {
+          swpEl.textContent = 'No recent sweep';
+          swpEl.className = 'ob-val';
+        }
+      }
     }
 
     _renderVerdict(verdict, autoSelectDominant = false) {

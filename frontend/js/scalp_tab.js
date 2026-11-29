@@ -20,6 +20,8 @@
       this.snapshot = null;
       this.selectedPlay = 'A';
       this.toggles = {
+        vp: true,
+        ob: true,
         liq: true,
         zones: true,
         emas: true,
@@ -245,6 +247,8 @@
 
     _bindControls() {
       const togMap = {
+        'tog-sc-vp': 'vp',
+        'tog-sc-ob': 'ob',
         'tog-sc-liq': 'liq',
         'tog-sc-zones': 'zones',
         'tog-sc-emas': 'emas',
@@ -378,8 +382,9 @@
       const s5 = snap.tf_5m?.summary || {};
       document.getElementById('hdr-3m-stats').textContent = `EMA(9/21): ${s3.ema_alignment ?? '—'} | RSI: ${s3.rsi14 ?? '—'} | ATR: ${s3.atr_pct ?? '—'}%`;
       document.getElementById('hdr-5m-stats').textContent = `EMA(9/21): ${s5.ema_alignment ?? '—'} | RSI: ${s5.rsi14 ?? '—'} | RVOL: ${s5.rvol ?? '—'}x`;
-      this._renderMicroSmcTags('hdr-3m-smc', snap.tf_3m?.structure);
-      this._renderMicroSmcTags('hdr-5m-smc', snap.tf_5m?.structure);
+      this._renderMicroSmcTags('hdr-3m-smc', snap.tf_3m?.structure, prec);
+      this._renderMicroSmcTags('hdr-5m-smc', snap.tf_5m?.structure, prec);
+      this._renderMicroSmcVpSidebar(snap.tf_3m?.structure, prec);
 
       // Initial Orderbook + CVD readout
       this.updateLiveMicro({
@@ -401,18 +406,27 @@
       el.className = 'chip-v ' + (val === 'BULLISH' ? 'badge-bull' : val === 'BEARISH' ? 'badge-bear' : 'badge-neutral');
     }
 
-    _renderMicroSmcTags(elId, struct) {
+    _renderMicroSmcTags(elId, struct, prec = 4) {
       const wrap = document.getElementById(elId);
       if (!wrap || !struct) return;
       const tags = [];
       const sweeps = struct.sweeps || [];
+      const obs = struct.order_blocks || [];
+      const vp = struct.volume_profile;
       const bos = struct.bos_choch || [];
       const lmap = struct.liquidity_map;
       if (sweeps.length) {
         const ls = sweeps[sweeps.length - 1];
-        tags.push(`<span class="smc-mini-tag ${ls.direction === 'LONG' ? 'badge-bull' : 'badge-bear'}">${ls.label}</span>`);
+        tags.push(`<span class="smc-mini-tag ${ls.direction === 'LONG' ? 'badge-bull' : 'badge-bear'}">⚡ ${ls.label}</span>`);
       }
-      if (bos.length) {
+      if (obs.length) {
+        const b = obs.find((x) => x.status === 'IN_ZONE') || obs[0];
+        tags.push(`<span class="smc-mini-tag ${b.direction === 'BULL' ? 'badge-bull' : 'badge-bear'}">📦 ${b.label}</span>`);
+      }
+      if (vp?.poc) {
+        tags.push(`<span class="smc-mini-tag badge-neutral">POC ${Number(vp.poc).toFixed(prec)}</span>`);
+      }
+      if (bos.length && tags.length < 4) {
         const lb = bos[bos.length - 1];
         tags.push(`<span class="smc-mini-tag ${lb.direction === 'BULL' ? 'badge-bull' : 'badge-bear'}">${lb.label}</span>`);
       }
@@ -422,6 +436,58 @@
         tags.push(`<span class="smc-mini-tag badge-bear">🧲 Long Liq ↓</span>`);
       }
       wrap.innerHTML = tags.join('');
+    }
+
+    _renderMicroSmcVpSidebar(struct, prec = 4) {
+      if (!struct) return;
+      const vp = struct.volume_profile || {};
+      const obs = struct.order_blocks || [];
+      const sweeps = struct.sweeps || [];
+
+      const posEl = document.getElementById('sc-vp-pos-badge');
+      if (posEl) {
+        const pCode = vp.price_position || 'NEUTRAL';
+        posEl.textContent = pCode === 'ABOVE_VAH' ? 'ABOVE VAH ↑' : pCode === 'BELOW_VAL' ? 'BELOW VAL ↓' : pCode.replace('_', ' ');
+        posEl.className =
+          'smc-mini-tag mono ' +
+          (pCode === 'ABOVE_VAH' || pCode === 'UPPER_VA'
+            ? 'badge-bull'
+            : pCode === 'BELOW_VAL' || pCode === 'LOWER_VA'
+            ? 'badge-bear'
+            : 'badge-neutral');
+      }
+      const pocEl = document.getElementById('sc-vp-poc');
+      const vahEl = document.getElementById('sc-vp-vah');
+      const valEl = document.getElementById('sc-vp-val');
+      if (pocEl) pocEl.textContent = vp.poc ? Number(vp.poc).toFixed(prec) : '—';
+      if (vahEl) vahEl.textContent = vp.vah ? Number(vp.vah).toFixed(prec) : '—';
+      if (valEl) valEl.textContent = vp.val ? Number(vp.val).toFixed(prec) : '—';
+
+      const bullOb = obs.find((b) => b.direction === 'BULL');
+      const bearOb = obs.find((b) => b.direction === 'BEAR');
+      const bEl = document.getElementById('sc-ob-bull');
+      const sEl = document.getElementById('sc-ob-bear');
+      if (bEl) {
+        bEl.textContent = bullOb
+          ? `${Number(bullOb.bottom).toFixed(prec)}–${Number(bullOb.top).toFixed(prec)} (${bullOb.status === 'IN_ZONE' ? 'IN OB' : bullOb.status})`
+          : 'None near price';
+      }
+      if (sEl) {
+        sEl.textContent = bearOb
+          ? `${Number(bearOb.bottom).toFixed(prec)}–${Number(bearOb.top).toFixed(prec)} (${bearOb.status === 'IN_ZONE' ? 'IN OB' : bearOb.status})`
+          : 'None near price';
+      }
+      const swEl = document.getElementById('sc-swp-last');
+      if (swEl) {
+        if (sweeps.length) {
+          const ls = sweeps[sweeps.length - 1];
+          swEl.textContent = `${ls.direction === 'LONG' ? 'SSL ↑' : 'BSL ↓'} @ ${Number(ls.swept_level).toFixed(prec)} (${ls.rvol}x)`;
+          swEl.className = 'ob-val ' + (ls.direction === 'LONG' ? 'bull-txt' : 'bear-txt');
+        } else {
+          swEl.textContent = 'No recent sweep';
+          swEl.className = 'ob-val';
+        }
+      }
     }
 
     _populatePricePanel(panel, tfPkg, precision, minMove, fitContent) {
@@ -764,7 +830,14 @@
 
       const series = panel.candleSeries;
       const timeScale = panel.chart.timeScale();
+      const prec = this.snapshot.meta?.pricePrecision ?? 4;
+      const renderer = window.PerpPulseSmcVpRenderer;
       const usedYs = [];
+
+      // 0. Micro Session Volume Profile (POC, VAH/VAL, Buy/Sell Bins)
+      if (this.toggles.vp && renderer && panel.tfData.structure?.volume_profile) {
+        renderer.drawVolumeProfile(ctx, series, timeScale, panel.tfData.structure.volume_profile, plotW, plotH, prec);
+      }
 
       // 1. Silent 15m / 1H / 4H Guardrail Zones
       if (this.toggles.zones && this.snapshot.guardrails?.projected_zones) {
@@ -813,7 +886,15 @@
         }
       }
 
-      // 3. Micro BOS / CHoCH
+      // 2b. Micro Order Blocks & Breakers
+      if (this.toggles.ob && renderer && panel.tfData.structure?.order_blocks) {
+        renderer.drawOrderBlocks(ctx, series, timeScale, panel.tfData.structure.order_blocks, plotW, plotH);
+      }
+
+      // 3. Micro Liquidity Sweep Rays + BOS / CHoCH
+      if (this.toggles.smc && renderer && panel.tfData.structure?.sweeps) {
+        renderer.drawLiquiditySweeps(ctx, series, timeScale, panel.tfData.structure.sweeps, plotW, plotH);
+      }
       if (this.toggles.smc && panel.tfData.structure?.bos_choch) {
         for (const ev of panel.tfData.structure.bos_choch) {
           const y = series.priceToCoordinate(ev.price);

@@ -127,11 +127,13 @@
       </div>
 
       <div class="overlay-toggles">
+        <label class="toggle-pill"><input type="checkbox" id="tog-vp" checked /><span>Vol Profile</span></label>
+        <label class="toggle-pill"><input type="checkbox" id="tog-ob" checked /><span>Order Blocks</span></label>
+        <label class="toggle-pill"><input type="checkbox" id="tog-smc" checked /><span>Liq Sweeps &amp; BOS</span></label>
         <label class="toggle-pill"><input type="checkbox" id="tog-liq" checked /><span>Short/Long Liq</span></label>
+        <label class="toggle-pill"><input type="checkbox" id="tog-fvg" checked /><span>FVGs</span></label>
         <label class="toggle-pill"><input type="checkbox" id="tog-zones" checked /><span>4H/1D Zones</span></label>
         <label class="toggle-pill"><input type="checkbox" id="tog-mas" checked /><span>MAs + VWAP</span></label>
-        <label class="toggle-pill"><input type="checkbox" id="tog-smc" checked /><span>Sweeps &amp; BOS</span></label>
-        <label class="toggle-pill"><input type="checkbox" id="tog-fvg" checked /><span>FVGs</span></label>
         <label class="toggle-pill"><input type="checkbox" id="tog-plays" checked /><span>Play Entry/SL/TP</span></label>
       </div>
     </section>
@@ -257,6 +259,42 @@
           </div>
         </div>
 
+        <!-- SMC Order Blocks, Liquidity Sweeps & Volume Profile Live Readout -->
+        <div class="sidebar-card smc-vp-card">
+          <div class="card-hdr">
+            <span class="card-title">📊 VOLUME PROFILE, OB &amp; LIQ SWEEPS (15m)</span>
+            <span id="vp-pos-badge" class="smc-mini-tag badge-neutral mono">VA SCAN</span>
+          </div>
+          <div class="vp-grid mono">
+            <div class="vp-cell poc-cell">
+              <span class="k">POC (Max Vol)</span>
+              <span id="vp-15m-poc" class="v accent-txt">—</span>
+            </div>
+            <div class="vp-cell">
+              <span class="k">VAH (70% High)</span>
+              <span id="vp-15m-vah" class="v">—</span>
+            </div>
+            <div class="vp-cell">
+              <span class="k">VAL (70% Low)</span>
+              <span id="vp-15m-val" class="v">—</span>
+            </div>
+          </div>
+          <div class="smc-ob-list mono">
+            <div class="smc-ob-row bull-ob-row">
+              <span class="ob-tag bull-txt">📦 BULL OB</span>
+              <span id="ob-15m-bull" class="ob-val">None near price</span>
+            </div>
+            <div class="smc-ob-row bear-ob-row">
+              <span class="ob-tag bear-txt">📦 BEAR OB</span>
+              <span id="ob-15m-bear" class="ob-val">None near price</span>
+            </div>
+            <div class="smc-ob-row sweep-ob-row">
+              <span class="ob-tag accent-txt">⚡ LIQ SWEEP</span>
+              <span id="swp-15m-last" class="ob-val">No recent sweep</span>
+            </div>
+          </div>
+        </div>
+
         <!-- Isolated Margin Risk & Position Calculator -->
         <div class="sidebar-card">
           <div class="card-hdr">
@@ -340,11 +378,13 @@
         </div>
 
         <div class="overlay-toggles">
+          <label class="toggle-pill"><input type="checkbox" id="tog-sc-vp" checked /><span>Vol Profile</span></label>
+          <label class="toggle-pill"><input type="checkbox" id="tog-sc-ob" checked /><span>Order Blocks</span></label>
+          <label class="toggle-pill"><input type="checkbox" id="tog-sc-smc" checked /><span>Liq Sweeps &amp; BOS</span></label>
           <label class="toggle-pill"><input type="checkbox" id="tog-sc-liq" checked /><span>Short/Long Liq</span></label>
+          <label class="toggle-pill"><input type="checkbox" id="tog-sc-fvg" checked /><span>FVGs</span></label>
           <label class="toggle-pill"><input type="checkbox" id="tog-sc-zones" checked /><span>HTF Guardrails</span></label>
           <label class="toggle-pill"><input type="checkbox" id="tog-sc-emas" checked /><span>EMA(9/21) + VWAP</span></label>
-          <label class="toggle-pill"><input type="checkbox" id="tog-sc-smc" checked /><span>Sweeps &amp; BOS</span></label>
-          <label class="toggle-pill"><input type="checkbox" id="tog-sc-fvg" checked /><span>FVGs</span></label>
           <label class="toggle-pill"><input type="checkbox" id="tog-sc-plays" checked /><span>Scalp Lines</span></label>
         </div>
       </section>
@@ -482,6 +522,42 @@
                 <span>Gross <strong id="sc-play-grr" class="mono">—</strong></span>
                 <span>Net R:R <strong id="sc-play-nrr" class="mono accent-txt">—</strong></span>
                 <button id="btn-sc-apply" class="mini-action-btn">Fill Sizer ↓</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 2B. Micro Volume Profile, OB & Liquidity Sweep Readout (3m) -->
+          <div class="sidebar-card smc-vp-card">
+            <div class="card-hdr">
+              <span class="card-title">📊 MICRO VOL PROFILE, OB &amp; SWEEPS (3m)</span>
+              <span id="sc-vp-pos-badge" class="smc-mini-tag badge-neutral mono">VA SCAN</span>
+            </div>
+            <div class="vp-grid mono">
+              <div class="vp-cell poc-cell">
+                <span class="k">3m POC</span>
+                <span id="sc-vp-poc" class="v accent-txt">—</span>
+              </div>
+              <div class="vp-cell">
+                <span class="k">3m VAH</span>
+                <span id="sc-vp-vah" class="v">—</span>
+              </div>
+              <div class="vp-cell">
+                <span class="k">3m VAL</span>
+                <span id="sc-vp-val" class="v">—</span>
+              </div>
+            </div>
+            <div class="smc-ob-list mono">
+              <div class="smc-ob-row bull-ob-row">
+                <span class="ob-tag bull-txt">📦 BULL OB</span>
+                <span id="sc-ob-bull" class="ob-val">None near price</span>
+              </div>
+              <div class="smc-ob-row bear-ob-row">
+                <span class="ob-tag bear-txt">📦 BEAR OB</span>
+                <span id="sc-ob-bear" class="ob-val">None near price</span>
+              </div>
+              <div class="smc-ob-row sweep-ob-row">
+                <span class="ob-tag accent-txt">⚡ LIQ SWEEP</span>
+                <span id="sc-swp-last" class="ob-val">No recent sweep</span>
               </div>
             </div>
           </div>

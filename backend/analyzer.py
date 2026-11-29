@@ -322,17 +322,25 @@ def detect_liquidity_sweeps(
                 if lo < lvl and cl > lvl and (rvol >= 1.25 or (lower_wick / rng) >= 0.40):
                     consumed_lows.add(pl["index"])
                     last_bull_idx = i
+                    eq_cnt = sum(1 for x in prior_lows if abs(float(x["price"]) - lvl) / max(lvl, 1e-12) <= 0.0025)
+                    is_eql = eq_cnt >= 2
                     sweeps.append(
                         {
                             "type": "BULL_SWEEP",
                             "direction": "LONG",
+                            "pool_kind": "EQL_SWEEP" if is_eql else "SSL_SWEEP",
                             "index": i,
                             "time": int(c["time"]),
+                            "pivot_index": int(pl["index"]),
+                            "pivot_time": int(pl["time"]),
                             "swept_level": lvl,
                             "wick_extreme": lo,
                             "close": cl,
                             "rvol": round(rvol, 2),
-                            "label": f"Liq Sweep Low ({rvol:.1f}x Vol)",
+                            "wick_ratio": round(lower_wick / rng, 2),
+                            "sweep_depth_pct": round(((lvl - lo) / max(lvl, 1e-12)) * 100.0, 3),
+                            "bars_ago": (n - 1) - i,
+                            "label": f"{'EQL' if is_eql else 'Liq'} Sweep Low ({rvol:.1f}x Vol)",
                         }
                     )
                     break
@@ -346,17 +354,25 @@ def detect_liquidity_sweeps(
                 if hi > lvl and cl < lvl and (rvol >= 1.25 or (upper_wick / rng) >= 0.40):
                     consumed_highs.add(ph["index"])
                     last_bear_idx = i
+                    eq_cnt = sum(1 for x in prior_highs if abs(float(x["price"]) - lvl) / max(lvl, 1e-12) <= 0.0025)
+                    is_eqh = eq_cnt >= 2
                     sweeps.append(
                         {
                             "type": "BEAR_SWEEP",
                             "direction": "SHORT",
+                            "pool_kind": "EQH_SWEEP" if is_eqh else "BSL_SWEEP",
                             "index": i,
                             "time": int(c["time"]),
+                            "pivot_index": int(ph["index"]),
+                            "pivot_time": int(ph["time"]),
                             "swept_level": lvl,
                             "wick_extreme": hi,
                             "close": cl,
                             "rvol": round(rvol, 2),
-                            "label": f"Liq Sweep High ({rvol:.1f}x Vol)",
+                            "wick_ratio": round(upper_wick / rng, 2),
+                            "sweep_depth_pct": round(((hi - lvl) / max(lvl, 1e-12)) * 100.0, 3),
+                            "bars_ago": (n - 1) - i,
+                            "label": f"{'EQH' if is_eqh else 'Liq'} Sweep High ({rvol:.1f}x Vol)",
                         }
                     )
                     break
@@ -494,6 +510,490 @@ def detect_fvgs(candles: List[Dict[str, Any]], max_zones: int = 6) -> List[Dict[
                 )
 
     return active_fvgs[-max_zones:]
+
+
+def detect_order_blocks(
+    candles: List[Dict[str, Any]],
+    atr_val: Optional[float] = None,
+    bos_events: Optional[List[Dict[str, Any]]] = None,
+    max_blocks: int = 5,
+) -> List[Dict[str, Any]]:
+    """
+    Detect institutional Order Blocks (Bullish OB / Bearish OB) and polarity-flipped
+    Breaker Blocks anchored to real displacement impulses, FVG creation, and BOS/CHoCH.
+    """
+    n = len(candles)
+    if n < 8:
+        return []
+
+    highs = np.array([float(c["high"]) for c in candles], dtype=float)
+    lows = np.array([float(c["low"]) for c in candles], dtype=float)
+    opens = np.array([float(c["open"]) for c in candles], dtype=float)
+    closes = np.array([float(c["close"]) for c in candles], dtype=float)
+    vols = np.array([float(c["volume"]) for c in candles], dtype=float)
+    last_close = float(closes[-1])
+
+    if atr_val is None or np.isnan(atr_val) or atr_val <= 0:
+        atr_arr = compute_atr(highs, lows, closes, 14)
+        atr = float(atr_arr[-1]) if not np.isnan(atr_arr[-1]) else max(last_close * 0.005, 1e-9)
+    else:
+        atr = float(atr_val)
+
+    vol_sma20 = compute_sma(vols, 20)
+    bos_bull_idxs = {int(e["index"]) for e in (bos_events or []) if e.get("direction") == "BULL"}
+    bos_bear_idxs = {int(e["index"]) for e in (bos_events or []) if e.get("direction") == "BEAR"}
+
+    raw_blocks: List[Dict[str, Any]] = []
+    start = max(1, n - 110)
+
+    for i in range(start, n - 2):
+        v_base = float(vol_sma20[i]) if not np.isnan(vol_sma20[i]) and vol_sma20[i] > 0 else float(np.mean(vols[max(0, i - 10) : i + 1]))
+        v_base = max(v_base, 1e-12)
+        k_end = min(n, i + 4)
+
+        # 1) Candidate Bullish OB: bearish / tight-base candle before strong upward displacement
+        is_bear_or_base = closes[i] <= opens[i] + 0.08 * atr
+        if is_bear_or_base:
+            max_cl_after = float(np.max(closes[i + 1 : k_end]))
+            disp_up = max_cl_after - float(lows[i])
+            broke_ob_high = max_cl_after > float(highs[i]) + 0.08 * atr
+            has_fvg = (i + 2 < n and lows[i + 2] > highs[i]) or (i + 3 < n and lows[i + 3] > highs[i + 1])
+            has_bos = any(idx in bos_bull_idxs for idx in range(i + 1, min(n, i + 6)))
+            imp_rvol = float(np.max(vols[i + 1 : k_end])) / v_base
+
+            if broke_ob_high and disp_up >= 1.10 * atr and (has_fvg or has_bos or imp_rvol >= 1.30):
+                bot = float(lows[i])
+                raw_top = float(opens[i]) if (float(opens[i]) - bot) >= 0.22 * atr else float(highs[i])
+                top = min(max(raw_top, bot + 0.16 * atr), bot + 1.20 * atr)
+                mid = (bot + top) / 2.0
+
+                # Walk forward after displacement clears top to track mitigation or Breaker flip
+                leave_idx = i + 1
+                while leave_idx < n and closes[leave_idx] <= top:
+                    leave_idx += 1
+
+                retests = 0
+                mitigated_pct = 0.0
+                broken_down_idx = -1
+                dead = False
+                for j in range(leave_idx + 1, n):
+                    if broken_down_idx < 0:
+                        if closes[j] < bot - 0.08 * atr:
+                            broken_down_idx = j
+                        elif lows[j] <= top:
+                            retests += 1
+                            pen = ((top - float(lows[j])) / max(top - bot, 1e-12)) * 100.0
+                            mitigated_pct = max(mitigated_pct, min(99.0, max(0.0, pen)))
+                    else:
+                        # Failed Bull OB became Bearish Breaker; invalidate if later reclaimed above top
+                        if closes[j] > top + 0.10 * atr:
+                            dead = True
+                            break
+
+                if not dead:
+                    disp_mult = disp_up / max(atr, 1e-12)
+                    recency_bonus = 8.0 if (n - 1 - i) <= 35 else 2.0
+                    if broken_down_idx >= 0 and last_close <= top:
+                        strength = int(min(94, round(58 + min(15.0, disp_mult * 5.0) + (8 if has_fvg else 0) + recency_bonus)))
+                        raw_blocks.append(
+                            {
+                                "type": "BEAR_BREAKER",
+                                "direction": "BEAR",
+                                "is_breaker": True,
+                                "bottom": bot,
+                                "top": top,
+                                "mid": mid,
+                                "start_time": int(candles[i]["time"]),
+                                "end_time": int(candles[-1]["time"]),
+                                "index": i,
+                                "status": "IN_ZONE" if bot <= last_close <= top else "BREAKER",
+                                "mitigated_pct": 100.0,
+                                "retests": retests,
+                                "has_fvg": bool(has_fvg),
+                                "has_bos": bool(has_bos),
+                                "rvol": round(imp_rvol, 2),
+                                "strength": strength,
+                                "distance_pct": round(((mid - last_close) / max(last_close, 1e-12)) * 100.0, 2),
+                                "label": "Bear Breaker ↓",
+                            }
+                        )
+                    elif broken_down_idx < 0:
+                        in_zone = bot <= last_close <= top
+                        is_fresh = retests == 0 and mitigated_pct < 5.0
+                        status = "IN_ZONE" if in_zone else ("FRESH" if is_fresh else "MITIGATED")
+                        strength = int(
+                            min(
+                                98,
+                                round(
+                                    62
+                                    + min(16.0, disp_mult * 5.5)
+                                    + (9 if has_fvg else 0)
+                                    + (7 if has_bos else 0)
+                                    + (6 if is_fresh else -min(10.0, mitigated_pct * 0.10))
+                                    + recency_bonus
+                                ),
+                            )
+                        )
+                        tag_fvg = "+FVG " if has_fvg else ""
+                        st_txt = "Active" if in_zone else ("Fresh" if is_fresh else f"{mitigated_pct:.0f}% Mit")
+                        raw_blocks.append(
+                            {
+                                "type": "BULL_OB",
+                                "direction": "BULL",
+                                "is_breaker": False,
+                                "bottom": bot,
+                                "top": top,
+                                "mid": mid,
+                                "start_time": int(candles[i]["time"]),
+                                "end_time": int(candles[-1]["time"]),
+                                "index": i,
+                                "status": status,
+                                "mitigated_pct": round(mitigated_pct, 1),
+                                "retests": retests,
+                                "has_fvg": bool(has_fvg),
+                                "has_bos": bool(has_bos),
+                                "rvol": round(imp_rvol, 2),
+                                "strength": strength,
+                                "distance_pct": round(((mid - last_close) / max(last_close, 1e-12)) * 100.0, 2),
+                                "label": f"Bull OB {tag_fvg}({st_txt})",
+                            }
+                        )
+
+        # 2) Candidate Bearish OB: bullish / tight-base candle before strong downward displacement
+        is_bull_or_base = closes[i] >= opens[i] - 0.08 * atr
+        if is_bull_or_base:
+            min_cl_after = float(np.min(closes[i + 1 : k_end]))
+            disp_dn = float(highs[i]) - min_cl_after
+            broke_ob_low = min_cl_after < float(lows[i]) - 0.08 * atr
+            has_fvg_b = (i + 2 < n and highs[i + 2] < lows[i]) or (i + 3 < n and highs[i + 3] < lows[i + 1])
+            has_bos_b = any(idx in bos_bear_idxs for idx in range(i + 1, min(n, i + 6)))
+            imp_rvol_b = float(np.max(vols[i + 1 : k_end])) / v_base
+
+            if broke_ob_low and disp_dn >= 1.10 * atr and (has_fvg_b or has_bos_b or imp_rvol_b >= 1.30):
+                top = float(highs[i])
+                raw_bot = float(opens[i]) if (top - float(opens[i])) >= 0.22 * atr else float(lows[i])
+                bot = max(min(raw_bot, top - 0.16 * atr), top - 1.20 * atr)
+                mid = (bot + top) / 2.0
+
+                leave_idx_b = i + 1
+                while leave_idx_b < n and closes[leave_idx_b] >= bot:
+                    leave_idx_b += 1
+
+                retests_b = 0
+                mitigated_pct_b = 0.0
+                broken_up_idx = -1
+                dead_b = False
+                for j in range(leave_idx_b + 1, n):
+                    if broken_up_idx < 0:
+                        if closes[j] > top + 0.08 * atr:
+                            broken_up_idx = j
+                        elif highs[j] >= bot:
+                            retests_b += 1
+                            pen_b = ((float(highs[j]) - bot) / max(top - bot, 1e-12)) * 100.0
+                            mitigated_pct_b = max(mitigated_pct_b, min(99.0, max(0.0, pen_b)))
+                    else:
+                        if closes[j] < bot - 0.10 * atr:
+                            dead_b = True
+                            break
+
+                if not dead_b:
+                    disp_mult_b = disp_dn / max(atr, 1e-12)
+                    recency_bonus_b = 8.0 if (n - 1 - i) <= 35 else 2.0
+                    if broken_up_idx >= 0 and last_close >= bot:
+                        strength_b = int(min(94, round(58 + min(15.0, disp_mult_b * 5.0) + (8 if has_fvg_b else 0) + recency_bonus_b)))
+                        raw_blocks.append(
+                            {
+                                "type": "BULL_BREAKER",
+                                "direction": "BULL",
+                                "is_breaker": True,
+                                "bottom": bot,
+                                "top": top,
+                                "mid": mid,
+                                "start_time": int(candles[i]["time"]),
+                                "end_time": int(candles[-1]["time"]),
+                                "index": i,
+                                "status": "IN_ZONE" if bot <= last_close <= top else "BREAKER",
+                                "mitigated_pct": 100.0,
+                                "retests": retests_b,
+                                "has_fvg": bool(has_fvg_b),
+                                "has_bos": bool(has_bos_b),
+                                "rvol": round(imp_rvol_b, 2),
+                                "strength": strength_b,
+                                "distance_pct": round(((mid - last_close) / max(last_close, 1e-12)) * 100.0, 2),
+                                "label": "Bull Breaker ↑",
+                            }
+                        )
+                    elif broken_up_idx < 0:
+                        in_zone_b = bot <= last_close <= top
+                        is_fresh_b = retests_b == 0 and mitigated_pct_b < 5.0
+                        status_b = "IN_ZONE" if in_zone_b else ("FRESH" if is_fresh_b else "MITIGATED")
+                        strength_b = int(
+                            min(
+                                98,
+                                round(
+                                    62
+                                    + min(16.0, disp_mult_b * 5.5)
+                                    + (9 if has_fvg_b else 0)
+                                    + (7 if has_bos_b else 0)
+                                    + (6 if is_fresh_b else -min(10.0, mitigated_pct_b * 0.10))
+                                    + recency_bonus_b
+                                ),
+                            )
+                        )
+                        tag_fvg_b = "+FVG " if has_fvg_b else ""
+                        st_txt_b = "Active" if in_zone_b else ("Fresh" if is_fresh_b else f"{mitigated_pct_b:.0f}% Mit")
+                        raw_blocks.append(
+                            {
+                                "type": "BEAR_OB",
+                                "direction": "BEAR",
+                                "is_breaker": False,
+                                "bottom": bot,
+                                "top": top,
+                                "mid": mid,
+                                "start_time": int(candles[i]["time"]),
+                                "end_time": int(candles[-1]["time"]),
+                                "index": i,
+                                "status": status_b,
+                                "mitigated_pct": round(mitigated_pct_b, 1),
+                                "retests": retests_b,
+                                "has_fvg": bool(has_fvg_b),
+                                "has_bos": bool(has_bos_b),
+                                "rvol": round(imp_rvol_b, 2),
+                                "strength": strength_b,
+                                "distance_pct": round(((mid - last_close) / max(last_close, 1e-12)) * 100.0, 2),
+                                "label": f"Bear OB {tag_fvg_b}({st_txt_b})",
+                            }
+                        )
+
+    if not raw_blocks:
+        return []
+
+    # Deduplicate overlapping same-direction blocks (keep stronger / newer)
+    deduped: List[Dict[str, Any]] = []
+    for blk in sorted(raw_blocks, key=lambda b: (b["strength"], b["index"]), reverse=True):
+        overlaps = False
+        for ex in deduped:
+            if ex["direction"] == blk["direction"]:
+                ov = min(ex["top"], blk["top"]) - max(ex["bottom"], blk["bottom"])
+                min_h = max(min(ex["top"] - ex["bottom"], blk["top"] - blk["bottom"]), 1e-12)
+                if ov > 0.35 * min_h or abs(ex["mid"] - blk["mid"]) <= 0.30 * atr:
+                    overlaps = True
+                    break
+        if not overlaps:
+            deduped.append(blk)
+
+    # Prioritize blocks relevant to current price (2 nearest Bullish + 2 nearest Bearish + any active in-zone)
+    bull_side = sorted(
+        [b for b in deduped if b["direction"] == "BULL" and b["bottom"] <= last_close * 1.015],
+        key=lambda b: (0 if b["status"] == "IN_ZONE" else 1, abs(b["mid"] - last_close) / max(atr, 1e-12) - b["strength"] * 0.02),
+    )
+    bear_side = sorted(
+        [b for b in deduped if b["direction"] == "BEAR" and b["top"] >= last_close * 0.985],
+        key=lambda b: (0 if b["status"] == "IN_ZONE" else 1, abs(b["mid"] - last_close) / max(atr, 1e-12) - b["strength"] * 0.02),
+    )
+    selected = (bull_side[: max(2, max_blocks // 2)] + bear_side[: max(2, max_blocks // 2)])[:max_blocks]
+    selected.sort(key=lambda b: b["mid"], reverse=True)
+    return selected
+
+
+def compute_volume_profile(
+    candles: List[Dict[str, Any]],
+    num_bins: int = 24,
+    lookback_bars: int = 96,
+) -> Dict[str, Any]:
+    """
+    Compute institutional Fixed-Range / Session Volume Profile (VPVR) with Buy/Sell Taker split,
+    Point of Control (POC), 70% Value Area (VAH / VAL), High Volume Nodes (HVN), and Low Volume Nodes (LVN).
+    """
+    empty_vp: Dict[str, Any] = {
+        "poc": None,
+        "vah": None,
+        "val": None,
+        "price_position": "NEUTRAL",
+        "position_label": "—",
+        "poc_distance_pct": 0.0,
+        "hvns": [],
+        "lvns": [],
+        "nearest_lvn": None,
+        "start_time": 0,
+        "bins": [],
+    }
+    if len(candles) < 6 or num_bins < 6:
+        return empty_vp
+
+    sub = candles[-min(len(candles), lookback_bars) :]
+    lows = [float(c["low"]) for c in sub]
+    highs = [float(c["high"]) for c in sub]
+    range_low = min(lows)
+    range_high = max(highs)
+    last_close = float(sub[-1]["close"])
+
+    if range_high <= range_low or range_high <= 0:
+        return empty_vp
+
+    bin_size = (range_high - range_low) / float(num_bins)
+    total_arr = np.zeros(num_bins, dtype=float)
+    buy_arr = np.zeros(num_bins, dtype=float)
+    sell_arr = np.zeros(num_bins, dtype=float)
+
+    for c in sub:
+        hi = float(c["high"])
+        lo = float(c["low"])
+        op = float(c["open"])
+        cl = float(c["close"])
+        typ = (hi + lo + cl) / 3.0
+        q_vol = float(c.get("quote_volume", 0.0) or 0.0)
+        vol_notional = q_vol if q_vol > 0 else max(float(c.get("volume", 0.0) or 0.0) * typ, 0.0)
+        if vol_notional <= 0:
+            continue
+
+        tb_q = float(c.get("taker_buy_quote", 0.0) or 0.0)
+        if q_vol > 0 and tb_q > 0:
+            buy_ratio = min(0.95, max(0.05, tb_q / q_vol))
+        else:
+            close_pos = (cl - lo) / max(hi - lo, 1e-12)
+            buy_ratio = min(0.85, max(0.15, 0.25 + 0.50 * close_pos))
+
+        b_start = max(0, min(num_bins - 1, int((lo - range_low) / max(bin_size, 1e-12))))
+        b_end = max(0, min(num_bins - 1, int((hi - range_low) / max(bin_size, 1e-12))))
+        body_lo = min(op, cl)
+        body_hi = max(op, cl)
+
+        if b_start == b_end:
+            total_arr[b_start] += vol_notional
+            buy_arr[b_start] += vol_notional * buy_ratio
+            sell_arr[b_start] += vol_notional * (1.0 - buy_ratio)
+        else:
+            weights = np.zeros(b_end - b_start + 1, dtype=float)
+            for idx_offset, b_idx in enumerate(range(b_start, b_end + 1)):
+                b_lo = range_low + b_idx * bin_size
+                b_hi = b_lo + bin_size
+                ov = max(0.0, min(hi, b_hi) - max(lo, b_lo))
+                body_ov = max(0.0, min(body_hi, b_hi) - max(body_lo, b_lo))
+                weights[idx_offset] = max(ov, bin_size * 0.05) + 0.65 * body_ov
+            w_sum = float(np.sum(weights))
+            if w_sum > 0:
+                shares = weights / w_sum
+                for idx_offset, b_idx in enumerate(range(b_start, b_end + 1)):
+                    v_slice = vol_notional * float(shares[idx_offset])
+                    total_arr[b_idx] += v_slice
+                    buy_arr[b_idx] += v_slice * buy_ratio
+                    sell_arr[b_idx] += v_slice * (1.0 - buy_ratio)
+
+    grand_total = float(np.sum(total_arr))
+    if grand_total <= 0:
+        return empty_vp
+
+    poc_idx = int(np.argmax(total_arr))
+    poc_price = range_low + (poc_idx + 0.5) * bin_size
+
+    # Standard 70% Value Area expansion around POC
+    target_va = 0.70 * grand_total
+    va_acc = float(total_arr[poc_idx])
+    lo_i = poc_idx
+    hi_i = poc_idx
+    while va_acc < target_va and (lo_i > 0 or hi_i < num_bins - 1):
+        up_v = float(total_arr[hi_i + 1]) if hi_i + 1 < num_bins else -1.0
+        dn_v = float(total_arr[lo_i - 1]) if lo_i - 1 >= 0 else -1.0
+        if up_v >= dn_v and hi_i + 1 < num_bins:
+            hi_i += 1
+            va_acc += up_v
+        elif lo_i - 1 >= 0:
+            lo_i -= 1
+            va_acc += dn_v
+        else:
+            break
+
+    val_price = range_low + lo_i * bin_size
+    vah_price = range_low + (hi_i + 1) * bin_size
+    max_bin_vol = max(float(np.max(total_arr)), 1e-12)
+    mean_bin_vol = grand_total / float(num_bins)
+
+    hvns: List[float] = []
+    lvns: List[float] = []
+    bins_out: List[Dict[str, Any]] = []
+
+    for b in range(num_bins):
+        b_lo = range_low + b * bin_size
+        b_hi = b_lo + bin_size
+        b_mid = (b_lo + b_hi) / 2.0
+        tv = float(total_arr[b])
+        bv = float(buy_arr[b])
+        sv = float(sell_arr[b])
+
+        is_local_peak = (
+            tv >= 1.32 * mean_bin_vol
+            and (b == 0 or tv >= total_arr[b - 1])
+            and (b == num_bins - 1 or tv >= total_arr[b + 1])
+        )
+        is_local_valley = (
+            1 <= b <= num_bins - 2
+            and 0 < tv <= 0.52 * mean_bin_vol
+            and tv <= total_arr[b - 1]
+            and tv <= total_arr[b + 1]
+        )
+
+        if b == poc_idx:
+            node_type = "POC"
+        elif is_local_peak:
+            node_type = "HVN"
+            hvns.append(b_mid)
+        elif is_local_valley:
+            node_type = "LVN"
+            lvns.append(b_mid)
+        else:
+            node_type = "NORMAL"
+
+        pct_max = round((tv / max_bin_vol) * 100.0, 2)
+        buy_share_of_max = round((bv / max_bin_vol) * 100.0, 2)
+        sell_share_of_max = round((sv / max_bin_vol) * 100.0, 2)
+        bins_out.append(
+            {
+                "bottom": b_lo,
+                "top": b_hi,
+                "mid": b_mid,
+                "volume_usd": round(tv, 2),
+                "pct_of_max": pct_max,
+                "buy_pct_of_max": buy_share_of_max,
+                "sell_pct_of_max": sell_share_of_max,
+                "delta_usd": round(bv - sv, 2),
+                "in_value_area": bool(lo_i <= b <= hi_i),
+                "is_poc": bool(b == poc_idx),
+                "node_type": node_type,
+            }
+        )
+
+    if last_close > vah_price:
+        pos_code = "ABOVE_VAH"
+        pos_lbl = "Bullish Imbalance (> VAH)"
+    elif last_close < val_price:
+        pos_code = "BELOW_VAL"
+        pos_lbl = "Discount / Breakdown (< VAL)"
+    elif last_close >= poc_price:
+        pos_code = "UPPER_VA"
+        pos_lbl = "Upper Value Area (POC → VAH)"
+    else:
+        pos_code = "LOWER_VA"
+        pos_lbl = "Lower Value Area (VAL → POC)"
+
+    nearest_lvn = min(lvns, key=lambda x: abs(x - last_close)) if lvns else None
+
+    return {
+        "poc": poc_price,
+        "vah": vah_price,
+        "val": val_price,
+        "range_low": range_low,
+        "range_high": range_high,
+        "price_position": pos_code,
+        "position_label": pos_lbl,
+        "poc_distance_pct": round(((last_close - poc_price) / max(poc_price, 1e-12)) * 100.0, 2),
+        "hvns": hvns[:4],
+        "lvns": lvns[:4],
+        "nearest_lvn": nearest_lvn,
+        "start_time": int(sub[0]["time"]),
+        "lookback_bars": len(sub),
+        "bins": bins_out,
+    }
 
 
 def analyze_liquidity_map(
@@ -842,6 +1342,8 @@ def analyze_timeframe(candles: List[Dict[str, Any]], timeframe: str) -> Dict[str
     sweeps = detect_liquidity_sweeps(candles, sh, sl, vol_sma20)
     bos_events, structure_trend = detect_bos_choch(candles, sh, sl)
     fvgs = detect_fvgs(candles, max_zones=6)
+    order_blocks = detect_order_blocks(candles, atr_val=atr_now, bos_events=bos_events, max_blocks=5)
+    volume_profile = compute_volume_profile(candles, num_bins=24, lookback_bars=96)
     rsi_div = detect_rsi_divergence(candles, rsi14, sh, sl)
     liquidity_map = analyze_liquidity_map(candles, float(closes[-1]), atr_now, timeframe=timeframe)
 
@@ -893,6 +1395,8 @@ def analyze_timeframe(candles: List[Dict[str, Any]], timeframe: str) -> Dict[str
             "sweeps": sweeps,
             "bos_choch": bos_events,
             "fvgs": fvgs,
+            "order_blocks": order_blocks,
+            "volume_profile": volume_profile,
             "rsi_divergence": rsi_div,
             "liquidity_map": liquidity_map,
         },
@@ -1337,6 +1841,30 @@ def generate_master_verdict(
         short_pts += 8
         reasons.append(rsi_div["label"])
 
+    # 3b) Order Block (OB) & Volume Profile (POC / VAH / VAL) Confluence
+    obs_15m = st15.get("order_blocks", [])
+    bull_obs = [b for b in obs_15m if b.get("direction") == "BULL" and b.get("bottom", 0) <= price * 1.005]
+    bear_obs = [b for b in obs_15m if b.get("direction") == "BEAR" and b.get("top", 0) >= price * 0.995]
+    for b in bull_obs[:2]:
+        if b["bottom"] <= price <= b["top"] + 0.45 * atr15:
+            ob_pts = 8 if b.get("status") in ("IN_ZONE", "FRESH") else 5
+            long_pts += ob_pts
+            reasons.append(f"15m {b['label']} demand hold")
+            break
+    for b in bear_obs[:2]:
+        if b["bottom"] - 0.45 * atr15 <= price <= b["top"]:
+            ob_pts = 8 if b.get("status") in ("IN_ZONE", "FRESH") else 5
+            short_pts += ob_pts
+            reasons.append(f"15m {b['label']} supply rejection")
+            break
+
+    vp_15m = st15.get("volume_profile") or {}
+    vp_pos = vp_15m.get("price_position")
+    if vp_pos in ("ABOVE_VAH", "UPPER_VA"):
+        long_pts += 5
+    elif vp_pos in ("BELOW_VAL", "LOWER_VA"):
+        short_pts += 5
+
     # 4) Volume & Taker / OI Flow (up to 15 pts)
     taker_ratio = float(deriv.get("taker_buy_sell_ratio", 1.0) or 1.0)
     if taker_ratio >= 1.08:
@@ -1454,11 +1982,17 @@ def generate_master_verdict(
 
     # --- Play A (Long Setup) ---
     bull_fvgs_below = [f for f in fvgs_15m if f["direction"] == "BULL" and f["top"] <= price * 1.002]
+    bull_obs_below = [b for b in obs_15m if b["direction"] == "BULL" and b["bottom"] <= price * 1.002 and abs(price - b["mid"]) <= 1.8 * atr15]
     sup_15m = [z for z in zones_15m if z["mid"] <= price]
     macro_floor = macro.get("nearest_floor")
     macro_ceil = macro.get("nearest_ceiling")
 
-    if bull_fvgs_below:
+    if bull_obs_below and (not bull_fvgs_below or abs(price - bull_obs_below[0]["mid"]) <= abs(price - bull_fvgs_below[-1]["mid"])):
+        anchor_a = bull_obs_below[0]
+        a_entry_low = anchor_a["bottom"]
+        a_entry_high = anchor_a["top"]
+        a_trigger = f"15m pullback into {anchor_a['label']} ({_round_tick(a_entry_low)}–{_round_tick(a_entry_high)}) + hold"
+    elif bull_fvgs_below:
         anchor_a = bull_fvgs_below[-1]
         a_entry_low = anchor_a["bottom"]
         a_entry_high = anchor_a["top"]
@@ -1639,9 +2173,15 @@ def generate_master_verdict(
 
     # --- Play B (Short Setup) ---
     bear_fvgs_above = [f for f in fvgs_15m if f["direction"] == "BEAR" and f["bottom"] >= price * 0.998]
+    bear_obs_above = [b for b in obs_15m if b["direction"] == "BEAR" and b["top"] >= price * 0.998 and abs(b["mid"] - price) <= 1.8 * atr15]
     res_15m = [z for z in zones_15m if z["mid"] >= price]
 
-    if bear_fvgs_above:
+    if bear_obs_above and (not bear_fvgs_above or abs(bear_obs_above[0]["mid"] - price) <= abs(bear_fvgs_above[-1]["mid"] - price)):
+        anchor_b = bear_obs_above[0]
+        b_entry_low = anchor_b["bottom"]
+        b_entry_high = anchor_b["top"]
+        b_trigger = f"15m retest of {anchor_b['label']} ({_round_tick(b_entry_low)}–{_round_tick(b_entry_high)}) + rejection"
+    elif bear_fvgs_above:
         anchor_b = bear_fvgs_above[-1]
         b_entry_low = anchor_b["bottom"]
         b_entry_high = anchor_b["top"]
