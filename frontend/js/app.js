@@ -73,6 +73,33 @@
       this._startCountdownTicker();
 
       const params = new URLSearchParams(window.location.search);
+      const isDemo = params.get('demo') === '1';
+      if (isDemo) {
+        await new Promise((resolve) => {
+          const s = document.createElement('script');
+          s.src = '/js/demo_showcase.js?v=' + Date.now();
+          s.onload = resolve;
+          s.onerror = resolve;
+          document.head.appendChild(s);
+        });
+        if (window.PerpPulseBuildDemoSnapshot) {
+          const demoSnap = window.PerpPulseBuildDemoSnapshot();
+          document.getElementById('radar-drawer')?.classList.add('collapsed');
+          this._applySnapshot(demoSnap, true);
+          window.PerpPulseCharts.setTimeframeMode('15m', false);
+          if (window.PerpPulseAttachDemoCurrentPriceTag) {
+            window.PerpPulseAttachDemoCurrentPriceTag();
+          }
+          setTimeout(() => {
+            for (const p of Object.values(window.PerpPulseCharts.panels)) {
+              p.chart.timeScale().fitContent();
+            }
+            window.PerpPulseCharts.onTabReveal();
+          }, 150);
+          return;
+        }
+      }
+
       const urlSym = (params.get('symbol') || '').trim().toUpperCase();
       const urlTab = (params.get('tab') || '').trim().toLowerCase();
 
