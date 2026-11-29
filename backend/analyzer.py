@@ -1312,7 +1312,11 @@ def analyze_liquidity_map(
 # 3. Timeframe Package & Silent 4H / 1D Macro Context Scanner
 # ---------------------------------------------------------------------------
 
-def analyze_timeframe(candles: List[Dict[str, Any]], timeframe: str) -> Dict[str, Any]:
+def analyze_timeframe(
+    candles: List[Dict[str, Any]],
+    timeframe: str,
+    lightweight: bool = False,
+) -> Dict[str, Any]:
     """Compute indicators + SMC structural overlays for 15m or 1H execution charts."""
     if not candles:
         return {
@@ -1328,24 +1332,33 @@ def analyze_timeframe(candles: List[Dict[str, Any]], timeframe: str) -> Dict[str
     lows = np.array([float(c["low"]) for c in candles], dtype=float)
     vols = np.array([float(c["volume"]) for c in candles], dtype=float)
 
-    ma7 = compute_sma(closes, 7)
-    ma25 = compute_sma(closes, 25)
-    ma99 = compute_sma(closes, 99)
-    vwap = compute_session_vwap(candles)
     rsi14 = compute_rsi(closes, 14)
     atr14 = compute_atr(highs, lows, closes, 14)
     vol_sma20 = compute_sma(vols, 20)
 
     sh, sl = detect_pivots(candles, left=3, right=3)
     atr_now = float(atr14[-1]) if not np.isnan(atr14[-1]) else float(closes[-1]) * 0.005
-    sr_zones = cluster_sr_zones(candles, timeframe=timeframe, atr_val=atr_now, max_zones=5)
     sweeps = detect_liquidity_sweeps(candles, sh, sl, vol_sma20)
     bos_events, structure_trend = detect_bos_choch(candles, sh, sl)
     fvgs = detect_fvgs(candles, max_zones=6)
-    order_blocks = detect_order_blocks(candles, atr_val=atr_now, bos_events=bos_events, max_blocks=5)
-    volume_profile = compute_volume_profile(candles, num_bins=24, lookback_bars=96)
-    rsi_div = detect_rsi_divergence(candles, rsi14, sh, sl)
-    liquidity_map = analyze_liquidity_map(candles, float(closes[-1]), atr_now, timeframe=timeframe)
+
+    if lightweight:
+        ma7 = ma25 = ma99 = vwap = np.full(1, np.nan, dtype=float)
+        sr_zones = []
+        order_blocks = []
+        volume_profile = {}
+        rsi_div = {"type": "NONE", "label": "None"}
+        liquidity_map = {}
+    else:
+        ma7 = compute_sma(closes, 7)
+        ma25 = compute_sma(closes, 25)
+        ma99 = compute_sma(closes, 99)
+        vwap = compute_session_vwap(candles)
+        sr_zones = cluster_sr_zones(candles, timeframe=timeframe, atr_val=atr_now, max_zones=5)
+        order_blocks = detect_order_blocks(candles, atr_val=atr_now, bos_events=bos_events, max_blocks=5)
+        volume_profile = compute_volume_profile(candles, num_bins=24, lookback_bars=96)
+        rsi_div = detect_rsi_divergence(candles, rsi14, sh, sl)
+        liquidity_map = analyze_liquidity_map(candles, float(closes[-1]), atr_now, timeframe=timeframe)
 
     last_close = float(closes[-1])
     prev_close = float(closes[-2]) if len(closes) >= 2 else last_close
@@ -1384,12 +1397,16 @@ def analyze_timeframe(candles: List[Dict[str, Any]], timeframe: str) -> Dict[str
     return {
         "timeframe": timeframe,
         "candles": candles,
-        "indicators": {
-            "ma7": _series_points(candles, ma7),
-            "ma25": _series_points(candles, ma25),
-            "ma99": _series_points(candles, ma99),
-            "vwap": _series_points(candles, vwap),
-        },
+        "indicators": (
+            {}
+            if lightweight
+            else {
+                "ma7": _series_points(candles, ma7),
+                "ma25": _series_points(candles, ma25),
+                "ma99": _series_points(candles, ma99),
+                "vwap": _series_points(candles, vwap),
+            }
+        ),
         "structure": {
             "sr_zones": sr_zones,
             "sweeps": sweeps,

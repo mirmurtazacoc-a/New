@@ -486,6 +486,7 @@ class MarketRadar:
         # Per-coin alert cooldowns: (symbol, alert_type) -> last_ts
         self._alert_cooldowns: Dict[Tuple[str, str], float] = {}
         self._alert_cooldown_sec: float = 180.0
+        self._last_15m_eval_ts: Dict[str, float] = {}
 
         self._load_watchlist_file()
 
@@ -689,8 +690,11 @@ class MarketRadar:
             st["funding_interval_hours"] = self.client.get_symbol_funding_interval(sym)
             if st["last_price"] <= 0 and mark > 0:
                 st["last_price"] = mark
-            st["updated_ts"] = time.time()
-            self._refresh_symbol_liq_and_tags(sym, now_ms=now_ms)
+            now_s = time.time()
+            st["updated_ts"] = now_s
+            # Throttle tag/squeeze recomputation on 1s markPrice ticks to 2.5s in live mode (always immediate in unit tests)
+            if now_ms is not None or (now_s - float(st.get("_last_tag_ts", 0.0))) >= 2.5:
+                self._refresh_symbol_liq_and_tags(sym, now_sec=now_s, now_ms=now_ms)
             accepted += 1
         if accepted:
             self.frame_counts["markPrice"] += 1
@@ -746,6 +750,7 @@ class MarketRadar:
         now_ms: Optional[int] = None,
     ) -> List[str]:
         st = self._ensure_state(symbol)
+        st["_last_tag_ts"] = now_sec if now_sec is not None else time.time()
         win = self.liq_windows.get(symbol)
         if win:
             totals = win.totals(now_sec=now_sec)
@@ -1044,7 +1049,15 @@ class MarketRadar:
                 del buf[:-120]
 
         self.frame_counts["kline_15m"] += 1
-        self._evaluate_15m_buffer(sym)
+        now_s = time.time()
+        if candle.get("is_closed") or (now_s - self._last_15m_eval_ts.get(sym, 0.0)) >= 12.0:
+            self._last_15m_eval_ts[sym] = now_s
+            self._evaluate_15m_buffer(sym)
+        else:
+            st = self._ensure_state(sym)
+            op = float(candle["open"])
+            cl = float(candle["close"])
+            st["change_15m_pct"] = round(((cl - op) / max(op, 1e-12)) * 100.0, 3)
 
     def _evaluate_15m_buffer(self, symbol: str) -> None:
         buf = self.kline_15m_buffers.get(symbol, [])
@@ -1057,7 +1070,7 @@ class MarketRadar:
         st["change_15m_pct"] = round(((cl - op) / max(op, 1e-12)) * 100.0, 3)
 
         if len(buf) >= 22:
-            tf = analyze_timeframe(buf, "15m")
+            tf = analyze_timeframe(buf, "15m", lightweight=True)
             summary = tf.get("summary", {})
             struct = tf.get("structure", {})
             st["rvol_15m"] = float(summary.get("effective_rvol", summary.get("rvol", 1.0)) or 1.0)

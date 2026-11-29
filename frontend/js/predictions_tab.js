@@ -64,6 +64,9 @@
       const navCnt = document.getElementById('nav-pred-count');
       if (navCnt) navCnt.textContent = st.active_signals ?? 0;
 
+      const view = document.getElementById('tab-predictions-view');
+      if (view && view.classList.contains('hidden')) return;
+
       // Scoreboard strip
       const setTxt = (id, v) => {
         const el = document.getElementById(id);

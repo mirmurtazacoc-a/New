@@ -3,7 +3,20 @@
  * + Synchronized HTML5 Canvas Overlay for 4H/1D S/R Zones, FVGs, BOS/CHoCH, Sweeps, and Play Lines.
  */
 (function () {
+  const _twCache = new Map();
+  function cachedTextWidth(ctx, font, text) {
+    const key = font + '|' + text;
+    let w = _twCache.get(key);
+    if (w !== undefined) return w;
+    ctx.font = font;
+    w = ctx.measureText(text).width;
+    if (_twCache.size > 600) _twCache.clear();
+    _twCache.set(key, w);
+    return w;
+  }
+
   const SmcVpRenderer = {
+    measureText: cachedTextWidth,
     drawVolumeProfile(ctx, series, timeScale, vp, plotW, plotH, precision = 4) {
       if (!vp || !Array.isArray(vp.bins) || !vp.bins.length || plotW < 120) return;
       const maxBarW = Math.min(86, Math.max(42, plotW * 0.16));
@@ -60,8 +73,9 @@
         ctx.moveTo(rayStartX, y);
         ctx.lineTo(xRight, y);
         ctx.stroke();
-        ctx.font = '700 8.5px JetBrains Mono, monospace';
-        const tw = ctx.measureText(lbl).width;
+        const fVa = '700 8.5px JetBrains Mono, monospace';
+        const tw = cachedTextWidth(ctx, fVa, lbl);
+        ctx.font = fVa;
         ctx.fillStyle = 'rgba(13, 17, 24, 0.84)';
         ctx.fillRect(rayStartX + 2, y - 9, tw + 6, 10);
         ctx.fillStyle = '#82b1ff';
@@ -85,8 +99,9 @@
           ctx.stroke();
 
           const pocTxt = `POC ${Number(vp.poc).toFixed(precision)}`;
-          ctx.font = '700 9px JetBrains Mono, monospace';
-          const tw = ctx.measureText(pocTxt).width;
+          const fPoc = '700 9px JetBrains Mono, monospace';
+          const tw = cachedTextWidth(ctx, fPoc, pocTxt);
+          ctx.font = fPoc;
           const bx = Math.max(6, rayStartX + 2);
           ctx.fillStyle = 'rgba(24, 20, 8, 0.90)';
           ctx.strokeStyle = 'rgba(240, 185, 11, 0.75)';
@@ -167,11 +182,13 @@
         if (ly < plotH - 4) {
           obLabelYs.push(ly);
           const lbl = `📦 ${ob.label}`;
-          ctx.font = '700 9px JetBrains Mono, monospace';
-          const lx = Math.min(plotW - ctx.measureText(lbl).width - 8, x1 + 6);
+          const fOb = '700 9px JetBrains Mono, monospace';
+          const obTw = cachedTextWidth(ctx, fOb, lbl);
+          ctx.font = fOb;
+          const lx = Math.min(plotW - obTw - 8, x1 + 6);
           if (lx > 2) {
             ctx.fillStyle = 'rgba(13, 17, 24, 0.80)';
-            ctx.fillRect(lx - 2, ly - 8.5, ctx.measureText(lbl).width + 4, 10.5);
+            ctx.fillRect(lx - 2, ly - 8.5, obTw + 4, 10.5);
             ctx.fillStyle = textCol;
             ctx.fillText(lbl, lx, ly);
           }
@@ -225,8 +242,9 @@
             const tag = isBull
               ? `⚡ ${sw.pool_kind === 'EQL_SWEEP' ? 'EQL' : 'SSL'} SWEPT ↑ (${sw.rvol}x)`
               : `⚡ ${sw.pool_kind === 'EQH_SWEEP' ? 'EQH' : 'BSL'} SWEPT ↓ (${sw.rvol}x)`;
-            ctx.font = '700 8.5px JetBrains Mono, monospace';
-            const tw = ctx.measureText(tag).width;
+            const fSw = '700 8.5px JetBrains Mono, monospace';
+            const tw = cachedTextWidth(ctx, fSw, tag);
+            ctx.font = fSw;
             const bx = Math.max(4, Math.min(plotW - tw - 8, xSweep - tw / 2));
             const by = isBull ? Math.min(plotH - 6, yWick + 13) : Math.max(11, yWick - 7);
             ctx.fillStyle = 'rgba(11, 14, 20, 0.88)';
@@ -366,6 +384,7 @@
       const panel = {
         tf,
         stage,
+        card: stage?.closest('.chart-card'),
         container,
         canvas,
         chart,
@@ -377,11 +396,12 @@
         vwapSeries,
         priceLines: [],
         tfData: null,
+        _rafId: 0,
+        _lastLiveOverlayMs: 0,
       };
 
-      const redraw = () => requestAnimationFrame(() => this._drawOverlay(panel));
+      const redraw = () => this._scheduleRedraw(panel);
       chart.timeScale().subscribeVisibleLogicalRangeChange(redraw);
-      chart.timeScale().subscribeVisibleTimeRangeChange(redraw);
 
       const ro = new ResizeObserver((entries) => {
         for (const entry of entries) {
@@ -393,7 +413,7 @@
             canvas.height = Math.floor(height * dpr);
             canvas.style.width = width + 'px';
             canvas.style.height = height + 'px';
-            this._drawOverlay(panel);
+            this._scheduleRedraw(panel);
           }
         }
       });
@@ -402,13 +422,31 @@
       return panel;
     }
 
+    _isPanelVisible(panel) {
+      if (!panel) return false;
+      const swingWrap = document.getElementById('tab-swing-view');
+      if (swingWrap && swingWrap.classList.contains('hidden')) return false;
+      if (panel.card && panel.card.classList.contains('hidden')) return false;
+      return true;
+    }
+
+    _scheduleRedraw(panel) {
+      if (!panel || panel._rafId || !this._isPanelVisible(panel)) return;
+      panel._rafId = requestAnimationFrame(() => {
+        panel._rafId = 0;
+        if (this._isPanelVisible(panel)) {
+          this._drawOverlay(panel);
+        }
+      });
+    }
+
     _wireCrosshairSync() {
       const p15 = this.panels['15m'];
       const p1h = this.panels['1h'];
       if (!p15 || !p1h) return;
 
       p15.chart.subscribeCrosshairMove((param) => {
-        if (this._syncing) return;
+        if (this._syncing || !this.splitMode) return;
         this._syncing = true;
         try {
           if (param && param.time && p1h.tfData && p1h.tfData.candles.length) {
@@ -422,7 +460,7 @@
       });
 
       p1h.chart.subscribeCrosshairMove((param) => {
-        if (this._syncing) return;
+        if (this._syncing || !this.splitMode) return;
         this._syncing = true;
         try {
           if (param && param.time && p15.tfData && p15.tfData.candles.length) {
@@ -487,7 +525,12 @@
       } else {
         arr.push(candle);
       }
-      this._drawOverlay(panel);
+      if (!this._isPanelVisible(panel)) return;
+      const now = performance.now();
+      if (now - (panel._lastLiveOverlayMs || 0) >= 320) {
+        panel._lastLiveOverlayMs = now;
+        this._scheduleRedraw(panel);
+      }
     }
 
     _populatePanel(panel, tfPkg, precision, minMove, fitContent) {
@@ -606,7 +649,7 @@
 
     redrawAll() {
       for (const panel of Object.values(this.panels)) {
-        this._drawOverlay(panel);
+        this._scheduleRedraw(panel);
       }
     }
 

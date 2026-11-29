@@ -523,7 +523,7 @@ class MarketSignalPredictor:
             except Exception as exc:
                 logger.warning("Signal predictor scan warning: %s", exc)
             try:
-                await asyncio.wait_for(self._stop_evt.wait(), timeout=15.0)
+                await asyncio.wait_for(self._stop_evt.wait(), timeout=22.0)
             except asyncio.TimeoutError:
                 pass
 
@@ -612,54 +612,57 @@ class MarketSignalPredictor:
         next_fund_ms = int(radar_st.get("next_funding_ms", 0) or 0)
         deriv = await self.client.get_derivatives_positioning(symbol)
 
-        tf15 = analyze_timeframe(k15, "15m")
-        tf1h = analyze_timeframe(k1h, "1h")
-        macro = analyze_silent_macro(
-            k4h,
-            k1d,
-            live_px,
-            coin_1h_closes=[float(c["close"]) for c in k1h],
-            btc_1h_closes=btc_1h_closes if symbol != "BTCUSDT" else None,
-        )
-        traps = evaluate_derivatives_traps(
-            mark_price=mark_px,
-            index_price=index_px,
-            funding_rate_pct=funding_pct,
-            next_funding_ms=next_fund_ms,
-            oi_delta_1h_pct=float(deriv.get("oi_delta_1h_pct", 0.0)),
-            price_change_1h_pct=float(tf1h.get("summary", {}).get("bar_change_pct", 0.0)),
-            stretch_4h_ma25_pct=float(macro["stretch_4h_ma25_pct"]),
-            stretch_4h_ma99_pct=float(macro["stretch_4h_ma99_pct"]),
-        )
-        s15_sum = tf15.get("summary", {})
-        sq_intel = evaluate_squeeze_lifecycle(
-            {
-                **radar_st,
-                "last_price": live_px,
-                "change_15m_pct": float(s15_sum.get("bar_change_pct", radar_st.get("change_15m_pct", 0.0))),
-                "rvol_15m": float(s15_sum.get("effective_rvol", s15_sum.get("rvol", 1.0)) or 1.0),
-                "rsi_15m": float(s15_sum.get("rsi14", 50.0) or 50.0),
-                "stretch_4h_ma25_pct": float(macro["stretch_4h_ma25_pct"]),
-                "funding_rate_pct": funding_pct,
-                "basis_pct": float(traps["basis_pct"]),
-                "oi_delta_1h_pct": float(deriv.get("oi_delta_1h_pct", 0.0)),
-            },
-            min_volume_usdt=self.radar.min_volume_usdt,
-        )
+        def _compute_15m_eval() -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+            tf15_loc = analyze_timeframe(k15, "15m")
+            tf1h_loc = analyze_timeframe(k1h, "1h")
+            macro_loc = analyze_silent_macro(
+                k4h,
+                k1d,
+                live_px,
+                coin_1h_closes=[float(c["close"]) for c in k1h],
+                btc_1h_closes=btc_1h_closes if symbol != "BTCUSDT" else None,
+            )
+            traps_loc = evaluate_derivatives_traps(
+                mark_price=mark_px,
+                index_price=index_px,
+                funding_rate_pct=funding_pct,
+                next_funding_ms=next_fund_ms,
+                oi_delta_1h_pct=float(deriv.get("oi_delta_1h_pct", 0.0)),
+                price_change_1h_pct=float(tf1h_loc.get("summary", {}).get("bar_change_pct", 0.0)),
+                stretch_4h_ma25_pct=float(macro_loc["stretch_4h_ma25_pct"]),
+                stretch_4h_ma99_pct=float(macro_loc["stretch_4h_ma99_pct"]),
+            )
+            s15_sum_loc = tf15_loc.get("summary", {})
+            sq_intel_loc = evaluate_squeeze_lifecycle(
+                {
+                    **radar_st,
+                    "last_price": live_px,
+                    "change_15m_pct": float(s15_sum_loc.get("bar_change_pct", radar_st.get("change_15m_pct", 0.0))),
+                    "rvol_15m": float(s15_sum_loc.get("effective_rvol", s15_sum_loc.get("rvol", 1.0)) or 1.0),
+                    "rsi_15m": float(s15_sum_loc.get("rsi14", 50.0) or 50.0),
+                    "stretch_4h_ma25_pct": float(macro_loc["stretch_4h_ma25_pct"]),
+                    "funding_rate_pct": funding_pct,
+                    "basis_pct": float(traps_loc["basis_pct"]),
+                    "oi_delta_1h_pct": float(deriv.get("oi_delta_1h_pct", 0.0)),
+                },
+                min_volume_usdt=self.radar.min_volume_usdt,
+            )
+            verdict15_loc = generate_master_verdict(
+                symbol=symbol,
+                tf_15m=tf15_loc,
+                tf_1h=tf1h_loc,
+                macro=macro_loc,
+                traps=traps_loc,
+                deriv=deriv,
+                funding_rate_pct=funding_pct,
+                tick_size=tick_size,
+                squeeze_intel=sq_intel_loc,
+            )
+            return tf15_loc, macro_loc, traps_loc, sq_intel_loc, verdict15_loc
+
+        tf15, macro, traps, sq_intel, verdict15 = await asyncio.to_thread(_compute_15m_eval)
         if symbol in self.radar.market_state:
             self.radar.market_state[symbol]["squeeze_intel"] = sq_intel
-
-        verdict15 = generate_master_verdict(
-            symbol=symbol,
-            tf_15m=tf15,
-            tf_1h=tf1h,
-            macro=macro,
-            traps=traps,
-            deriv=deriv,
-            funding_rate_pct=funding_pct,
-            tick_size=tick_size,
-            squeeze_intel=sq_intel,
-        )
 
         # Fetch real Top-10 Order Book snapshot for live OBI & spread guard on both 15m and 5m predictions
         ob_live = evaluate_orderbook_and_spread(live_px, live_px * 1.0001, [], [])
@@ -695,19 +698,23 @@ class MarketSignalPredictor:
         if (is_micro_eligible or symbol in roster_keys) and not self.client.is_weight_high():
             k5m = await self.client.get_klines(symbol, "5m", limit=130)
             if len(k5m) >= 55:
-                tf5 = analyze_scalp_timeframe(k5m, "5m")
-                _, cvd_meta = compute_cvd_from_klines(k5m)
-                guard = analyze_silent_scalp_guardrails(k15, k1h, k4h, live_px)
-                verdict5 = generate_scalp_verdict(
-                    symbol=symbol,
-                    tf_3m=tf5,
-                    tf_5m=tf5,
-                    cvd_meta=cvd_meta,
-                    guardrails=guard,
-                    ob_metrics=ob_live,
-                    tick_size=tick_size,
-                    funding_rate_pct=funding_pct,
-                )
+                def _compute_5m_eval() -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+                    tf5_loc = analyze_scalp_timeframe(k5m, "5m")
+                    _, cvd_meta_loc = compute_cvd_from_klines(k5m)
+                    guard_loc = analyze_silent_scalp_guardrails(k15, k1h, k4h, live_px)
+                    verdict5_loc = generate_scalp_verdict(
+                        symbol=symbol,
+                        tf_3m=tf5_loc,
+                        tf_5m=tf5_loc,
+                        cvd_meta=cvd_meta_loc,
+                        guardrails=guard_loc,
+                        ob_metrics=ob_live,
+                        tick_size=tick_size,
+                        funding_rate_pct=funding_pct,
+                    )
+                    return tf5_loc, guard_loc, verdict5_loc
+
+                tf5, guard, verdict5 = await asyncio.to_thread(_compute_5m_eval)
                 self._maybe_register_scalp_signal(
                     symbol=symbol,
                     live_price=live_px,

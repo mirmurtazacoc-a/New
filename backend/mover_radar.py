@@ -318,6 +318,8 @@ class MarketDirectionalMoverEngine:
         self.learner = get_online_learner()
 
         self.micro_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._snap_cache: Tuple[float, float, Dict[str, Any]] = (0.0, 0.0, {})
+        self._fetch_sem = asyncio.Semaphore(6)
         self.recent_ignitions: Deque[Dict[str, Any]] = deque(maxlen=40)
         self._alert_cooldowns: Dict[Tuple[str, str], float] = {}
         self._alert_cooldown_sec: float = 600.0  # 10m cooldown per (symbol, direction)
@@ -343,13 +345,13 @@ class MarketDirectionalMoverEngine:
         await asyncio.sleep(3.0)
         while not self._stop_evt.is_set():
             try:
-                await self.refresh_top_candidates_once(max_fetch=30)
+                await self.refresh_top_candidates_once(max_fetch=18)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 logger.debug("Mover micro loop warning: %s", exc)
             try:
-                await asyncio.wait_for(self._stop_evt.wait(), timeout=6.0)
+                await asyncio.wait_for(self._stop_evt.wait(), timeout=8.0)
             except asyncio.TimeoutError:
                 pass
 
@@ -383,9 +385,14 @@ class MarketDirectionalMoverEngine:
         ][:max_fetch]
 
         if stale_targets and not self.client.is_weight_high():
-            await asyncio.gather(*(self._fetch_5m_micro(sym) for sym in stale_targets), return_exceptions=True)
+            async def _bounded_fetch(s: str) -> None:
+                async with self._fetch_sem:
+                    await self._fetch_5m_micro(s)
+
+            await asyncio.gather(*(_bounded_fetch(sym) for sym in stale_targets), return_exceptions=True)
 
         self.last_deep_scan_ms = int(time.time() * 1000)
+        self._snap_cache = (0.0, 0.0, {})  # Invalidate snapshot cache after fresh micro data
         snap = self.get_session_snapshot()
         await self._emit_new_ignition_alerts(snap)
         if self.on_update:
@@ -529,8 +536,10 @@ class MarketDirectionalMoverEngine:
     def get_session_snapshot(self, min_vol_usdt: float = 1_500_000.0) -> Dict[str, Any]:
         """Build complete Next-Long & Next-Short Ignition Session payload across all 522 USDT Perps."""
         now_s = time.time()
-        now_ms = int(now_s * 1000)
         eff_min_vol = max(500_000.0, float(min_vol_usdt))
+        if self._snap_cache[2] and self._snap_cache[1] == eff_min_vol and (now_s - self._snap_cache[0]) < 2.5:
+            return self._snap_cache[2]
+        now_ms = int(now_s * 1000)
 
         long_rows: List[Dict[str, Any]] = []
         short_rows: List[Dict[str, Any]] = []
@@ -624,7 +633,7 @@ class MarketDirectionalMoverEngine:
         short_rows.sort(key=sort_fn, reverse=True)
 
         all_combined = sorted(long_rows + short_rows, key=lambda r: (r["score"], r["vol_surge_mult"]), reverse=True)
-        return {
+        res = {
             "timestamp_ms": now_ms,
             "last_deep_scan_ms": self.last_deep_scan_ms,
             "min_volume_usdt": eff_min_vol,
@@ -641,3 +650,5 @@ class MarketDirectionalMoverEngine:
             "going_short": short_rows[:36],
             "rows": all_combined[:72],
         }
+        self._snap_cache = (now_s, eff_min_vol, res)
+        return res

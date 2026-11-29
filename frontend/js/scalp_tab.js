@@ -128,6 +128,7 @@
       const panel = {
         tf,
         stage,
+        card: stage?.closest('.chart-card'),
         container,
         canvas,
         chart,
@@ -138,13 +139,12 @@
         vwapSeries,
         priceLines: [],
         tfData: null,
+        _rafId: 0,
+        _lastLiveOverlayMs: 0,
       };
 
-      const redraw = () => {
-        if (this.isActive) requestAnimationFrame(() => this._drawOverlay(panel));
-      };
+      const redraw = () => this._scheduleRedraw(panel);
       chart.timeScale().subscribeVisibleLogicalRangeChange(redraw);
-      chart.timeScale().subscribeVisibleTimeRangeChange(redraw);
 
       const ro = new ResizeObserver((entries) => {
         for (const entry of entries) {
@@ -155,12 +155,28 @@
             canvas.height = Math.floor(height * dpr);
             canvas.style.width = width + 'px';
             canvas.style.height = height + 'px';
-            if (this.isActive) this._drawOverlay(panel);
+            this._scheduleRedraw(panel);
           }
         }
       });
       ro.observe(stage);
       return panel;
+    }
+
+    _isPanelVisible(panel) {
+      if (!this.isActive || !panel) return false;
+      if (panel.card && panel.card.classList.contains('hidden')) return false;
+      return true;
+    }
+
+    _scheduleRedraw(panel) {
+      if (!panel || panel._rafId || !this._isPanelVisible(panel)) return;
+      panel._rafId = requestAnimationFrame(() => {
+        panel._rafId = 0;
+        if (this._isPanelVisible(panel)) {
+          this._drawOverlay(panel);
+        }
+      });
     }
 
     _createCvdPanel(containerId, stageId) {
@@ -631,7 +647,12 @@
       } else {
         arr.push(candle);
       }
-      if (this.isActive) this._drawOverlay(panel);
+      if (!this._isPanelVisible(panel)) return;
+      const now = performance.now();
+      if (now - (panel._lastLiveOverlayMs || 0) >= 320) {
+        panel._lastLiveOverlayMs = now;
+        this._scheduleRedraw(panel);
+      }
     }
 
     updateLiveMicro(micro) {
@@ -895,7 +916,7 @@
 
     redrawAll() {
       for (const panel of Object.values(this.panels)) {
-        this._drawOverlay(panel);
+        this._scheduleRedraw(panel);
       }
     }
 

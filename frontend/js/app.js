@@ -328,12 +328,15 @@
         }
       } else if (target === 'predictions') {
         window.PerpPulseScalpTab.onTabHide();
+        if (window.PerpPulsePredictionsTab.payload) window.PerpPulsePredictionsTab.update(window.PerpPulsePredictionsTab.payload);
         await this._loadInitialPredictions();
       } else if (target === 'movers') {
         window.PerpPulseScalpTab.onTabHide();
+        if (window.PerpPulseMoversTab.payload) window.PerpPulseMoversTab.update(window.PerpPulseMoversTab.payload);
         await window.PerpPulseMoversTab.fetchLatest();
       } else if (target === 'squeezes') {
         window.PerpPulseScalpTab.onTabHide();
+        if (window.PerpPulseSqueezesTab.payload) window.PerpPulseSqueezesTab.update(window.PerpPulseSqueezesTab.payload);
         await window.PerpPulseSqueezesTab.fetchLatest();
       } else if (target === 'autobot') {
         window.PerpPulseScalpTab.onTabHide();
@@ -855,6 +858,15 @@
             window.PerpPulseAutoBotTab.update(msg.data);
           } else if (msg.type === 'radar_update') {
             window.PerpPulseRadarDrawer.update(msg.data);
+          } else if (msg.type === 'nav_counts' && msg.data) {
+            if (msg.data.movers_count !== undefined) {
+              const mEl = document.getElementById('nav-mov-count');
+              if (mEl) mEl.textContent = msg.data.movers_count;
+            }
+            if (msg.data.squeezes_count !== undefined) {
+              const sEl = document.getElementById('nav-sqz-count');
+              if (sEl) sEl.textContent = msg.data.squeezes_count;
+            }
           } else if (msg.type === 'radar_alert') {
             this._handleRadarAlert(msg.data);
           }

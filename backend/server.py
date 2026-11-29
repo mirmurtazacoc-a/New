@@ -50,7 +50,7 @@ class PerpPulseHub:
         self.binance = BinanceFuturesClient()
         self.learner = get_online_learner()
         self.radar = MarketRadar(self.binance, on_alert=self._broadcast_radar_alert)
-        self.movers = MarketDirectionalMoverEngine(self.binance, self.radar, on_update=self._broadcast)
+        self.movers = MarketDirectionalMoverEngine(self.binance, self.radar, on_update=self._on_movers_event)
         self.exec_stream = ActiveExecutionStream(self.binance, on_event=self._on_exec_stream_event)
         self.scalp_stream = OnDemandScalpStreamManager(self.binance, on_scalp_event=self._on_scalp_stream_event)
         self.predictor = MarketSignalPredictor(self.binance, self.radar, on_signal_event=self._broadcast)
@@ -131,65 +131,81 @@ class PerpPulseHub:
             k15_task, k1h_task, macro_task, prem_task, t24_task, deriv_task, btc_task
         )
 
-        tf_15m = analyze_timeframe(k15, "15m")
-        tf_1h = analyze_timeframe(k1h, "1h")
-        current_price = float(
-            t24.get("last_price")
-            or (k15[-1]["close"] if k15 else 0.0)
-            or prem.get("mark_price", 0.0)
-        )
+        radar_st = dict(self.radar.market_state.get(sym, {}))
 
-        coin_1h_closes = [float(c["close"]) for c in k1h]
-        macro = analyze_silent_macro(
-            klines_4h=k4h,
-            klines_1d=k1d,
-            current_price=current_price,
-            coin_1h_closes=coin_1h_closes,
-            btc_1h_closes=btc_closes if sym != "BTCUSDT" else None,
-        )
+        def _compute_symbol_pkg() -> Dict[str, Any]:
+            tf_15m_loc = analyze_timeframe(k15, "15m")
+            tf_1h_loc = analyze_timeframe(k1h, "1h")
+            cur_px = float(
+                t24.get("last_price")
+                or (k15[-1]["close"] if k15 else 0.0)
+                or prem.get("mark_price", 0.0)
+            )
+            coin_1h_closes_loc = [float(c["close"]) for c in k1h]
+            macro_loc = analyze_silent_macro(
+                klines_4h=k4h,
+                klines_1d=k1d,
+                current_price=cur_px,
+                coin_1h_closes=coin_1h_closes_loc,
+                btc_1h_closes=btc_closes if sym != "BTCUSDT" else None,
+            )
+            price_change_1h_loc = float(tf_1h_loc.get("summary", {}).get("bar_change_pct", 0.0) or 0.0)
+            traps_loc = evaluate_derivatives_traps(
+                mark_price=float(prem.get("mark_price", cur_px)),
+                index_price=float(prem.get("index_price", cur_px)),
+                funding_rate_pct=float(prem.get("funding_rate_pct", 0.0)),
+                next_funding_ms=int(prem.get("next_funding_ms", 0)),
+                oi_delta_1h_pct=float(deriv.get("oi_delta_1h_pct", 0.0)),
+                price_change_1h_pct=price_change_1h_loc,
+                stretch_4h_ma25_pct=float(macro_loc["stretch_4h_ma25_pct"]),
+                stretch_4h_ma99_pct=float(macro_loc["stretch_4h_ma99_pct"]),
+            )
+            s15_sum_loc = tf_15m_loc.get("summary", {})
+            sq_input_loc = {
+                **radar_st,
+                "last_price": cur_px,
+                "high_24h": float(t24.get("high_24h", radar_st.get("high_24h", 0.0))),
+                "low_24h": float(t24.get("low_24h", radar_st.get("low_24h", 0.0))),
+                "change_24h_pct": float(t24.get("change_24h_pct", radar_st.get("change_24h_pct", 0.0))),
+                "quote_volume_24h": float(t24.get("quote_volume_24h", radar_st.get("quote_volume_24h", 0.0))),
+                "change_15m_pct": float(s15_sum_loc.get("bar_change_pct", radar_st.get("change_15m_pct", 0.0))),
+                "rvol_15m": float(s15_sum_loc.get("effective_rvol", s15_sum_loc.get("rvol", 1.0)) or 1.0),
+                "rsi_15m": float(s15_sum_loc.get("rsi14", 50.0) or 50.0),
+                "stretch_4h_ma25_pct": float(macro_loc["stretch_4h_ma25_pct"]),
+                "funding_rate_pct": float(prem.get("funding_rate_pct", 0.0)),
+                "basis_pct": float(traps_loc["basis_pct"]),
+                "oi_delta_1h_pct": float(deriv.get("oi_delta_1h_pct", 0.0)),
+            }
+            sq_intel_loc = evaluate_squeeze_lifecycle(sq_input_loc, min_volume_usdt=self.radar.min_volume_usdt)
+            verdict_loc = generate_master_verdict(
+                symbol=sym,
+                tf_15m=tf_15m_loc,
+                tf_1h=tf_1h_loc,
+                macro=macro_loc,
+                traps=traps_loc,
+                deriv=deriv,
+                funding_rate_pct=float(prem.get("funding_rate_pct", 0.0)),
+                tick_size=float(meta.get("tickSize", 0.01)),
+                squeeze_intel=sq_intel_loc,
+            )
+            return {
+                "current_price": cur_px,
+                "tf_15m": tf_15m_loc,
+                "tf_1h": tf_1h_loc,
+                "macro": macro_loc,
+                "traps": traps_loc,
+                "squeeze_intel": sq_intel_loc,
+                "verdict": verdict_loc,
+            }
 
-        price_change_1h = float(tf_1h.get("summary", {}).get("bar_change_pct", 0.0) or 0.0)
-        traps = evaluate_derivatives_traps(
-            mark_price=float(prem.get("mark_price", current_price)),
-            index_price=float(prem.get("index_price", current_price)),
-            funding_rate_pct=float(prem.get("funding_rate_pct", 0.0)),
-            next_funding_ms=int(prem.get("next_funding_ms", 0)),
-            oi_delta_1h_pct=float(deriv.get("oi_delta_1h_pct", 0.0)),
-            price_change_1h_pct=price_change_1h,
-            stretch_4h_ma25_pct=float(macro["stretch_4h_ma25_pct"]),
-            stretch_4h_ma99_pct=float(macro["stretch_4h_ma99_pct"]),
-        )
-
-        radar_st = self.radar.market_state.get(sym, {})
-        s15_sum = tf_15m.get("summary", {})
-        sq_input = {
-            **radar_st,
-            "last_price": current_price,
-            "high_24h": float(t24.get("high_24h", radar_st.get("high_24h", 0.0))),
-            "low_24h": float(t24.get("low_24h", radar_st.get("low_24h", 0.0))),
-            "change_24h_pct": float(t24.get("change_24h_pct", radar_st.get("change_24h_pct", 0.0))),
-            "quote_volume_24h": float(t24.get("quote_volume_24h", radar_st.get("quote_volume_24h", 0.0))),
-            "change_15m_pct": float(s15_sum.get("bar_change_pct", radar_st.get("change_15m_pct", 0.0))),
-            "rvol_15m": float(s15_sum.get("effective_rvol", s15_sum.get("rvol", 1.0)) or 1.0),
-            "rsi_15m": float(s15_sum.get("rsi14", 50.0) or 50.0),
-            "stretch_4h_ma25_pct": float(macro["stretch_4h_ma25_pct"]),
-            "funding_rate_pct": float(prem.get("funding_rate_pct", 0.0)),
-            "basis_pct": float(traps["basis_pct"]),
-            "oi_delta_1h_pct": float(deriv.get("oi_delta_1h_pct", 0.0)),
-        }
-        squeeze_intel = evaluate_squeeze_lifecycle(sq_input, min_volume_usdt=self.radar.min_volume_usdt)
-
-        verdict = generate_master_verdict(
-            symbol=sym,
-            tf_15m=tf_15m,
-            tf_1h=tf_1h,
-            macro=macro,
-            traps=traps,
-            deriv=deriv,
-            funding_rate_pct=float(prem.get("funding_rate_pct", 0.0)),
-            tick_size=float(meta.get("tickSize", 0.01)),
-            squeeze_intel=squeeze_intel,
-        )
+        pkg = await asyncio.to_thread(_compute_symbol_pkg)
+        current_price = pkg["current_price"]
+        tf_15m = pkg["tf_15m"]
+        tf_1h = pkg["tf_1h"]
+        macro = pkg["macro"]
+        traps = pkg["traps"]
+        squeeze_intel = pkg["squeeze_intel"]
+        verdict = pkg["verdict"]
 
         snapshot = {
             "symbol": sym,
@@ -253,11 +269,6 @@ class PerpPulseHub:
             k3m_task, k5m_task, k15m_task, k1h_task, macro_task, ob_task
         )
 
-        tf_3m = analyze_scalp_timeframe(k3m, "3m")
-        tf_5m = analyze_scalp_timeframe(k5m, "5m")
-        cvd_series, cvd_meta = compute_cvd_from_klines(k3m)
-        self.scalp_stream.seed_cvd_baseline(cvd_series)
-
         # Seed initial order book into stream manager if live stream hasn't populated yet
         if self.scalp_stream.symbol != sym or not self.scalp_stream.bids_10:
             self.scalp_stream.best_bid = ob_raw["best_bid"]
@@ -273,18 +284,27 @@ class PerpPulseHub:
         )
 
         current_price = float(k3m[-1]["close"] if k3m else (ob_metrics["best_bid"] or 0.0))
-        guardrails = analyze_silent_scalp_guardrails(k15m, k1h, k4h, current_price)
-        radar_st = self.radar.market_state.get(sym, {})
-        verdict = generate_scalp_verdict(
-            symbol=sym,
-            tf_3m=tf_3m,
-            tf_5m=tf_5m,
-            cvd_meta=cvd_meta,
-            guardrails=guardrails,
-            ob_metrics=ob_metrics,
-            tick_size=float(meta.get("tickSize", 0.01)),
-            funding_rate_pct=float(radar_st.get("funding_rate_pct", 0.0) or 0.0),
-        )
+        radar_st = dict(self.radar.market_state.get(sym, {}))
+
+        def _compute_scalp_pkg() -> Tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]], Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+            tf_3m_loc = analyze_scalp_timeframe(k3m, "3m")
+            tf_5m_loc = analyze_scalp_timeframe(k5m, "5m")
+            cvd_s_loc, cvd_m_loc = compute_cvd_from_klines(k3m)
+            guard_loc = analyze_silent_scalp_guardrails(k15m, k1h, k4h, current_price)
+            verdict_loc = generate_scalp_verdict(
+                symbol=sym,
+                tf_3m=tf_3m_loc,
+                tf_5m=tf_5m_loc,
+                cvd_meta=cvd_m_loc,
+                guardrails=guard_loc,
+                ob_metrics=ob_metrics,
+                tick_size=float(meta.get("tickSize", 0.01)),
+                funding_rate_pct=float(radar_st.get("funding_rate_pct", 0.0) or 0.0),
+            )
+            return tf_3m_loc, tf_5m_loc, cvd_s_loc, cvd_m_loc, guard_loc, verdict_loc
+
+        tf_3m, tf_5m, cvd_series, cvd_meta, guardrails, verdict = await asyncio.to_thread(_compute_scalp_pkg)
+        self.scalp_stream.seed_cvd_baseline(cvd_series)
 
         scalp_snap = {
             "symbol": sym,
@@ -397,15 +417,38 @@ class PerpPulseHub:
             if self.ws_clients:
                 await self._refresh_and_push_active()
 
+    async def _on_movers_event(self, message: Dict[str, Any]) -> None:
+        mtype = message.get("type")
+        if mtype == "radar_alert":
+            await self._broadcast(message)
+        elif mtype == "movers_update":
+            await self._broadcast_to_tab("movers", message)
+            tot = message.get("data", {}).get("summary", {}).get("total_movers", 0)
+            await self._broadcast({"type": "nav_counts", "data": {"movers_count": tot}})
+        else:
+            await self._broadcast(message)
+
     async def _radar_broadcast_loop(self) -> None:
         while not self._stop_evt.is_set():
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(3.5)
             if self.ws_clients:
+                active_tabs = set(self.ws_client_tabs.values())
                 await self._broadcast({"type": "radar_update", "data": self.radar.get_drawer_snapshot()})
-                await self._broadcast({"type": "squeezes_update", "data": self.radar.get_squeeze_page_snapshot()})
-                await self._broadcast({"type": "movers_update", "data": self.movers.get_session_snapshot()})
-                if self.autobot.is_running or self.autobot.open_trades:
-                    await self._broadcast({"type": "autobot_update", "data": self.autobot.get_status_payload()})
+                if "squeezes" in active_tabs:
+                    await self._broadcast_to_tab("squeezes", {"type": "squeezes_update", "data": self.radar.get_squeeze_page_snapshot()})
+                else:
+                    sq_cnt = sum(
+                        1
+                        for st in self.radar.market_state.values()
+                        if st.get("squeeze_intel", {}).get("phase", "NEUTRAL") != "NEUTRAL"
+                        and float(st.get("quote_volume_24h", 0.0) or 0.0) >= max(5_000_000.0, self.radar.min_volume_usdt * 0.25)
+                    )
+                    mv_cnt = self.movers.get_session_snapshot().get("summary", {}).get("total_movers", 0)
+                    await self._broadcast({"type": "nav_counts", "data": {"squeezes_count": sq_cnt, "movers_count": mv_cnt}})
+                if "movers" in active_tabs:
+                    await self._broadcast_to_tab("movers", {"type": "movers_update", "data": self.movers.get_session_snapshot()})
+                if (self.autobot.is_running or self.autobot.open_trades) and "autobot" in active_tabs:
+                    await self._broadcast_to_tab("autobot", {"type": "autobot_update", "data": self.autobot.get_status_payload()})
 
     async def _broadcast_radar_alert(self, alert: Dict[str, Any]) -> None:
         await self._broadcast({"type": "radar_alert", "data": alert})

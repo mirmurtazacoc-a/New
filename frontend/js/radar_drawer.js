@@ -48,10 +48,24 @@
       if (collapseBtn && drawer) {
         collapseBtn.addEventListener('click', () => {
           drawer.classList.toggle('collapsed');
-          collapseBtn.textContent = drawer.classList.contains('collapsed') ? '▴' : '▾';
-          setTimeout(() => window.PerpPulseCharts?.redrawAll(), 220);
+          const isCol = drawer.classList.contains('collapsed');
+          collapseBtn.textContent = isCol ? '▴' : '▾';
+          if (!isCol) this.render();
+          setTimeout(() => window.PerpPulseCharts?.onTabReveal(), 200);
         });
       }
+
+      const tbody = document.getElementById('radar-tbody');
+      tbody?.addEventListener('click', (ev) => {
+        const pinTarget = ev.target.closest('[data-pin]');
+        if (pinTarget) {
+          ev.stopPropagation();
+          if (this.onTogglePin) this.onTogglePin(pinTarget.dataset.pin);
+          return;
+        }
+        const tr = ev.target.closest('tr[data-sym]');
+        if (tr && this.onSelectSymbol) this.onSelectSymbol(tr.dataset.sym);
+      });
     }
 
     setActiveSymbol(sym) {
@@ -73,6 +87,11 @@
         const fc = data.frame_counts || {};
         tel.textContent = `USDT Perps: ${data.whitelisted_usdt_perps || 0} | Roster: ${data.active_roster_count || 0}/30 (15m Sub: ${data.subscribed_15m_count || 0}) | T:${fc.ticker || 0} M:${fc.markPrice || 0} L:${fc.forceOrder || 0}`;
       }
+      const drawer = document.getElementById('radar-drawer');
+      if (drawer && drawer.classList.contains('collapsed')) return;
+      const now = performance.now();
+      if (this._lastRenderMs && now - this._lastRenderMs < 3200) return;
+      this._lastRenderMs = now;
       this.render();
     }
 
@@ -184,18 +203,6 @@
           </tr>`;
         })
         .join('');
-
-      tbody.querySelectorAll('tr[data-sym]').forEach((tr) => {
-        tr.addEventListener('click', (ev) => {
-          const pinTarget = ev.target.closest('[data-pin]');
-          if (pinTarget) {
-            ev.stopPropagation();
-            if (this.onTogglePin) this.onTogglePin(pinTarget.dataset.pin);
-            return;
-          }
-          if (this.onSelectSymbol) this.onSelectSymbol(tr.dataset.sym);
-        });
-      });
     }
   }
 

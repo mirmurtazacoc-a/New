@@ -78,6 +78,9 @@
       const navCnt = document.getElementById('nav-mov-count');
       if (navCnt) navCnt.textContent = sum.total_movers ?? 0;
 
+      const view = document.getElementById('tab-movers-view');
+      if (view && view.classList.contains('hidden')) return;
+
       const setTxt = (id, v) => {
         const el = document.getElementById(id);
         if (el) el.textContent = v;
