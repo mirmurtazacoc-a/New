@@ -159,7 +159,7 @@ class BinanceFuturesClient:
                         raise
                     await asyncio.sleep(0.6 * (attempt + 1))
                     logger.debug("Retrying %s after %s", path, exc)
-        return None
+        raise aiohttp.ClientError(f"Binance REST request exhausted retries on {path}")
 
     async def get_exchange_info(self, force: bool = False) -> Dict[str, Dict[str, Any]]:
         """Fetch and strictly whitelist active USDT PERPETUAL contracts (cached 6h)."""
@@ -260,7 +260,11 @@ class BinanceFuturesClient:
             self.get_klines(sym, "4h", limit=540),
             self.get_klines(sym, "1d", limit=120),
         )
-        self._macro_cache[sym] = (now, k4h, k1d)
+        if k4h or k1d:
+            if len(self._macro_cache) >= 120:
+                oldest_k = min(self._macro_cache, key=lambda k: self._macro_cache[k][0])
+                self._macro_cache.pop(oldest_k, None)
+            self._macro_cache[sym] = (now, k4h, k1d)
         return k4h, k1d
 
     async def get_premium_index(self, symbol: Optional[str] = None) -> Any:
@@ -387,11 +391,12 @@ class BinanceFuturesClient:
                     oi_delta_15m_pct = ((latest_coins - prev_15m) / prev_15m) * 100.0
             idx_1h = max(0, len(hist) - 5)
             prev_1h = float(hist[idx_1h].get("sumOpenInterest", 0.0) or 0.0)
-            prev_1h_val = float(hist[idx_1h].get("sumOpenInterestValue", 0.0) or 0.0)
+            implied_px_1h = (latest_val / latest_coins) if (latest_coins > 0 and latest_val > 0) else 0.0
             if prev_1h > 0:
                 oi_delta_1h_pct = ((latest_coins - prev_1h) / prev_1h) * 100.0
-            if prev_1h_val > 0 and latest_val > 0:
-                oi_delta_1h_usd = latest_val - prev_1h_val
+                if implied_px_1h > 0:
+                    # Price-neutral capital flow ($) so % and $ always share the exact same sign!
+                    oi_delta_1h_usd = (latest_coins - prev_1h) * implied_px_1h
 
         hist_5m = results[3] if isinstance(results[3], list) else []
         if len(hist_5m) >= 2:
@@ -413,26 +418,30 @@ class BinanceFuturesClient:
         oi_30d_low_usd = oi_usdt
         hist_1d = results[4] if isinstance(results[4], list) else []
         if hist_1d:
-            vals_1d = [float(x.get("sumOpenInterestValue", 0.0) or 0.0) for x in hist_1d if float(x.get("sumOpenInterestValue", 0.0) or 0.0) > 0]
-            coins_1d = [float(x.get("sumOpenInterest", 0.0) or 0.0) for x in hist_1d if float(x.get("sumOpenInterest", 0.0) or 0.0) > 0]
+            # Filter (val, coin) pairs together so indices always refer to the exact same date
+            pairs_1d = [
+                (float(x.get("sumOpenInterestValue", 0.0) or 0.0), float(x.get("sumOpenInterest", 0.0) or 0.0))
+                for x in hist_1d
+                if float(x.get("sumOpenInterestValue", 0.0) or 0.0) > 0 and float(x.get("sumOpenInterest", 0.0) or 0.0) > 0
+            ]
+            vals_1d = [p[0] for p in pairs_1d]
+            coins_1d = [p[1] for p in pairs_1d]
             cur_val = oi_usdt if oi_usdt > 0 else (vals_1d[-1] if vals_1d else 0.0)
             cur_c = oi_coins if oi_coins > 0 else (coins_1d[-1] if coins_1d else 0.0)
+            implied_px = (cur_val / cur_c) if (cur_c > 0 and cur_val > 0) else 0.0
             if oi_usdt <= 0 and cur_val > 0:
                 oi_usdt = cur_val
-            if len(vals_1d) >= 2 and cur_val > 0:
-                p24_v = vals_1d[-2]
-                p24_c = coins_1d[-2] if len(coins_1d) >= 2 else 0.0
-                oi_delta_24h_usd = cur_val - p24_v
-                oi_delta_24h_pct = (((cur_c - p24_c) / p24_c) * 100.0) if p24_c > 0 else (((cur_val - p24_v) / p24_v) * 100.0)
-            if len(vals_1d) >= 7 and cur_val > 0:
-                p7_v = vals_1d[-7]
-                p7_c = coins_1d[-7] if len(coins_1d) >= 7 else 0.0
-                oi_delta_7d_usd = cur_val - p7_v
-                oi_delta_7d_pct = (((cur_c - p7_c) / p7_c) * 100.0) if p7_c > 0 else (((cur_val - p7_v) / p7_v) * 100.0)
-            if len(vals_1d) >= 3 and cur_val > 0:
-                p30_v = vals_1d[0]
-                p30_c = coins_1d[0] if coins_1d else 0.0
-                oi_delta_30d_pct = (((cur_c - p30_c) / p30_c) * 100.0) if p30_c > 0 else (((cur_val - p30_v) / p30_v) * 100.0)
+            if len(pairs_1d) >= 2 and cur_c > 0:
+                p24_v, p24_c = pairs_1d[-2]
+                oi_delta_24h_pct = ((cur_c - p24_c) / p24_c) * 100.0
+                oi_delta_24h_usd = (cur_c - p24_c) * implied_px if implied_px > 0 else (cur_val - p24_v)
+            if len(pairs_1d) >= 7 and cur_c > 0:
+                p7_v, p7_c = pairs_1d[-7]
+                oi_delta_7d_pct = ((cur_c - p7_c) / p7_c) * 100.0
+                oi_delta_7d_usd = (cur_c - p7_c) * implied_px if implied_px > 0 else (cur_val - p7_v)
+            if len(pairs_1d) >= 3 and cur_c > 0:
+                p30_v, p30_c = pairs_1d[0]
+                oi_delta_30d_pct = ((cur_c - p30_c) / p30_c) * 100.0
                 oi_30d_high_usd = max(max(vals_1d), cur_val)
                 oi_30d_low_usd = min(min(vals_1d), cur_val)
                 if oi_30d_high_usd > oi_30d_low_usd:
@@ -679,6 +688,8 @@ class ActiveExecutionStream:
                         )
                         for p in pending:
                             p.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
                         if sw_task in done:
                             break
                         msg = recv_task.result()

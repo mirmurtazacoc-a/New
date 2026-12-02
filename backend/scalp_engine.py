@@ -79,7 +79,8 @@ def compute_cvd_from_klines(candles: List[Dict[str, Any]]) -> Tuple[List[Dict[st
             current_day = day_bucket
             cum_cvd = 0.0
         q_vol = float(c.get("quote_volume", 0.0) or 0.0)
-        tb_quote = float(c.get("taker_buy_quote", q_vol * 0.5) or 0.0)
+        tb_raw = c.get("taker_buy_quote")
+        tb_quote = float(tb_raw) if tb_raw is not None else (q_vol * 0.5)
         bar_delta = 2.0 * tb_quote - q_vol
         cum_cvd += bar_delta
         cvd_vals.append(cum_cvd)
@@ -91,9 +92,9 @@ def compute_cvd_from_klines(candles: List[Dict[str, Any]]) -> Tuple[List[Dict[st
             }
         )
 
-    # Detect micro CVD absorption / exhaustion over recent 12 bars vs 12 bars prior
+    # Detect micro CVD absorption / exhaustion over recent 12 bars vs 12 bars prior (strictly within same UTC session)
     divergence = "NONE"
-    if len(candles) >= 24:
+    if len(candles) >= 24 and (int(candles[-24]["time"]) // 86400) == (int(candles[-1]["time"]) // 86400):
         p_prev = min(float(x["low"]) for x in candles[-24:-12])
         p_recent = min(float(x["low"]) for x in candles[-12:])
         c_prev = min(cvd_vals[-24:-12])
@@ -427,13 +428,15 @@ def generate_scalp_verdict(
     elif guardrails["bias_1h"] == "BEARISH":
         short_pts += 10
 
-    # 3m / 5m EMA(9/21) + Session VWAP alignment
+    # 3m / 5m EMA(9/21) + Session VWAP alignment (avoid double-counting if single-TF 5m scan passes tf5 for both)
+    is_single_tf = (tf_3m is tf_5m) or (tf_3m.get("timeframe") == tf_5m.get("timeframe"))
+    ema_stack_pts = 9 if is_single_tf else 14
     if s3.get("ema_alignment") == "BULL" and s5.get("ema_alignment") == "BULL":
-        long_pts += 14
-        notes.append("3m & 5m EMA(9 > 21) bullish momentum stack")
+        long_pts += ema_stack_pts
+        notes.append("5m EMA(9 > 21) bullish stack" if is_single_tf else "3m & 5m EMA(9 > 21) bullish momentum stack")
     elif s3.get("ema_alignment") == "BEAR" and s5.get("ema_alignment") == "BEAR":
-        short_pts += 14
-        notes.append("3m & 5m EMA(9 < 21) bearish momentum stack")
+        short_pts += ema_stack_pts
+        notes.append("5m EMA(9 < 21) bearish stack" if is_single_tf else "3m & 5m EMA(9 < 21) bearish momentum stack")
 
     vwap3 = s3.get("vwap")
     if vwap3:
@@ -493,21 +496,21 @@ def generate_scalp_verdict(
     c3_raw = tf_3m.get("candles", [])
     c5_raw = tf_5m.get("candles", [])
     liq_3m = analyze_liquidity_map(c3_raw, price, atr3, timeframe="3m", funding_rate_pct=funding_rate_pct)
-    liq_5m = analyze_liquidity_map(c5_raw, price, atr5, timeframe="5m", funding_rate_pct=funding_rate_pct)
+    liq_5m = liq_3m if is_single_tf else analyze_liquidity_map(c5_raw, price, atr5, timeframe="5m", funding_rate_pct=funding_rate_pct)
     if isinstance(st3, dict) and c3_raw:
         st3["liquidity_map"] = liq_3m
-    if isinstance(st5, dict) and c5_raw:
+    if isinstance(st5, dict) and c5_raw and not is_single_tf:
         st5["liquidity_map"] = liq_5m
 
     sc_draw_pts = int(liq_3m.get("draw_bias_pts", 0))
     if sc_draw_pts > 0:
         long_pts += min(8, sc_draw_pts)
-        if liq_5m.get("liquidity_draw") == "SHORT_LIQ_MAGNET_UP":
+        if not is_single_tf and liq_5m.get("liquidity_draw") == "SHORT_LIQ_MAGNET_UP":
             long_pts += 3
         notes.append(liq_3m["draw_summary"])
     elif sc_draw_pts < 0:
         short_pts += min(8, abs(sc_draw_pts))
-        if liq_5m.get("liquidity_draw") == "LONG_LIQ_MAGNET_DOWN":
+        if not is_single_tf and liq_5m.get("liquidity_draw") == "LONG_LIQ_MAGNET_DOWN":
             short_pts += 3
         notes.append(liq_3m["draw_summary"])
 
@@ -534,6 +537,8 @@ def generate_scalp_verdict(
     a_sl_guard = "Micro 1.08x ATR Invalidation"
     for lp in long_pools:
         lp_low = float(lp["band_low"])
+        if lp_low > pullback_long:
+            continue
         if (sl_long - 0.25 * atr3) <= lp_low <= pullback_long:
             cand_sl = lp_low - 0.20 * atr3
             if (pullback_long - cand_sl) <= 1.38 * atr3:
@@ -629,6 +634,8 @@ def generate_scalp_verdict(
     b_sl_guard = "Micro 1.08x ATR Invalidation"
     for sp in short_pools:
         sp_high = float(sp["band_high"])
+        if sp_high < pullback_short:
+            continue
         if pullback_short <= sp_high <= (sl_short + 0.25 * atr3):
             cand_b_sl = sp_high + 0.20 * atr3
             if (cand_b_sl - pullback_short) <= 1.38 * atr3:
@@ -731,7 +738,7 @@ def generate_scalp_verdict(
     play_a["prediction"] = calibrate_setup_prediction(
         confluence_score=long_pts,
         counter_score=short_pts,
-        rr_ratio=max(1.5, float(fee_calc_a["gross_rr"])),
+        rr_ratio=float(fee_calc_a["net_rr"]),
         entry_distance_atr=a_dist_atr,
         atr_pct=max(0.20, atr3_pct),
         rvol=rvol3,
@@ -748,7 +755,7 @@ def generate_scalp_verdict(
     play_b["prediction"] = calibrate_setup_prediction(
         confluence_score=short_pts,
         counter_score=long_pts,
-        rr_ratio=max(1.5, float(fee_calc_b["gross_rr"])),
+        rr_ratio=float(fee_calc_b["net_rr"]),
         entry_distance_atr=b_dist_atr,
         atr_pct=max(0.20, atr3_pct),
         rvol=rvol3,
@@ -970,7 +977,10 @@ class OnDemandScalpStreamManager:
                                 if iv == "3m":
                                     self.frame_counts["kline_3m"] += 1
                                     if candle["time"] > self.current_bar_open_sec and self.current_bar_open_sec > 0:
-                                        self.cvd_base_prior_bars += self.live_bar_agg_delta_usd
+                                        if (candle["time"] // 86400) != (self.current_bar_open_sec // 86400):
+                                            self.cvd_base_prior_bars = 0.0
+                                        else:
+                                            self.cvd_base_prior_bars += self.live_bar_agg_delta_usd
                                         self.live_bar_agg_delta_usd = 0.0
                                     self.current_bar_open_sec = candle["time"]
                                 else:

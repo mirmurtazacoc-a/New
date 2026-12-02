@@ -92,6 +92,8 @@ def calculate_spot_allocation(
     total_spend_usdt = cost_usdt + entry_fee_usd
 
     stop_px = float(stop_loss) if stop_loss > 0 else entry_price * 0.94
+    if stop_px >= entry_price:
+        return {"valid": False, "error": "Spot stop-loss must be below entry price."}
     stop_exit_fee = (qty * stop_px) * (fee_pct / 100.0)
     downside_usd = max(0.0, (entry_price - stop_px) * qty + entry_fee_usd + stop_exit_fee)
     portfolio_risk_pct = (downside_usd / portfolio_usdt) * 100.0
@@ -107,6 +109,7 @@ def calculate_spot_allocation(
     net_tp2 = _net_gain(tp2)
     blended_net_usd = round(0.5 * net_tp1 + 0.5 * net_tp2, 2)
     net_rr = round(net_tp2 / max(downside_usd, 1e-9), 2) if downside_usd > 0 else 0.0
+    tp2_exit_fee = (qty * (tp2 if tp2 > 0 else entry_price)) * (fee_pct / 100.0)
 
     return {
         "valid": qty > 0,
@@ -114,7 +117,7 @@ def calculate_spot_allocation(
         "capital_deployed_usdt": round(total_spend_usdt, 2),
         "qty_coins": round(qty, 8),
         "fee_rate_pct": fee_pct,
-        "round_trip_fees_usd": round(entry_fee_usd * 2.0, 2),
+        "round_trip_fees_usd": round(entry_fee_usd + tp2_exit_fee, 2),
         "downside_if_stopped_usd": round(downside_usd, 2),
         "portfolio_risk_pct": round(portfolio_risk_pct, 2),
         "liquidation_price": None,  # 1x Spot ownership — never liquidated
@@ -360,7 +363,7 @@ def build_spot_dca_plan(
             raw_sl = min(raw_sl, lp["band_low"] - 0.15 * atr1h)
             sl_guard = f"Protected below Spot DemandLow ({_rt(lp['price'])})"
             break
-    stop_loss = max(tick_size, max(raw_sl, avg_entry * 0.91))
+    stop_loss = max(tick_size, min(t3 - 0.15 * atr1h, max(raw_sl, avg_entry * 0.91)))
     risk = max(avg_entry - stop_loss, tick_size)
 
     bsl_pools = liq_map.get("short_liq_pools", [])
@@ -451,6 +454,7 @@ class BinanceSpotEngine:
         self.starting_cash_usdt: float = 1000.0
         self.holdings: Dict[str, Dict[str, Any]] = {}
         self.closed_trades: List[Dict[str, Any]] = []
+        self._portfolio_lock = asyncio.Lock()
         self._load_portfolio()
 
     async def ensure_session(self) -> aiohttp.ClientSession:
@@ -682,7 +686,8 @@ class BinanceSpotEngine:
     def _save_portfolio(self) -> None:
         try:
             config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-            SPOT_PORTFOLIO_FILE.write_text(
+            tmp_file = SPOT_PORTFOLIO_FILE.with_suffix(".json.tmp")
+            tmp_file.write_text(
                 json.dumps(
                     {
                         "cash_usdt": round(self.cash_usdt, 4),
@@ -694,6 +699,7 @@ class BinanceSpotEngine:
                 ),
                 encoding="utf-8",
             )
+            tmp_file.replace(SPOT_PORTFOLIO_FILE)
         except Exception as exc:
             logger.debug("Could not save spot_portfolio.json: %s", exc)
 
@@ -749,51 +755,53 @@ class BinanceSpotEngine:
         spend = float(usdt_amount)
         if spend < 5.0:
             raise ValueError("Minimum Spot order size is $5.00 USDT.")
-        if spend > self.cash_usdt:
-            raise ValueError(f"Insufficient Spot USDT cash (${self.cash_usdt:.2f} available).")
 
-        ob = await self.get_spot_orderbook(sym, limit=5)
-        tickers = await self.get_all_spot_tickers_cached()
-        fill_px = float(ob["best_ask"] or (tickers.get(sym) or {}).get("lastPrice") or 0.0)
-        if fill_px <= 0:
-            raise ValueError("Could not fetch live Spot ask price.")
+        async with self._portfolio_lock:
+            if spend > self.cash_usdt:
+                raise ValueError(f"Insufficient Spot USDT cash (${self.cash_usdt:.2f} available).")
 
-        fee_pct = SPOT_BNB_FEE_PCT if bnb_discount else SPOT_STANDARD_FEE_PCT
-        fee_usd = spend * (fee_pct / 100.0)
-        net_usdt = spend - fee_usd
-        qty_bought = net_usdt / fill_px
+            ob = await self.get_spot_orderbook(sym, limit=5)
+            tickers = await self.get_all_spot_tickers_cached()
+            fill_px = float(ob["best_ask"] or (tickers.get(sym) or {}).get("lastPrice") or 0.0)
+            if fill_px <= 0:
+                raise ValueError("Could not fetch live Spot ask price.")
 
-        self.cash_usdt -= spend
-        cur = self.holdings.get(sym)
-        if cur and float(cur.get("qty", 0.0)) > 0:
-            old_qty = float(cur["qty"])
-            old_cost = old_qty * float(cur["avg_entry"])
-            new_qty = old_qty + qty_bought
-            new_avg = (old_cost + spend) / new_qty
-            cur["qty"] = new_qty
-            cur["avg_entry"] = new_avg
-            cur["dca_count"] = int(cur.get("dca_count", 1)) + 1
-            if tp1 > 0:
-                cur["tp1"] = tp1
-            if tp2 > 0:
-                cur["tp2"] = tp2
-            if stop_loss > 0:
-                cur["stop_loss"] = stop_loss
-        else:
-            self.holdings[sym] = {
-                "symbol": sym,
-                "qty": qty_bought,
-                "avg_entry": spend / qty_bought,
-                "last_price": fill_px,
-                "tp1": tp1,
-                "tp2": tp2,
-                "stop_loss": stop_loss,
-                "dca_count": 1,
-                "price_precision": meta_map[sym].get("pricePrecision", 4),
-                "opened_ms": int(time.time() * 1000),
-            }
-        self._save_portfolio()
-        return self._build_portfolio_payload(tickers)
+            fee_pct = SPOT_BNB_FEE_PCT if bnb_discount else SPOT_STANDARD_FEE_PCT
+            fee_usd = spend * (fee_pct / 100.0)
+            net_usdt = spend - fee_usd
+            qty_bought = net_usdt / fill_px
+
+            self.cash_usdt -= spend
+            cur = self.holdings.get(sym)
+            if cur and float(cur.get("qty", 0.0)) > 0:
+                old_qty = float(cur["qty"])
+                old_cost = old_qty * float(cur["avg_entry"])
+                new_qty = old_qty + qty_bought
+                new_avg = (old_cost + spend) / new_qty
+                cur["qty"] = new_qty
+                cur["avg_entry"] = new_avg
+                cur["dca_count"] = int(cur.get("dca_count", 1)) + 1
+                if tp1 > 0:
+                    cur["tp1"] = tp1
+                if tp2 > 0:
+                    cur["tp2"] = tp2
+                if stop_loss > 0:
+                    cur["stop_loss"] = stop_loss
+            else:
+                self.holdings[sym] = {
+                    "symbol": sym,
+                    "qty": qty_bought,
+                    "avg_entry": spend / qty_bought,
+                    "last_price": fill_px,
+                    "tp1": tp1,
+                    "tp2": tp2,
+                    "stop_loss": stop_loss,
+                    "dca_count": 1,
+                    "price_precision": meta_map[sym].get("pricePrecision", 4),
+                    "opened_ms": int(time.time() * 1000),
+                }
+            self._save_portfolio()
+            return self._build_portfolio_payload(tickers)
 
     async def sell_spot_paper(
         self,
@@ -813,6 +821,13 @@ class BinanceSpotEngine:
 
         total_qty = float(pos["qty"])
         sell_qty = total_qty * (pct / 100.0)
+        rem_qty = total_qty - sell_qty
+        # Liquidate residual dust (<$1) into proceeds instead of destroying portfolio equity!
+        if pct >= 99.9 or rem_qty * exit_px < 1.0:
+            sell_qty = total_qty
+            rem_qty = 0.0
+            pct = 100.0
+
         gross_usdt = sell_qty * exit_px
         fee_pct = SPOT_BNB_FEE_PCT if bnb_discount else SPOT_STANDARD_FEE_PCT
         fee_usd = gross_usdt * (fee_pct / 100.0)
@@ -822,8 +837,7 @@ class BinanceSpotEngine:
         realized_pnl = net_proceeds - cost_basis
         self.cash_usdt += net_proceeds
 
-        rem_qty = total_qty - sell_qty
-        if pct >= 99.9 or rem_qty * exit_px < 1.0:
+        if rem_qty <= 0.0:
             self.holdings.pop(sym, None)
         else:
             pos["qty"] = rem_qty

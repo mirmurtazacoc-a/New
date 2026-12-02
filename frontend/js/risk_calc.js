@@ -65,9 +65,20 @@
       const sl = parseFloat(document.getElementById('calc-sl')?.value || '0');
 
       const sideBadge = document.getElementById('calc-side-badge');
-      if (equity <= 0 || entry <= 0 || sl <= 0 || entry === sl) {
-        document.getElementById('res-qty').textContent = '—';
-        document.getElementById('res-notional').textContent = '—';
+      const invalidInputs =
+        !Number.isFinite(equity) ||
+        !Number.isFinite(riskPct) ||
+        !Number.isFinite(entry) ||
+        !Number.isFinite(sl) ||
+        equity <= 0 ||
+        entry <= 0 ||
+        sl <= 0 ||
+        entry === sl;
+      if (invalidInputs) {
+        for (const id of ['res-risk-usd', 'res-qty', 'res-notional', 'res-leverage', 'res-margin', 'res-liq', 'res-funding-hr']) {
+          const el = document.getElementById(id);
+          if (el) el.textContent = '—';
+        }
         return;
       }
 
@@ -96,10 +107,13 @@
       const marginReq = notional / lev;
       const actualRisk = qty * stopDist;
 
-      const estLiqDistPct = Math.max(0.2, 100.0 / lev - 0.60);
+      // Match backend tiered MMR liquidation formula & safety buffer
+      const mmrPct = lev <= 5 ? 0.60 : lev <= 10 ? 1.25 : 2.25;
+      const estLiqDistPct = Math.max(0.2, (100.0 / lev - mmrPct) / (1.0 + mmrPct / 100.0));
       const estLiqPx =
         side === 'LONG' ? entry * (1 - estLiqDistPct / 100.0) : entry * (1 + estLiqDistPct / 100.0);
       const bufferPct = estLiqDistPct - stopDistPct;
+      const liqSafe = bufferPct >= Math.max(stopDistPct * 0.35, 1.5);
 
       const signedFunding = side === 'LONG' ? this.context.fundingPct : -this.context.fundingPct;
       const intervalH = Math.max(1, this.context.fundingIntervalHours || 8);
@@ -117,12 +131,12 @@
 
       const liqEl = document.getElementById('res-liq');
       liqEl.textContent = `${estLiqPx.toFixed(pricePrec)} (${bufferPct >= 0 ? '+' : ''}${bufferPct.toFixed(1)}% buf)`;
-      liqEl.className = 'mono ' + (bufferPct >= 2.0 ? 'bull-txt' : 'bear-txt');
+      liqEl.className = 'mono ' + (liqSafe ? 'bull-txt' : 'bear-txt');
 
       const fundEl = document.getElementById('res-funding-hr');
       const costLabel = hourlyFunding > 0 ? `-$${hourlyFunding.toFixed(3)}/h pay` : `+$${Math.abs(hourlyFunding).toFixed(3)}/h earn`;
       fundEl.textContent = costLabel;
-      fundEl.className = 'mono ' + (hourlyFunding > 0.05 ? 'bear-txt' : 'bull-txt');
+      fundEl.className = 'mono ' + (hourlyFunding > equity * 0.0002 ? 'bear-txt' : 'bull-txt');
     }
   }
 

@@ -398,9 +398,11 @@
     }
 
     async _fetchScalpSnapshot(symbol, fitCharts = true) {
+      const targetSym = symbol.toUpperCase();
       try {
-        const res = await fetch(`/api/scalp/snapshot?symbol=${encodeURIComponent(symbol)}`);
+        const res = await fetch(`/api/scalp/snapshot?symbol=${encodeURIComponent(targetSym)}`);
         const data = await res.json();
+        if (this.activeSymbol !== targetSym) return;
         if (res.ok && !data.error) {
           window.PerpPulseScalpTab.loadSnapshot(data, fitCharts);
           window.PerpPulseScalpTab.onTabReveal();
@@ -412,6 +414,8 @@
 
     async switchSymbol(symbol) {
       const sym = symbol.toUpperCase();
+      this._switchSeq = (this._switchSeq || 0) + 1;
+      const reqSeq = this._switchSeq;
       this.activeSymbol = sym;
       const input = document.getElementById('symbol-search-input');
       if (input) input.value = sym;
@@ -426,6 +430,7 @@
           this._isScalpActive() ? this._fetchScalpSnapshot(sym, true) : Promise.resolve();
 
         const [{ ok, data }] = await Promise.all([snapPromise, scalpPromise]);
+        if (reqSeq !== this._switchSeq || this.activeSymbol !== sym) return;
         if (!ok || data.error) {
           this._showToast(`Symbol Error: ${data.error || 'Failed loading symbol'}`);
           return;
@@ -631,11 +636,13 @@
       );
       const bWall = ci.largest_bid_wall || d.largest_bid_wall;
       const aWall = ci.largest_ask_wall || d.largest_ask_wall;
+      const bWallUsd = Number(bWall?.usd ?? bWall?.notional_usd ?? 0);
+      const aWallUsd = Number(aWall?.usd ?? aWall?.notional_usd ?? 0);
       const wallTxt =
-        bWall && aWall
-          ? (bWall.notional_usd >= aWall.notional_usd
-              ? `Bid Wall ${fmtUsd(bWall.notional_usd)} @ ${Number(bWall.price).toFixed(prec)}`
-              : `Ask Wall ${fmtUsd(aWall.notional_usd)} @ ${Number(aWall.price).toFixed(prec)}`)
+        bWallUsd > 0 || aWallUsd > 0
+          ? (bWallUsd >= aWallUsd
+              ? `Bid Wall ${fmtUsd(bWallUsd)} @ ${Number(bWall.price).toFixed(prec)}`
+              : `Ask Wall ${fmtUsd(aWallUsd)} @ ${Number(aWall.price).toFixed(prec)}`)
           : 'Top-20 resting liquidity';
       setTxt('ci-wall-sub', wallTxt, 'sub muted');
 
@@ -685,9 +692,10 @@
       setTxt('ci-cycle-badge', cyc.cycle_badge || `${hDays} SCAN`, badgeCls, cyc.reversal_summary || '');
       setTxt('ci-90d-low', lo90);
       setTxt('ci-90d-high', hi90);
+      const gain90 = Number(cyc.gain_from_90d_low_pct || 0);
       setTxt(
         'ci-90d-pos',
-        `${hDays} Pos: ${cPos.toFixed(1)}% (+${Number(cyc.gain_from_90d_low_pct || 0).toFixed(1)}% off low)`
+        `${hDays} Pos: ${cPos.toFixed(1)}% (${gain90 >= 0 ? '+' : ''}${gain90.toFixed(1)}% off low)`
       );
       const rFill = document.getElementById('ci-90d-fill');
       const rDot = document.getElementById('ci-90d-dot');
@@ -1062,6 +1070,9 @@
       ws.onopen = () => {
         dot?.classList.remove('disconnected');
         ws.send(JSON.stringify({ action: 'set_active_tab', tab: this._backendTabFor(this.activeTab) }));
+        if (this.activeSymbol) {
+          ws.send(JSON.stringify({ action: 'switch_symbol', symbol: this.activeSymbol }));
+        }
       };
 
       ws.onmessage = (evt) => {
@@ -1105,7 +1116,7 @@
                   c90.gain_from_90d_low_pct = gain;
                   const posEl = document.getElementById('ci-90d-pos');
                   const hDays = c90.history_days ? `${Math.round(c90.history_days)}D` : '90D';
-                  if (posEl) posEl.textContent = `${hDays} Pos: ${pos.toFixed(1)}% (+${gain.toFixed(1)}% off low)`;
+                  if (posEl) posEl.textContent = `${hDays} Pos: ${pos.toFixed(1)}% (${gain >= 0 ? '+' : ''}${gain.toFixed(1)}% off low)`;
                   const rFill = document.getElementById('ci-90d-fill');
                   const rDot = document.getElementById('ci-90d-dot');
                   if (rFill) rFill.style.width = `${Math.max(2, Math.min(98, pos))}%`;
@@ -1129,7 +1140,7 @@
                 const aprEl = document.getElementById('ci-carry-apr');
                 if (aprEl) aprEl.textContent = `${apr >= 0 ? '+' : ''}${apr.toFixed(1)}% APR`;
               }
-              if (msg.data.traps) this._renderTrapPills(msg.data.traps);
+              if (msg.data.traps) this._renderTrapPills(msg.data.traps, this.snapshot.squeeze_intel);
             }
           } else if (msg.type === 'predictions_update') {
             window.PerpPulsePredictionsTab.update(msg.data);

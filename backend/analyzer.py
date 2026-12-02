@@ -256,32 +256,51 @@ def detect_rsi_divergence(
     rsi_arr: np.ndarray,
     swing_highs: List[Dict[str, Any]],
     swing_lows: List[Dict[str, Any]],
+    max_age_bars: int = 24,
 ) -> Dict[str, Any]:
-    """Detect Bullish or Bearish RSI(14) divergence on recent swing pivots."""
-    result: Dict[str, Any] = {"type": "NONE", "label": "None"}
+    """Detect the most recent Bullish or Bearish RSI(14) divergence on recent swing pivots."""
+    n = len(candles)
+    min_idx = max(0, n - max_age_bars)
+    candidates: List[Tuple[int, Dict[str, Any]]] = []
+
     if len(swing_lows) >= 2:
         p1, p2 = swing_lows[-2], swing_lows[-1]
-        r1, r2 = rsi_arr[p1["index"]], rsi_arr[p2["index"]]
-        if not np.isnan(r1) and not np.isnan(r2):
-            if p2["price"] < p1["price"] and r2 > r1 + 1.5 and r1 < 42:
-                return {
-                    "type": "BULLISH_DIV",
-                    "label": f"Bullish RSI Div ({r1:.0f}->{r2:.0f})",
-                    "time": p2["time"],
-                    "price": p2["price"],
-                }
+        if int(p2["index"]) >= min_idx:
+            r1, r2 = rsi_arr[p1["index"]], rsi_arr[p2["index"]]
+            if not np.isnan(r1) and not np.isnan(r2):
+                if p2["price"] < p1["price"] and r2 > r1 + 1.5 and r1 < 42:
+                    candidates.append(
+                        (
+                            int(p2["index"]),
+                            {
+                                "type": "BULLISH_DIV",
+                                "label": f"Bullish RSI Div ({r1:.0f}->{r2:.0f})",
+                                "time": p2["time"],
+                                "price": p2["price"],
+                            },
+                        )
+                    )
     if len(swing_highs) >= 2:
         p1, p2 = swing_highs[-2], swing_highs[-1]
-        r1, r2 = rsi_arr[p1["index"]], rsi_arr[p2["index"]]
-        if not np.isnan(r1) and not np.isnan(r2):
-            if p2["price"] > p1["price"] and r2 < r1 - 1.5 and r1 > 58:
-                return {
-                    "type": "BEARISH_DIV",
-                    "label": f"Bearish RSI Div ({r1:.0f}->{r2:.0f})",
-                    "time": p2["time"],
-                    "price": p2["price"],
-                }
-    return result
+        if int(p2["index"]) >= min_idx:
+            r1, r2 = rsi_arr[p1["index"]], rsi_arr[p2["index"]]
+            if not np.isnan(r1) and not np.isnan(r2):
+                if p2["price"] > p1["price"] and r2 < r1 - 1.5 and r1 > 58:
+                    candidates.append(
+                        (
+                            int(p2["index"]),
+                            {
+                                "type": "BEARISH_DIV",
+                                "label": f"Bearish RSI Div ({r1:.0f}->{r2:.0f})",
+                                "time": p2["time"],
+                                "price": p2["price"],
+                            },
+                        )
+                    )
+    if candidates:
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        return candidates[0][1]
+    return {"type": "NONE", "label": "None"}
 
 
 def detect_liquidity_sweeps(
@@ -384,14 +403,15 @@ def detect_bos_choch(
     candles: List[Dict[str, Any]],
     swing_highs: List[Dict[str, Any]],
     swing_lows: List[Dict[str, Any]],
+    confirm_bars: int = 2,
 ) -> Tuple[List[Dict[str, Any]], str]:
-    """Detect Break of Structure (BOS) and Change of Character (CHoCH) from candle closes."""
+    """Detect Break of Structure (BOS) and Change of Character (CHoCH) from candle closes (zero lookahead)."""
     events: List[Dict[str, Any]] = []
     if len(candles) < 10 or (not swing_highs and not swing_lows):
         return events, "RANGE"
 
-    sh_by_confirm: Dict[int, Dict[str, Any]] = {p["index"] + 2: p for p in swing_highs}
-    sl_by_confirm: Dict[int, Dict[str, Any]] = {p["index"] + 2: p for p in swing_lows}
+    sh_by_confirm: Dict[int, Dict[str, Any]] = {p["index"] + confirm_bars: p for p in swing_highs}
+    sl_by_confirm: Dict[int, Dict[str, Any]] = {p["index"] + confirm_bars: p for p in swing_lows}
 
     active_sh: Optional[Dict[str, Any]] = None
     active_sl: Optional[Dict[str, Any]] = None
@@ -1339,7 +1359,7 @@ def analyze_timeframe(
     sh, sl = detect_pivots(candles, left=3, right=3)
     atr_now = float(atr14[-1]) if not np.isnan(atr14[-1]) else float(closes[-1]) * 0.005
     sweeps = detect_liquidity_sweeps(candles, sh, sl, vol_sma20)
-    bos_events, structure_trend = detect_bos_choch(candles, sh, sl)
+    bos_events, structure_trend = detect_bos_choch(candles, sh, sl, confirm_bars=3)
     fvgs = detect_fvgs(candles, max_zones=6)
 
     if lightweight:
@@ -1512,16 +1532,20 @@ def analyze_90d_cycle_and_bottoms(
     low_90d = float(lows_90[low_idx])
     high_90d = float(highs_90[high_idx])
 
-    # Include 90-day 1D extremes if 1D covers slightly wider daily wicks
-    if k1d:
-        k1d_90 = k1d[-90:]
-        d_lo = float(min(float(c["low"]) for c in k1d_90))
-        d_hi = float(max(float(c["high"]) for c in k1d_90))
-        low_90d = min(low_90d, d_lo)
-        high_90d = max(high_90d, d_hi)
-
+    # Include 90-day 1D extremes if 1D covers slightly wider daily wicks (updating timestamps too)
     low_ts = _bar_ms(src_90d[low_idx]) or now_ms
     high_ts = _bar_ms(src_90d[high_idx]) or now_ms
+    if k1d:
+        k1d_90 = k1d[-90:]
+        d_low_bar = min(k1d_90, key=lambda c: float(c["low"]))
+        d_high_bar = max(k1d_90, key=lambda c: float(c["high"]))
+        if float(d_low_bar["low"]) < low_90d:
+            low_90d = float(d_low_bar["low"])
+            low_ts = _bar_ms(d_low_bar) or low_ts
+        if float(d_high_bar["high"]) > high_90d:
+            high_90d = float(d_high_bar["high"])
+            high_ts = _bar_ms(d_high_bar) or high_ts
+
     days_since_low = round(max(0.0, (now_ms - low_ts) / 86_400_000.0), 1)
     days_since_high = round(max(0.0, (now_ms - high_ts) / 86_400_000.0), 1)
 
@@ -2090,10 +2114,12 @@ def calculate_position_size(
     notional_usdt = qty_coins * entry_price
     margin_usdt = notional_usdt / max(lev, 1)
     actual_risk_usd = qty_coins * stop_dist
+    est_round_trip_fee_usd = notional_usdt * 0.0008  # Blended Maker/Taker round-trip estimate (0.08%)
+    total_risk_with_fees_usd = actual_risk_usd + est_round_trip_fee_usd
 
-    # Isolated liquidation approximation (accounting for ~0.50% maintenance margin + fee buffer)
-    maint_buffer_pct = 0.60
-    est_liq_dist_pct = max(0.2, (100.0 / max(lev, 1)) - maint_buffer_pct)
+    # Tiered isolated maintenance margin buffer (realistic altcoin MMR scales up with leverage)
+    mmr_pct = 0.60 if lev <= 5 else (1.25 if lev <= 10 else 2.25)
+    est_liq_dist_pct = max(0.2, ((100.0 / max(lev, 1)) - mmr_pct) / (1.0 + mmr_pct / 100.0))
     if side == "LONG":
         est_liq_price = entry_price * (1.0 - est_liq_dist_pct / 100.0)
     else:
@@ -2112,6 +2138,8 @@ def calculate_position_size(
         "valid": qty_coins > 0,
         "side": side,
         "risk_usd": round(actual_risk_usd, 2),
+        "total_risk_with_fees_usd": round(total_risk_with_fees_usd, 2),
+        "est_round_trip_fee_usd": round(est_round_trip_fee_usd, 2),
         "target_risk_usd": round(risk_usd, 2),
         "qty_coins": round(qty_coins, 8),
         "notional_usdt": round(notional_usdt, 2),
@@ -2453,14 +2481,16 @@ def generate_master_verdict(
     a_sl_guard = "Structural 15m ATR Invalidation Guard"
     for lp in long_liq_pools:
         lp_low = float(lp["band_low"])
+        if lp_low > a_entry_low:
+            continue
         if (a_sl - 0.35 * atr15) <= lp_low <= a_entry_low:
             cand_sl = lp_low - 0.14 * atr15
             if (a_entry_mid - cand_sl) <= max_stop_dist:
                 if not (macro_ceil and macro_ceil["bottom"] > a_entry_mid and (macro_ceil["bottom"] - a_entry_mid) < 2.0 * (a_entry_mid - cand_sl)):
                     a_sl = min(a_sl, cand_sl)
-                a_sl_protected = True
-                a_sl_guard = f"Protected below {lp['leverage_tag']} Long Liq ({_round_tick(lp['price'])})"
-                break
+                    a_sl_protected = True
+                    a_sl_guard = f"Protected below {lp['leverage_tag']} Long Liq ({_round_tick(lp['price'])})"
+                    break
         elif a_sl < lp_low:
             a_sl_protected = True
             a_sl_guard = f"Protected clear of {lp['leverage_tag']} Long Liq ({_round_tick(lp['price'])})"
@@ -2641,14 +2671,16 @@ def generate_master_verdict(
     b_sl_guard = "Structural 15m ATR Invalidation Guard"
     for sp in short_liq_pools:
         sp_high = float(sp["band_high"])
+        if sp_high < b_entry_high:
+            continue
         if b_entry_high <= sp_high <= (b_sl + 0.35 * atr15):
             cand_b_sl = sp_high + 0.14 * atr15
             if (cand_b_sl - b_entry_mid) <= max_b_stop:
                 if not (macro_floor and macro_floor["top"] < b_entry_mid and (b_entry_mid - macro_floor["top"]) < 2.0 * (cand_b_sl - b_entry_mid)):
                     b_sl = max(b_sl, cand_b_sl)
-                b_sl_protected = True
-                b_sl_guard = f"Protected above {sp['leverage_tag']} Short Liq ({_round_tick(sp['price'])})"
-                break
+                    b_sl_protected = True
+                    b_sl_guard = f"Protected above {sp['leverage_tag']} Short Liq ({_round_tick(sp['price'])})"
+                    break
         elif b_sl > sp_high:
             b_sl_protected = True
             b_sl_guard = f"Protected clear of {sp['leverage_tag']} Short Liq ({_round_tick(sp['price'])})"

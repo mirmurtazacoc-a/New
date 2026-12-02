@@ -209,6 +209,14 @@ def fit_l2_logistic_irls(
     reg_diag = np.full(d + 1, float(max(l2_reg, 1e-4)), dtype=np.float64)
     reg_diag[0] = 1e-6  # Do not shrink intercept toward 0
 
+    def _obj(th: np.ndarray) -> float:
+        lg = X_aug @ th
+        p_ = np.clip(_sigmoid(lg), 1e-7, 1.0 - 1e-7)
+        nll = -float(np.sum(sw * (y * np.log(p_) + (1.0 - y) * np.log(1.0 - p_))))
+        pen = 0.5 * float(np.sum(reg_diag[1:] * (th[1:] ** 2)))
+        return nll + pen
+
+    cur_loss = _obj(theta)
     for _ in range(max_iter):
         logits = X_aug @ theta
         probs = _sigmoid(logits)
@@ -220,11 +228,19 @@ def fit_l2_logistic_irls(
             step = np.linalg.solve(H, grad)
         except np.linalg.LinAlgError:
             step = np.linalg.lstsq(H, grad, rcond=None)[0]
+        # Backtracking line search to guarantee monotone descent on small datasets
+        step_scale = 1.0
         theta_new = theta - step
-        if float(np.max(np.abs(step))) < 1e-5:
+        new_loss = _obj(theta_new)
+        while new_loss > cur_loss + 1e-9 and step_scale > 0.05:
+            step_scale *= 0.5
+            theta_new = theta - step_scale * step
+            new_loss = _obj(theta_new)
+        if float(np.max(np.abs(step_scale * step))) < 1e-5:
             theta = theta_new
             break
         theta = theta_new
+        cur_loss = new_loss
 
     return theta[1:], float(theta[0])
 
@@ -513,19 +529,19 @@ class OnlineTradingModelLearner:
         sid = str(sig.get("id", ""))
         if not sid or sig.get("realized_r") is None:
             return None
-        realized_r = float(sig["realized_r"])
+        # Train strictly on net-of-fees realized R when available
+        realized_r = float(sig.get("realized_r_net") if sig.get("realized_r_net") is not None else sig["realized_r"])
         lc = sig.get("liquidity_context") if isinstance(sig.get("liquidity_context"), dict) else None
         wf = sig.get("walk_forward") if isinstance(sig.get("walk_forward"), dict) else None
-        entry_px = float(sig.get("entry_price", 0.0) or 0.0)
-        sl_px = float(sig.get("stop_loss", 0.0) or 0.0)
-        live_px = float(sig.get("fill_price") or sig.get("live_price") or entry_px)
-        risk = max(abs(entry_px - sl_px), 1e-9)
-        dist_atr = abs(live_px - entry_px) / risk
+        # Use causal entry-time entry_distance_atr (never leak post-fill fill_price or exit live_price!)
+        dist_atr = float(sig["entry_distance_atr"]) if sig.get("entry_distance_atr") is not None else None
+        counter_sc = float(sig["counter_score"]) if sig.get("counter_score") is not None else None
 
         feats = extract_causal_features(
             side=str(sig.get("side", "LONG")),
             timeframe=str(sig.get("timeframe", "15m")),
             confluence_score=float(sig["confluence_score"]) if sig.get("confluence_score") is not None else None,
+            counter_score=counter_sc,
             rr_ratio=float(sig["rr_ratio"]) if sig.get("rr_ratio") is not None else None,
             entry_distance_atr=dist_atr,
             wf_stats=wf,
@@ -809,8 +825,8 @@ class OnlineTradingModelLearner:
             brier_ci = self._bootstrap_brier_ci(best_val_probs, y_val)
 
             # 6. STRICT SAFETY PROMOTION GATE & REFIT ON RICH MODEL SAMPLES
-            # Promote linear feature weights ONLY when OOS Brier strictly beats or matches baseline (zero slack!)
-            promote_linear = bool(best_brier <= baseline_brier)
+            # Require >= 5 validation rows and non-trivial Brier improvement margin to prevent small-sample overfitting
+            promote_linear = bool(len(val_rows) >= 5 and best_brier <= (baseline_brier - 0.0015))
 
             X_all_raw = np.vstack([features_dict_to_vector(r["features"]) for r in model_samples])
             y_all = np.array([float(r["win"]) for r in model_samples], dtype=np.float64)
@@ -932,7 +948,7 @@ class OnlineTradingModelLearner:
                     continue
                 st = table.setdefault(
                     key,
-                    {"raw_n": 0.0, "eff_n": 0.0, "eff_w": 0.0, "eff_r": 0.0, "raw_wins": 0.0, "cum_r": 0.0},
+                    {"raw_n": 0.0, "eff_n": 0.0, "eff_w": 0.0, "eff_r": 0.0, "raw_wins": 0.0, "cum_r": 0.0, "last_ms": 0.0},
                 )
                 local_age = int(st["raw_n"])
                 w = (0.965 ** local_age) * (0.45 if src == "AGENT_8090" else 1.0)
@@ -942,6 +958,12 @@ class OnlineTradingModelLearner:
                 st["eff_n"] += w
                 st["eff_w"] += w * win
                 st["eff_r"] += w * r_val
+                st["last_ms"] = max(st["last_ms"], float(s.get("resolved_ms", 0) or 0))
+
+        ref_now_ms = int(time.time() * 1000)
+        max_sample_ms = max((int(s.get("resolved_ms", 0) or 0) for s in ordered_samples), default=0)
+        # Apply wall-clock quarantine expiry only on live clocks (never break historical/synthetic test timestamps)
+        live_clock_active = max_sample_ms > 0 and 0 <= (ref_now_ms - max_sample_ms) < (14 * 86_400_000)
 
         def _finalize(acc: Dict[str, Dict[str, float]], prior_n: float, prior_p: float, prior_r: float) -> Dict[str, Dict[str, Any]]:
             out: Dict[str, Dict[str, Any]] = {}
@@ -958,6 +980,7 @@ class OnlineTradingModelLearner:
                     "posterior_win_prob": round(float(post_p), 4),
                     "posterior_expected_r": round(float(post_r), 3),
                     "cumulative_r": round(float(v["cum_r"]), 2),
+                    "last_resolved_ms": int(v.get("last_ms", 0)),
                 }
             return out
 
@@ -965,9 +988,13 @@ class OnlineTradingModelLearner:
         self.archetype_posteriors = _finalize(arch_acc, prior_n=7.0, prior_p=0.54, prior_r=0.15)
         self.tf_side_posteriors = _finalize(tfs_acc, prior_n=10.0, prior_p=0.53, prior_r=0.12)
 
-        # Auto-quarantine repeat-loser symbols & archetypes (immune to global trade-count dilution)
+        # Auto-quarantine repeat-loser symbols & archetypes with 48h/72h wall-clock cooldown recovery (no permanent ban deadlock!)
+        sym_cooldown_ms = 48 * 3600 * 1000
+        arch_cooldown_ms = 72 * 3600 * 1000
         q_syms: Dict[str, str] = {}
         for sym, st in self.symbol_posteriors.items():
+            if live_clock_active and st["last_resolved_ms"] > 0 and (ref_now_ms - st["last_resolved_ms"]) >= sym_cooldown_ms:
+                continue
             if (
                 st["trades"] >= 3
                 and st["raw_win_rate_pct"] <= 38.0
@@ -980,6 +1007,8 @@ class OnlineTradingModelLearner:
         q_archs: Dict[str, str] = {}
         for arch, st in self.archetype_posteriors.items():
             if arch in ("BOT_SCALP_EXEC", "SCALP_SCRAPER_EXEC"):
+                continue
+            if live_clock_active and st["last_resolved_ms"] > 0 and (ref_now_ms - st["last_resolved_ms"]) >= arch_cooldown_ms:
                 continue
             if (
                 st["trades"] >= 5

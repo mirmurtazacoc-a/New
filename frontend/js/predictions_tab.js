@@ -207,7 +207,7 @@
                 : `${rVal >= 0 ? '+' : ''}${rVal.toFixed(2)}R`;
             const rCls = rVal > 0 ? 'bull-txt' : rVal < 0 ? 'bear-txt' : 'muted';
 
-            return `<tr data-ledger-sym="${s.symbol}" data-ledger-tab="${s.tab_target}">
+            return `<tr data-ledger-id="${s.id}" data-ledger-sym="${s.symbol}" data-ledger-tab="${s.tab_target}">
               <td class="mono"><strong>${s.symbol}</strong> <span class="muted">${s.timeframe}</span></td>
               <td><span class="side-tag ${s.side === 'LONG' ? 'bull' : 'bear'}">${s.side}</span></td>
               <td><span class="lc-pill ${s.lifecycle}">${s.lifecycle.replace('_', ' ')}</span></td>
@@ -218,10 +218,10 @@
           })
           .join('');
 
-        ledgerBody.querySelectorAll('tr[data-ledger-sym]').forEach((tr) => {
+        ledgerBody.querySelectorAll('tr[data-ledger-id]').forEach((tr) => {
           tr.addEventListener('click', () => {
-            const sym = tr.dataset.ledgerSym;
-            const sig = ledgerRows.find((x) => x.symbol === sym);
+            const sid = tr.dataset.ledgerId;
+            const sig = ledgerRows.find((x) => x.id === sid);
             if (sig && this.onOpenSetup) this.onOpenSetup(sig);
           });
         });
@@ -318,7 +318,7 @@
 
         <div class="pred-archetype-row">
           <strong class="accent-txt">${s.archetype}</strong>
-          <span class="mono">Win Prob: <strong class="bull-txt">${s.win_prob_pct}%</strong>${s.ml_calibration ? ` <span class="muted" title="Online AI v${s.ml_calibration.model_version} Calibration Shift">(${s.ml_calibration.prob_delta_pct >= 0 ? '+' : ''}${s.ml_calibration.prob_delta_pct}% AI)</span>` : ''} • E[R]: <strong>+${s.expected_r}R</strong></span>
+          <span class="mono">Win Prob: <strong class="bull-txt">${s.win_prob_pct}%</strong>${s.ml_calibration ? ` <span class="muted" title="Online AI v${s.ml_calibration.model_version} Calibration Shift">(${s.ml_calibration.prob_delta_pct >= 0 ? '+' : ''}${s.ml_calibration.prob_delta_pct}% AI)</span>` : ''} • E[R]: <strong>${Number(s.expected_r) >= 0 ? '+' : ''}${s.expected_r}R</strong></span>
         </div>
 
         <div class="pred-price-grid mono">

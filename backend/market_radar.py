@@ -103,7 +103,7 @@ def evaluate_squeeze_lifecycle(
     vol_24h = float(state.get("quote_volume_24h", 0.0) or 0.0)
     # Require minimum tradable liquidity ($5M floor even on extreme funding; prevents dead illiquid micro-caps)
     liq_floor_vol = max(5_000_000.0, min_volume_usdt * 0.25)
-    if 0.0 < vol_24h < liq_floor_vol:
+    if "quote_volume_24h" in state and vol_24h < liq_floor_vol:
         return neutral
 
     last_px = float(state.get("last_price", 0.0) or 0.0)
@@ -643,23 +643,24 @@ class MarketRadar:
                 while ring and (now_s - ring[0][0]) > 960.0:
                     ring.popleft()
                 if len(ring) >= 2:
-                    p1 = next((p for ts, p, _ in reversed(ring) if (now_s - ts) >= 50.0), ring[0][1])
-                    if p1 > 0:
+                    t1, p1, _ = next(((ts, p, v) for ts, p, v in reversed(ring) if (now_s - ts) >= 45.0), (0.0, 0.0, 0.0))
+                    if p1 > 0 and (now_s - t1) >= 40.0:
                         st["change_1m_pct"] = round(((px - p1) / p1) * 100.0, 3)
-                    t5, p5, v5 = next(((ts, p, v) for ts, p, v in reversed(ring) if (now_s - ts) >= 270.0), ring[0])
-                    if p5 > 0:
+                    t5, p5, v5 = next(((ts, p, v) for ts, p, v in reversed(ring) if (now_s - ts) >= 270.0), (0.0, 0.0, 0.0))
+                    dt5 = now_s - t5 if t5 > 0 else 0.0
+                    if p5 > 0 and dt5 >= 180.0:
                         st["change_5m_pct"] = round(((px - p5) / p5) * 100.0, 3)
-                    dt5 = max(30.0, now_s - t5)
-                    if qvol_now > v5 > 0 and dt5 >= 45.0:
+                    # Rolling 24h volume delta + expected 24h-ago slice baseline (decays cleanly back to 1.0x!)
+                    if qvol_now > 0 and v5 > 0 and dt5 >= 60.0:
                         expected_slice = qvol_now * (dt5 / 86400.0)
                         if expected_slice > 0:
-                            pace = (qvol_now - v5) / expected_slice
+                            est_actual_slice = max(0.0, (qvol_now - v5) + expected_slice)
+                            pace = est_actual_slice / expected_slice
                             st["vol_pace_5m_mult"] = round(float(min(12.0, max(1.0, pace))), 2)
-                    # Only overwrite change_15m_pct from ring if Tier-2 15m kline buffer hasn't populated it
-                    if sym not in self.kline_15m_buffers:
-                        p15 = ring[0][1]
-                        if p15 > 0:
-                            st["change_15m_pct"] = round(((px - p15) / p15) * 100.0, 3)
+                    # Rolling 15m return once ring has >= 8m of history (no :00/:15/:30/:45 reset cliff)
+                    t15, p15, _ = ring[0]
+                    if p15 > 0 and (now_s - t15) >= 480.0:
+                        st["change_15m_pct"] = round(((px - p15) / p15) * 100.0, 3)
 
             st["updated_ts"] = now_s
             self._refresh_symbol_liq_and_tags(sym, now_sec=now_s, now_ms=now_ms)
@@ -832,10 +833,7 @@ class MarketRadar:
                 any(t in s.get("anomalies", []) for t in ("SHORT_SQUEEZE", "LONG_SQUEEZE", "LIQ_CASCADE"))
                 or int(s.get("squeeze_intel", {}).get("score", 0)) >= 68
             )
-            and (
-                float(s.get("quote_volume_24h", 0.0) or 0.0) >= max(5_000_000.0, self.min_volume_usdt * 0.25)
-                or float(s.get("quote_volume_24h", 0.0) or 0.0) == 0.0
-            )
+            and float(s.get("quote_volume_24h", 0.0) or 0.0) >= max(5_000_000.0, self.min_volume_usdt * 0.25)
         ]
         squeeze_candidates.sort(
             key=lambda s: (

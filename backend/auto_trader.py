@@ -125,8 +125,11 @@ def size_micro_account_trade(
     qty = steps * step_size
     if qty < min_qty or qty * entry_price < min_notional * 1.02:
         qty = math.ceil(max(min_qty, (min_notional * 1.05) / entry_price) / step_size) * step_size
+        max_tolerable_risk = equity_usdt * (max(risk_pct * 1.85, 3.8) / 100.0)
         if qty * entry_price > max_notional:
             return {"eligible": False, "reason": f"Lot rounding exceeded {lev}x notional cap on {symbol}."}
+        if qty * loss_per_coin > max_tolerable_risk:
+            return {"eligible": False, "reason": f"Lot rounding exceeded ${max_tolerable_risk:.2f} risk cap on {symbol}."}
 
     notional_usd = qty * entry_price
     margin_usd = notional_usd / float(lev)
@@ -310,13 +313,9 @@ class BinanceSignedExecutor:
         old_sl_order_id: Optional[int],
         new_sl_str: str,
     ) -> Dict[str, Any]:
-        if old_sl_order_id:
-            try:
-                await self._signed_request("DELETE", "/fapi/v1/order", {"symbol": symbol, "orderId": old_sl_order_id})
-            except Exception:
-                pass
+        # Place replacement STOP_MARKET FIRST so live position is never left naked if placement fails
         exit_side = "SELL" if side == "LONG" else "BUY"
-        return await self._signed_request(
+        new_ord = await self._signed_request(
             "POST",
             "/fapi/v1/order",
             {
@@ -328,6 +327,12 @@ class BinanceSignedExecutor:
                 "workingType": "MARK_PRICE",
             },
         )
+        if old_sl_order_id:
+            try:
+                await self._signed_request("DELETE", "/fapi/v1/order", {"symbol": symbol, "orderId": old_sl_order_id})
+            except Exception:
+                pass
+        return new_ord
 
     async def query_order(self, symbol: str, order_id: int) -> Dict[str, Any]:
         return await self._signed_request("GET", "/fapi/v1/order", {"symbol": symbol, "orderId": order_id})
@@ -491,7 +496,9 @@ class MicroAutoScalpBot:
                 "equity_curve": self.equity_curve[-200:],
                 "decision_log": self.decision_log[:60],
             }
-            AUTOBOT_STATE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            tmp_file = AUTOBOT_STATE_FILE.with_suffix(".json.tmp")
+            tmp_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            tmp_file.replace(AUTOBOT_STATE_FILE)
         except Exception as exc:
             logger.debug("AutoBot state save failed: %s", exc)
 
@@ -524,6 +531,8 @@ class MicroAutoScalpBot:
             self.live_equity = await self.executor.fetch_usdt_balance()
             if self.live_equity < 5.0:
                 raise ValueError(f"Binance USDT Futures available balance (${self.live_equity:.2f}) is below $5.00.")
+            if not hasattr(self, "live_starting_equity") or self.live_starting_equity <= 0:
+                self.live_starting_equity = self.live_equity
 
         self.is_running = bool(enabled)
         slots = int(self.settings.get("max_concurrent_slots", 5))
@@ -616,17 +625,18 @@ class MicroAutoScalpBot:
         """Emergency Kill Switch: halts bot and immediately closes ALL open Paper or Live slots."""
         self.is_running = False
         self.halt_reason = "EMERGENCY KILL SWITCH ACTIVATED"
-        for sym, ot in list(self.open_trades.items()):
-            if ot.get("mode") == "LIVE":
-                await self.executor.cancel_all_and_flatten(sym)
-                self.open_trades.pop(sym, None)
-                self._log("DANGER", f"KILL SWITCH: Flattened live {sym} slot.")
-            else:
-                px = self._get_live_price(sym) or float(ot.get("live_price") or ot["entry_price"])
-                self._close_paper_trade(sym, px, reason="KILL_SWITCH_FLATTEN", is_taker_exit=True)
-        if not self.decision_log or "KILL SWITCH" not in self.decision_log[0]["message"]:
-            self._log("DANGER", "KILL SWITCH: Bot halted immediately.")
-        self._save_state()
+        async with self._hunt_lock:
+            for sym, ot in list(self.open_trades.items()):
+                if ot.get("mode") == "LIVE":
+                    await self.executor.cancel_all_and_flatten(sym)
+                    self.open_trades.pop(sym, None)
+                    self._log("DANGER", f"KILL SWITCH: Flattened live {sym} slot.")
+                else:
+                    px = self._get_live_price(sym) or float(ot.get("live_price") or ot["entry_price"])
+                    self._close_paper_trade(sym, px, reason="KILL_SWITCH_FLATTEN", is_taker_exit=True)
+            if not self.decision_log or "KILL SWITCH" not in self.decision_log[0]["message"]:
+                self._log("DANGER", "KILL SWITCH: Bot halted immediately.")
+            self._save_state()
         await self._emit_state()
         return self.get_status_payload()
 
@@ -979,6 +989,8 @@ class MicroAutoScalpBot:
             if not sized["eligible"]:
                 continue
 
+            if not self.is_running:
+                break
             sig_with_tp1 = dict(sig)
             sig_with_tp1["tp1"] = float(format_step(new_tp1, tick, sized["price_precision"], round_down=(sized["side"] != "LONG")))
             await self._open_position_order(sig_with_tp1, sized, bid, ask, slot_usd)
@@ -1212,6 +1224,7 @@ class MicroAutoScalpBot:
                     self.equity_curve.append({"time": int(time.time()), "value": self.paper_equity})
                     ot["qty"] = rem_qty
                     ot["notional_usd"] = round(rem_qty * live_px, 2)
+                    ot["margin_usd"] = round(float(ot.get("margin_usd", 0.0)) * (rem_qty / max(qty, 1e-12)), 2)
                     ot["tp1_banked"] = True
                     ot["tp1_realized_pnl_usd"] = round(float(ot.get("tp1_realized_pnl_usd", 0.0)) + net_part, 4)
                     p_prec = ot["price_precision"]
@@ -1300,12 +1313,12 @@ class MicroAutoScalpBot:
                 avg_px = float(ord_info.get("avgPrice", ot["entry_price"]) or ot["entry_price"])
                 ot["fill_price"] = avg_px
                 ot["filled_ms"] = now_ms
-                ot["status"] = "IN_POSITION"
                 sl_str = format_step(ot["stop_loss"], tick, p_prec, round_down=(side == "LONG"))
                 tp_str = format_step(ot["take_profit"], tick, p_prec, round_down=(side != "LONG"))
                 sl_ord, tp_ord = await self.executor.place_protective_brackets(sym, side, sl_str, tp_str)
                 ot["sl_order_id"] = sl_ord.get("orderId")
                 ot["tp_order_id"] = tp_ord.get("orderId")
+                ot["status"] = "IN_POSITION"
                 self._log("FILL", f"[LIVE] {sym} FILLED @ {avg_px}! Server SL ({sl_str}) & TP ({tp_str}) placed.")
             elif st_str in ("CANCELED", "EXPIRED", "REJECTED") or now_ms > int(ot["expires_ms"]):
                 await self.executor.cancel_all_and_flatten(sym)
@@ -1315,10 +1328,16 @@ class MicroAutoScalpBot:
         pos_amt = await self.executor.query_position_amt(sym)
         if abs(pos_amt) == 0:
             await self.executor.cancel_all_and_flatten(sym)
-            new_bal = await self.executor.fetch_usdt_balance()
-            pnl = round(new_bal - self.live_equity, 4)
-            self.live_equity = new_bal
-            self._record_closed_trade(ot, live_px, pnl, 0.0, "SERVER_BRACKET_EXIT")
+            # Compute position-level PnL directly (immune to other concurrent open slots locking free margin!)
+            fill_live = float(ot.get("fill_price") or ot["entry_price"])
+            qty_live = float(ot.get("qty", 0.0) or 0.0)
+            gross_live = qty_live * ((live_px - fill_live) if side == "LONG" else (fill_live - live_px))
+            est_fee_live = qty_live * (fill_live + live_px) * (float(ot.get("taker_fee_pct", 0.05)) / 100.0)
+            pnl = round(gross_live - est_fee_live, 4)
+            avail_bal = await self.executor.fetch_usdt_balance()
+            other_margin = sum(float(x.get("margin_usd", 0.0)) for k, x in self.open_trades.items() if k != sym and x.get("mode") == "LIVE")
+            self.live_equity = round(avail_bal + other_margin, 4)
+            self._record_closed_trade(ot, live_px, pnl, round(est_fee_live, 4), "SERVER_BRACKET_EXIT")
             self.open_trades.pop(sym, None)
             return
 
@@ -1418,10 +1437,17 @@ class MicroAutoScalpBot:
 
     def get_status_payload(self) -> Dict[str, Any]:
         eq = self.current_equity()
-        base = max(self.starting_equity, 10.0)
+        base = max(getattr(self, "live_starting_equity", self.starting_equity) if self.mode == "LIVE" else self.starting_equity, 10.0)
         mode_trades = [t for t in self.trade_history if t.get("mode") == self.mode]
-        wins = sum(1 for t in mode_trades if float(t.get("net_pnl_usd", 0.0)) > 0)
-        losses = sum(1 for t in mode_trades if float(t.get("net_pnl_usd", 0.0)) < 0)
+        # Aggregate TP1 partial legs with their parent trade ID so win_rate_pct never double-counts 1 trade as 2 wins!
+        grouped_pnl: Dict[str, float] = {}
+        for t in mode_trades:
+            tid = str(t.get("id", ""))
+            base_tid = tid[:-4] if tid.endswith("_TP1") else tid
+            grouped_pnl[base_tid] = grouped_pnl.get(base_tid, 0.0) + float(t.get("net_pnl_usd", 0.0))
+        wins = sum(1 for v in grouped_pnl.values() if v > 0)
+        losses = sum(1 for v in grouped_pnl.values() if v < 0)
+        total_closed = len(grouped_pnl)
         total_fees = round(sum(float(t.get("fees_usd", 0.0)) for t in mode_trades), 4)
         realized_pnl = round(eq - self.starting_equity, 4) if self.mode == "PAPER" else round(sum(float(t.get("net_pnl_usd", 0.0)) for t in mode_trades), 4)
         open_list = sorted(self.open_trades.values(), key=lambda x: int(x.get("opened_ms", 0)), reverse=True)
@@ -1450,7 +1476,7 @@ class MicroAutoScalpBot:
             "today_pnl_usd": self.today_realized_pnl_usd(),
             "wins": wins,
             "losses": losses,
-            "win_rate_pct": round((wins / len(mode_trades)) * 100.0, 1) if mode_trades else None,
+            "win_rate_pct": round((wins / total_closed) * 100.0, 1) if total_closed else None,
             "total_fees_usd": total_fees,
             "eligible_micro_pairs": eligible_pairs,
             "active_slots_count": len(open_list),

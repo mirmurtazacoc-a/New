@@ -210,7 +210,9 @@ def walk_forward_backtest(
             trade_r = (0.5 * 1.45 + 0.5 * max(0.0, raw_r)) if tp1_hit else max(-1.0, min(1.8, raw_r))
             cooldown_until = t + 6
 
-        outcomes_r.append(trade_r)
+        # Deduct realistic Binance USD-M round-trip fee drag (0.075% maker/taker blend) in R-multiples
+        fee_r = min(0.45, (entry * 0.00075) / max(risk, 1e-12))
+        outcomes_r.append(trade_r - fee_r)
 
     total = len(outcomes_r)
     if total == 0:
@@ -218,10 +220,10 @@ def walk_forward_backtest(
             "sample_trades": 0,
             "wins": 0,
             "losses": 0,
-            "win_rate_pct": 54.0,
-            "avg_r": 0.25,
-            "profit_factor": 1.35,
-            "posterior_win_prob": 0.54,
+            "win_rate_pct": 50.0,
+            "avg_r": 0.0,
+            "profit_factor": 1.0,
+            "posterior_win_prob": 0.50,
         }
 
     wins = sum(1 for r in outcomes_r if r > 0.15)
@@ -231,8 +233,8 @@ def walk_forward_backtest(
     pf = gross_win / max(gross_loss, 0.4)
     avg_r = sum(outcomes_r) / float(total)
 
-    # Beta-Binomial Bayesian posterior shrinkage (prior alpha=5.5, beta=4.5 => 55% prior mean)
-    posterior_p = (5.5 + wins) / (10.0 + total)
+    # Neutral Beta-Binomial Bayesian posterior shrinkage (prior alpha=5.0, beta=5.0 => 50% neutral prior)
+    posterior_p = (5.0 + wins) / (10.0 + total)
     raw_wr = (wins / float(total)) * 100.0
 
     return {
@@ -334,9 +336,9 @@ def calibrate_setup_prediction(
 
     heuristic_win_prob_pct = round(blended_prob * 100.0, 1)
 
-    # Expected R capped at realistic 3.5R ceiling so distant 1D shelves don't inflate EV
+    # Expected R capped at realistic 3.5R ceiling, accounting for 50% TP1 scale (~57% of TP2)
     capped_rr = min(rr_ratio, 3.5)
-    effective_win_r = 0.5 * min(1.5, capped_rr * 0.65) + 0.5 * capped_rr
+    effective_win_r = 0.5 * min(1.45, capped_rr * 0.57) + 0.5 * capped_rr
     heuristic_expected_r = round(blended_prob * effective_win_r - (1.0 - blended_prob) * 1.0, 2)
 
     win_prob_pct = heuristic_win_prob_pct
@@ -385,6 +387,7 @@ def calibrate_setup_prediction(
     return {
         "win_prob_pct": win_prob_pct,
         "heuristic_win_prob_pct": heuristic_win_prob_pct,
+        "heuristic_expected_r": heuristic_expected_r,
         "expected_r": expected_r,
         "grade": grade,
         "execution_mode": execution_mode,
@@ -945,16 +948,18 @@ class MarketSignalPredictor:
         }
 
         eff_rr = round(abs(tp2_px - entry_px) / max(abs(entry_px - sl_px), 1e-9), 2)
-        # Final Online Self-Learning Calibration with live OBI & exact Archetype
+        sel_conf = float(long_sc if side == "LONG" else short_sc)
+        sel_counter = float(short_sc if side == "LONG" else long_sc)
+        # Single clean Online Self-Learning Calibration using true heuristic baseline (no double-counting!)
         ml_cal = self.learner.score_setup(
             symbol=symbol,
             side=side,
             timeframe=timeframe,
             heuristic_prob=float(pred.get("heuristic_win_prob_pct", win_prob)) / 100.0,
-            heuristic_expected_r=float(pred.get("expected_r", 0.45)),
+            heuristic_expected_r=float(pred.get("heuristic_expected_r", pred.get("expected_r", 0.45))),
             archetype=archetype,
-            confluence_score=float(long_sc if side == "LONG" else short_sc),
-            counter_score=float(short_sc if side == "LONG" else long_sc),
+            confluence_score=sel_conf,
+            counter_score=sel_counter,
             rr_ratio=eff_rr,
             entry_distance_atr=dist_atr,
             wf_stats=pred.get("walk_forward", {}),
@@ -968,7 +973,11 @@ class MarketSignalPredictor:
         win_prob = float(ml_cal["calibrated_win_prob_pct"])
         exp_r = float(ml_cal["calibrated_expected_r"])
         wf_st = pred.get("walk_forward", {})
-        neg_wf = int(wf_st.get("sample_trades", 0) or 0) >= 6 and float(wf_st.get("profit_factor", 1.2) or 1.2) < 0.95
+        wf_n_15 = int(wf_st.get("sample_trades", 0) or 0)
+        wf_pf_15 = float(wf_st.get("profit_factor", 1.2) or 1.2)
+        wf_90_n = int((wf_90d_15 or {}).get("sample_trades", 0) or 0)
+        wf_90_pf = float((wf_90d_15 or {}).get("profit_factor", 1.2) or 1.2)
+        neg_wf = (wf_n_15 >= 6 and wf_pf_15 < 0.95) or (wf_90_n >= 12 and wf_90_pf < 0.92 and wf_pf_15 < 1.05)
         if neg_wf:
             return
         if win_prob >= 71.5 and eff_rr >= 2.05 and exp_r >= 0.65:
@@ -993,7 +1002,9 @@ class MarketSignalPredictor:
             "heuristic_win_prob_pct": float(pred.get("heuristic_win_prob_pct", win_prob)),
             "expected_r": exp_r,
             "ml_calibration": ml_cal,
-            "confluence_score": int(verdict_pkg.get("confluence_score", 65)),
+            "confluence_score": int(sel_conf),
+            "counter_score": int(sel_counter),
+            "entry_distance_atr": round(dist_atr, 3),
             "walk_forward": pred.get("walk_forward", {}),
             "walk_forward_90d": wf_90d_15,
             "capital_context": capital_context,
@@ -1012,7 +1023,7 @@ class MarketSignalPredictor:
             "price_precision": price_precision,
             "created_ms": existing["created_ms"] if existing else now_ms,
             "updated_ms": now_ms,
-            "expires_ms": now_ms + (90 * 60 * 1000 if timeframe == "15m" else 35 * 60 * 1000),
+            "expires_ms": existing["expires_ms"] if (existing and existing.get("expires_ms")) else (now_ms + (90 * 60 * 1000 if timeframe == "15m" else 35 * 60 * 1000)),
             "lifecycle": lifecycle,
             "live_price": live_price,
             "fill_price": None,
@@ -1145,17 +1156,6 @@ class MarketSignalPredictor:
         if archetype_5m == "TREND FVG RETEST" and float(wf.get("posterior_win_prob", 0.54)) < 0.64:
             return
 
-        # Dedicated 5m Scalp Quota (max 10 open 5m scalps; never evicts 15m swings)
-        open_5m = [
-            s for s in self.signals.values()
-            if s.get("timeframe") == "5m" and s["lifecycle"] in ("ENTER_NOW", "ARMED", "IN_TRADE", "TP1_LOCKED")
-        ]
-        if not existing and len(open_5m) >= 10:
-            armed_5m = [s for s in open_5m if s["lifecycle"] in ("ENTER_NOW", "ARMED")]
-            if not armed_5m:
-                return
-            weakest_5m = min(armed_5m, key=lambda x: float(x.get("win_prob_pct", 0.0)))
-            self.signals.pop(weakest_5m["id"], None)
         liquidity_context = {
             "short_liq_above": play_liq.get("short_liq_above") or liq_ov.get("short_liq_magnet"),
             "long_liq_below": play_liq.get("long_liq_below") or liq_ov.get("long_liq_magnet"),
@@ -1189,9 +1189,11 @@ class MarketSignalPredictor:
             "wf_90d_samples": (wf_90d_5m or {}).get("sample_trades"),
         }
 
+        sel_5m_conf = long_sc if side == "LONG" else short_sc
+        sel_5m_counter = short_sc if side == "LONG" else long_sc
         pred = calibrate_setup_prediction(
-            confluence_score=max(long_sc, short_sc),
-            counter_score=min(long_sc, short_sc),
+            confluence_score=sel_5m_conf,
+            counter_score=sel_5m_counter,
             rr_ratio=float(play.get("net_rr", play.get("gross_rr", 1.8))),
             entry_distance_atr=dist_atr,
             atr_pct=float(s5.get("atr_pct", 0.5)),
@@ -1212,6 +1214,20 @@ class MarketSignalPredictor:
         if pred["grade"] not in ("A+", "A"):
             return
 
+        # Dedicated 5m Scalp Quota (evict weakest ONLY after new candidate proves A/A+ and strictly higher win_prob!)
+        open_5m = [
+            s for s in self.signals.values()
+            if s.get("timeframe") == "5m" and s["lifecycle"] in ("ENTER_NOW", "ARMED", "IN_TRADE", "TP1_LOCKED")
+        ]
+        if not existing and len(open_5m) >= 10:
+            armed_5m = [s for s in open_5m if s["lifecycle"] in ("ENTER_NOW", "ARMED")]
+            if not armed_5m:
+                return
+            weakest_5m = min(armed_5m, key=lambda x: float(x.get("win_prob_pct", 0.0)))
+            if float(pred["win_prob_pct"]) <= float(weakest_5m.get("win_prob_pct", 0.0)) + 1.5:
+                return
+            self.signals.pop(weakest_5m["id"], None)
+
         now_ms = int(time.time() * 1000)
         sig_id = existing["id"] if existing else f"{symbol}_5m_{side}_{now_ms // 1000}"
         band_half = 0.15 * atr
@@ -1230,7 +1246,9 @@ class MarketSignalPredictor:
             "heuristic_win_prob_pct": pred.get("heuristic_win_prob_pct", pred["win_prob_pct"]),
             "expected_r": pred["expected_r"],
             "ml_calibration": pred.get("ml_calibration"),
-            "confluence_score": int(verdict5.get("confluence_score", 68)),
+            "confluence_score": int(sel_5m_conf),
+            "counter_score": int(sel_5m_counter),
+            "entry_distance_atr": round(dist_atr, 3),
             "walk_forward": wf,
             "walk_forward_90d": wf_90d_5m,
             "capital_context": capital_context_5m,
@@ -1249,7 +1267,7 @@ class MarketSignalPredictor:
             "price_precision": price_precision,
             "created_ms": existing["created_ms"] if existing else now_ms,
             "updated_ms": now_ms,
-            "expires_ms": now_ms + 35 * 60 * 1000,
+            "expires_ms": existing["expires_ms"] if (existing and existing.get("expires_ms")) else (now_ms + 35 * 60 * 1000),
             "lifecycle": lifecycle,
             "live_price": live_price,
             "fill_price": None,
@@ -1307,7 +1325,8 @@ class MarketSignalPredictor:
                     sig["lifecycle"] = "MISSED_RUN"
                     sig["resolved_ms"] = now_ms
                     return
-                if ez[0] <= live_px <= ez[1] * 1.0015:
+                # Limit buy fills at or below entry zone ceiling (as long as above SL)
+                if sl < live_px <= ez[1] * 1.0015:
                     sig["lifecycle"] = "IN_TRADE"
                     sig["fill_price"] = live_px
                     sig["filled_ms"] = now_ms
@@ -1320,7 +1339,8 @@ class MarketSignalPredictor:
                     sig["lifecycle"] = "MISSED_RUN"
                     sig["resolved_ms"] = now_ms
                     return
-                if ez[0] * 0.9985 <= live_px <= ez[1]:
+                # Limit sell fills at or above entry zone floor (as long as below SL)
+                if ez[0] * 0.9985 <= live_px < sl:
                     sig["lifecycle"] = "IN_TRADE"
                     sig["fill_price"] = live_px
                     sig["filled_ms"] = now_ms
@@ -1335,6 +1355,7 @@ class MarketSignalPredictor:
         eff_risk = max(abs(fill - sl), 1e-12)
         tp1_r = abs(tp1 - fill) / eff_risk
         tp2_r = abs(tp2 - fill) / eff_risk
+        fee_r = round(min(0.45, (fill * 0.00075) / eff_risk), 3)
 
         if side == "LONG":
             cur_r = (live_px - fill) / eff_risk
@@ -1343,22 +1364,33 @@ class MarketSignalPredictor:
                 if live_px <= sl:
                     sig["lifecycle"] = "STOPPED"
                     sig["realized_r"] = -1.0
+                    sig["realized_r_net"] = round(-1.0 - fee_r, 2)
+                    sig["fee_r"] = fee_r
                     sig["resolved_ms"] = now_ms
                 elif live_px >= tp2:
+                    gross_r = round(0.5 * tp1_r + 0.5 * tp2_r, 2)
                     sig["lifecycle"] = "TP2_WON"
-                    sig["realized_r"] = round(0.5 * tp1_r + 0.5 * tp2_r, 2)
+                    sig["realized_r"] = gross_r
+                    sig["realized_r_net"] = round(gross_r - fee_r, 2)
+                    sig["fee_r"] = fee_r
                     sig["resolved_ms"] = now_ms
                 elif live_px >= tp1:
                     sig["lifecycle"] = "TP1_LOCKED"
                     sig["active_stop_loss"] = fill  # Move runner SL to Breakeven!
             elif lc == "TP1_LOCKED":
                 if live_px >= tp2:
+                    gross_r = round(0.5 * tp1_r + 0.5 * tp2_r, 2)
                     sig["lifecycle"] = "TP2_WON"
-                    sig["realized_r"] = round(0.5 * tp1_r + 0.5 * tp2_r, 2)
+                    sig["realized_r"] = gross_r
+                    sig["realized_r_net"] = round(gross_r - fee_r, 2)
+                    sig["fee_r"] = fee_r
                     sig["resolved_ms"] = now_ms
                 elif live_px <= fill:
+                    gross_r = round(0.5 * tp1_r, 2)
                     sig["lifecycle"] = "TP1_BE_WIN"
-                    sig["realized_r"] = round(0.5 * tp1_r, 2)
+                    sig["realized_r"] = gross_r
+                    sig["realized_r_net"] = round(gross_r - fee_r, 2)
+                    sig["fee_r"] = fee_r
                     sig["resolved_ms"] = now_ms
         else:
             cur_r = (fill - live_px) / eff_risk
@@ -1367,23 +1399,45 @@ class MarketSignalPredictor:
                 if live_px >= sl:
                     sig["lifecycle"] = "STOPPED"
                     sig["realized_r"] = -1.0
+                    sig["realized_r_net"] = round(-1.0 - fee_r, 2)
+                    sig["fee_r"] = fee_r
                     sig["resolved_ms"] = now_ms
                 elif live_px <= tp2:
+                    gross_r = round(0.5 * tp1_r + 0.5 * tp2_r, 2)
                     sig["lifecycle"] = "TP2_WON"
-                    sig["realized_r"] = round(0.5 * tp1_r + 0.5 * tp2_r, 2)
+                    sig["realized_r"] = gross_r
+                    sig["realized_r_net"] = round(gross_r - fee_r, 2)
+                    sig["fee_r"] = fee_r
                     sig["resolved_ms"] = now_ms
                 elif live_px <= tp1:
                     sig["lifecycle"] = "TP1_LOCKED"
                     sig["active_stop_loss"] = fill
             elif lc == "TP1_LOCKED":
                 if live_px <= tp2:
+                    gross_r = round(0.5 * tp1_r + 0.5 * tp2_r, 2)
                     sig["lifecycle"] = "TP2_WON"
-                    sig["realized_r"] = round(0.5 * tp1_r + 0.5 * tp2_r, 2)
+                    sig["realized_r"] = gross_r
+                    sig["realized_r_net"] = round(gross_r - fee_r, 2)
+                    sig["fee_r"] = fee_r
                     sig["resolved_ms"] = now_ms
                 elif live_px >= fill:
+                    gross_r = round(0.5 * tp1_r, 2)
                     sig["lifecycle"] = "TP1_BE_WIN"
-                    sig["realized_r"] = round(0.5 * tp1_r, 2)
+                    sig["realized_r"] = gross_r
+                    sig["realized_r_net"] = round(gross_r - fee_r, 2)
+                    sig["fee_r"] = fee_r
                     sig["resolved_ms"] = now_ms
+
+        # Active trade time-stop so flat filled setups don't lock slots forever (6h for 15m, 2h for 5m)
+        if sig["lifecycle"] == "IN_TRADE" and sig.get("filled_ms"):
+            max_hold_ms = (6 * 3600 * 1000) if sig.get("timeframe") == "15m" else (2 * 3600 * 1000)
+            if (now_ms - int(sig["filled_ms"])) >= max_hold_ms:
+                cur_r_val = float(sig.get("unrealized_r", 0.0))
+                sig["lifecycle"] = "TP1_BE_WIN" if cur_r_val > 0.2 else "STOPPED"
+                sig["realized_r"] = round(max(-1.0, min(1.5, cur_r_val)), 2)
+                sig["realized_r_net"] = round(sig["realized_r"] - fee_r, 2)
+                sig["fee_r"] = fee_r
+                sig["resolved_ms"] = now_ms
 
         # Continuous Self-Learning Hook: immediately ingest any newly resolved trade & recalibrate model!
         if sig["lifecycle"] in ("TP2_WON", "TP1_BE_WIN", "STOPPED") and lc not in ("TP2_WON", "TP1_BE_WIN", "STOPPED"):

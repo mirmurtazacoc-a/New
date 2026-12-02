@@ -50,7 +50,7 @@ def evaluate_directional_mover(
 
     vol24 = float(st.get("quote_volume_24h", 0.0) or 0.0)
     px = float(st.get("last_price", 0.0) or 0.0)
-    if px <= 0 or (0.0 < vol24 < min_vol_usdt):
+    if px <= 0 or ("quote_volume_24h" in st and vol24 < min_vol_usdt):
         return neutral
 
     hi24 = float(st.get("high_24h", 0.0) or 0.0)
@@ -88,7 +88,7 @@ def evaluate_directional_mover(
     taker_buy_pct = float(mc.get("taker_buy_pct", 50.0) or 50.0)
     impulse_buy_pct = float(mc.get("impulse_taker_buy_pct", taker_buy_pct) or taker_buy_pct)
     eff_buy_pct = max(taker_buy_pct, impulse_buy_pct) if chg5m_up > 0.4 else taker_buy_pct
-    eff_sell_pct = max(100.0 - taker_buy_pct, 100.0 - float(mc.get("impulse_taker_sell_low_pct", taker_buy_pct)))
+    eff_sell_pct = max(100.0 - taker_buy_pct, 100.0 - float(mc.get("impulse_taker_sell_low_pct", taker_buy_pct))) if chg5m_dn < -0.4 else (100.0 - taker_buy_pct)
 
     comp_ratio = float(mc.get("compression_ratio", 1.0) or 1.0)
     brk_up_5m = bool(mc.get("breakout_up_12", False))
@@ -418,25 +418,21 @@ class MarketDirectionalMoverEngine:
         atr_val = float(atr14[-1]) if not np.isnan(atr14[-1]) and atr14[-1] > 0 else float(closes[-1]) * 0.004
         rsi_val = 50.0 if np.isnan(rsi14[-1]) else float(rsi14[-1])
 
-        # Exact kline 5m & 15m returns (immune to WebSocket startup warm-up and 1-bar pause after breakout!)
+        # Exact kline 5m & 15m returns (strictly 5m single-bar impulse, never conflated with 10m!)
         k_chg_5m_cur = ((closes[-1] - opens[-1]) / max(opens[-1], 1e-12)) * 100.0
         k_chg_5m_prev = ((closes[-2] - opens[-2]) / max(opens[-2], 1e-12)) * 100.0
-        k_chg_10m = ((closes[-1] - opens[-2]) / max(opens[-2], 1e-12)) * 100.0
         k_chg_15m = ((closes[-1] - closes[-4]) / max(closes[-4], 1e-12)) * 100.0
-        if abs(k_chg_5m_prev) > abs(k_chg_5m_cur):
-            k_chg_5m_impulse = k_chg_5m_prev if abs(k_chg_5m_prev) >= abs(k_chg_10m) else k_chg_10m
-        else:
-            k_chg_5m_impulse = k_chg_5m_cur
-
-        # Last 3 bars Taker Buy Dominance % + Peak Impulse Candle Taker Buy %
-        tot_q3 = float(np.sum(qvols[-3:]))
-        tb_pct = (float(np.sum(tb_qvols[-3:])) / tot_q3 * 100.0) if tot_q3 > 0 else 50.0
-        bar_tb_pcts = [
-            (float(tb_qvols[k]) / max(float(qvols[k]), 1e-9) * 100.0) if qvols[k] > 0 else 50.0
-            for k in (-3, -2, -1)
-        ]
+        k_chg_5m_impulse = k_chg_5m_prev if abs(k_chg_5m_prev) > abs(k_chg_5m_cur) else k_chg_5m_cur
 
         base_q = float(np.mean(qvols[-18:-2])) if len(qvols) >= 18 else max(float(np.mean(qvols)), 1.0)
+        # Exclude immature live unclosed 5m candle (<20% avg volume) from single-bar taker dominance to prevent 0%/100% 1-trade spikes
+        tot_q3 = float(np.sum(qvols[-3:]))
+        tb_pct = (float(np.sum(tb_qvols[-3:])) / tot_q3 * 100.0) if tot_q3 > 0 else 50.0
+        valid_tb_idx = [-3, -2] + ([-1] if float(qvols[-1]) >= 0.20 * base_q else [])
+        bar_tb_pcts = [
+            (float(tb_qvols[k]) / max(float(qvols[k]), 1e-9) * 100.0) if qvols[k] > 0 else 50.0
+            for k in valid_tb_idx
+        ]
         rvol_5m = max(float(qvols[-1]), float(qvols[-2])) / max(base_q, 1e-9)
 
         recent_rng = float(np.max(highs[-6:-1]) - np.min(lows[-6:-1]))
@@ -580,7 +576,7 @@ class MarketDirectionalMoverEngine:
                 timeframe="5m",
                 heuristic_prob=min(0.84, 0.42 + verdict["score"] * 0.0042),
                 heuristic_expected_r=round(0.25 + (verdict["score"] - 60) * 0.022, 2),
-                archetype="🚀 SHORT SQUEEZE FIRING" if is_long else "🩸 LONG FLUSH SQUEEZE",
+                archetype=str(verdict.get("setup_type", "BREAKOUT_IGNITION_LONG" if is_long else "BREAKDOWN_IGNITION_SHORT")),
                 confluence_score=float(verdict["score"]),
                 rr_ratio=2.35,
             )

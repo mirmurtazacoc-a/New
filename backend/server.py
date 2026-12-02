@@ -429,6 +429,9 @@ class PerpPulseHub:
 
     async def switch_active_symbol(self, symbol: str) -> Dict[str, Any]:
         sym = symbol.upper()
+        meta_map = await self.binance.get_exchange_info()
+        if sym not in meta_map:
+            raise ValueError(f"Unsupported or non-trading USDT perpetual symbol: {sym}")
         self.active_symbol = sym
         await self.exec_stream.switch_symbol(sym)
         snap = await self.build_symbol_snapshot(sym)
@@ -591,6 +594,7 @@ class PerpPulseHub:
                 stale.append(ws)
         for ws in stale:
             self.ws_clients.discard(ws)
+            self.ws_client_tabs.pop(ws, None)
 
 
 def create_app() -> web.Application:
@@ -935,7 +939,12 @@ def create_app() -> web.Application:
                 await ws.send_json({"type": "snapshot", "data": hub._active_snapshot})
             async for msg in ws:
                 if msg.type == WSMsgType.TEXT:
-                    payload = json.loads(msg.data)
+                    try:
+                        payload = json.loads(msg.data)
+                    except Exception:
+                        continue
+                    if not isinstance(payload, dict):
+                        continue
                     action = payload.get("action")
                     if action == "switch_symbol" and payload.get("symbol"):
                         try:

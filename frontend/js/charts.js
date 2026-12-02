@@ -451,7 +451,8 @@
         try {
           if (param && param.time && p1h.tfData && p1h.tfData.candles.length) {
             const snapped = Math.floor(param.time / 3600) * 3600;
-            p1h.chart.setCrosshairPosition(0, snapped, p1h.candleSeries);
+            const matchBar = p1h.tfData.candles.find((c) => c.time === snapped) || p1h.tfData.candles[p1h.tfData.candles.length - 1];
+            p1h.chart.setCrosshairPosition(matchBar.close, snapped, p1h.candleSeries);
           } else {
             p1h.chart.clearCrosshairPosition();
           }
@@ -464,7 +465,8 @@
         this._syncing = true;
         try {
           if (param && param.time && p15.tfData && p15.tfData.candles.length) {
-            p15.chart.setCrosshairPosition(0, param.time, p15.candleSeries);
+            const matchBar = p15.tfData.candles.find((c) => c.time === param.time) || p15.tfData.candles[p15.tfData.candles.length - 1];
+            p15.chart.setCrosshairPosition(matchBar.close, param.time, p15.candleSeries);
           } else {
             p15.chart.clearCrosshairPosition();
           }
@@ -506,7 +508,9 @@
 
     updateLiveCandle(interval, candle) {
       const panel = this.panels[interval];
-      if (!panel || !panel.tfData) return;
+      if (!panel || !panel.tfData || !candle) return;
+      const arr = panel.tfData.candles;
+      if (arr.length && candle.time < arr[arr.length - 1].time) return;
       panel.candleSeries.update({
         time: candle.time,
         open: candle.open,
@@ -519,7 +523,6 @@
         value: candle.volume,
         color: candle.close >= candle.open ? 'rgba(14, 203, 129, 0.38)' : 'rgba(246, 70, 93, 0.38)',
       });
-      const arr = panel.tfData.candles;
       if (arr.length && arr[arr.length - 1].time === candle.time) {
         arr[arr.length - 1] = candle;
       } else {
