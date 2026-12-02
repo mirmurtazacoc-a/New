@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/css/styles.css?v=2.6" />
+  <link rel="stylesheet" href="/css/styles.css?v=2.7" />
   <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -80,10 +80,10 @@
         <button id="nav-tab-5m" class="main-nav-tab tf-nav-tab" data-tab="tf5m">⚡ 5m Chart</button>
         <button id="nav-tab-3m" class="main-nav-tab tf-nav-tab" data-tab="tf3m">⚡ 3m Chart</button>
         <span class="nav-divider"></span>
-        <button id="nav-tab-predictions" class="main-nav-tab pred-tab" data-tab="predictions">🎯 Predicted <span id="nav-pred-count" class="nav-cnt">0</span></button>
+        <button id="nav-tab-predictions" class="main-nav-tab pred-tab" data-tab="predictions">🎯 Sniper Setups <span id="nav-pred-count" class="nav-cnt">0</span></button>
         <button id="nav-tab-movers" class="main-nav-tab" data-tab="movers" style="border-color:rgba(14,203,129,0.45)">🚀 Next Long/Short <span id="nav-mov-count" class="nav-cnt">0</span></button>
         <button id="nav-tab-squeezes" class="main-nav-tab sqz-tab" data-tab="squeezes">🔥 Squeezes <span id="nav-sqz-count" class="nav-cnt">0</span></button>
-        <button id="nav-tab-autobot" class="main-nav-tab bot-tab" data-tab="autobot">🤖 $10 Bot <span id="nav-bot-state" class="nav-cnt">IDLE</span></button>
+        <button id="nav-tab-autobot" class="main-nav-tab bot-tab" data-tab="autobot" style="opacity:0.68" title="Optional Paper Simulator">🤖 Paper Sim <span id="nav-bot-state" class="nav-cnt">IDLE</span></button>
       </nav>
 
       <div class="workspace-nav-right">
@@ -297,26 +297,53 @@
           </div>
 
           <div id="play-card-body" class="play-card-body">
+            <!-- 6-Point Manual Trader Pre-Trade Confidence Checklist -->
+            <div id="manual-checklist-box" class="manual-checklist-box">
+              <div class="mc-hdr">
+                <span class="mc-title">🎯 PRE-TRADE CONFIDENCE</span>
+                <span id="mc-badge" class="smc-mini-tag badge-neutral mono">CHECKING</span>
+              </div>
+              <div id="mc-guidance" class="mc-guidance">Evaluating multi-timeframe alignment...</div>
+              <div id="mc-checks-list" class="mc-checks-grid mono"></div>
+            </div>
+
             <div class="play-row"><span class="k">Status</span><span id="play-status" class="v mono">—</span></div>
             <div class="play-row"><span class="k">Prediction Edge</span><span id="play-prob-stats" class="v mono accent-txt">—</span></div>
             <div class="play-trigger" id="play-trigger">—</div>
             <div class="play-levels-grid">
-              <div class="lvl-box">
-                <span class="k">Limit Entry Zone</span>
+              <div class="lvl-box copyable-lvl">
+                <div class="lvl-top-row">
+                  <span class="k">Limit Entry (<span id="play-entry-dist" class="accent-txt">—</span>)</span>
+                  <button type="button" class="copy-mini-btn" id="btn-copy-entry" title="Copy Limit Entry Price">📋</button>
+                </div>
                 <span id="play-entry-zone" class="v mono">—</span>
               </div>
-              <div class="lvl-box">
-                <span class="k">Mark Stop-Loss</span>
+              <div class="lvl-box copyable-lvl">
+                <div class="lvl-top-row">
+                  <span class="k">Mark Stop-Loss</span>
+                  <button type="button" class="copy-mini-btn" id="btn-copy-sl" title="Copy Stop-Loss Price">📋</button>
+                </div>
                 <span id="play-sl" class="v mono bear-txt">—</span>
               </div>
-              <div class="lvl-box">
-                <span class="k">TP1 (50% Scale)</span>
+              <div class="lvl-box copyable-lvl">
+                <div class="lvl-top-row">
+                  <span class="k">TP1 (50% Scale)</span>
+                  <button type="button" class="copy-mini-btn" id="btn-copy-tp1" title="Copy TP1 Price">📋</button>
+                </div>
                 <span id="play-tp1" class="v mono bull-txt">—</span>
               </div>
-              <div class="lvl-box">
-                <span class="k">TP2 (Runner)</span>
+              <div class="lvl-box copyable-lvl">
+                <div class="lvl-top-row">
+                  <span class="k">TP2 (Runner)</span>
+                  <button type="button" class="copy-mini-btn" id="btn-copy-tp2" title="Copy TP2 Price">📋</button>
+                </div>
                 <span id="play-tp2" class="v mono bull-txt">—</span>
               </div>
+            </div>
+            <div id="manual-pnl-preview" class="manual-pnl-preview mono">
+              <span>SL Risk: <strong id="mp-risk-usd" class="bear-txt">—</strong></span>
+              <span>TP1 Net: <strong id="mp-tp1-usd" class="bull-txt">—</strong></span>
+              <span>TP2 Net: <strong id="mp-tp2-usd" class="bull-txt">—</strong></span>
             </div>
             <div class="whale-liq-box">
               <div class="whale-liq-hdr">
@@ -341,7 +368,10 @@
             <div class="play-footer-metrics">
               <span>R:R <strong id="play-rr" class="mono">—</strong></span>
               <span>Max Safe Lev <strong id="play-lev" class="mono accent-txt">—</strong></span>
-              <button id="btn-apply-play" class="mini-action-btn">Pre-Fill Sizer ↓</button>
+              <div style="display:flex;gap:4px">
+                <button type="button" id="btn-copy-ticket" class="mini-action-btn secondary" title="Copy Complete Manual Binance Ticket">📋 Copy Ticket</button>
+                <button type="button" id="btn-apply-play" class="mini-action-btn">Pre-Fill Sizer ↓</button>
+              </div>
             </div>
           </div>
         </div>
@@ -1217,14 +1247,14 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script src="/js/charts.js?v=2.6"></script>
-  <script src="/js/risk_calc.js?v=2.6"></script>
-  <script src="/js/scalp_tab.js?v=2.6"></script>
-  <script src="/js/predictions_tab.js?v=2.6"></script>
-  <script src="/js/movers_tab.js?v=2.6"></script>
-  <script src="/js/squeezes_tab.js?v=2.6"></script>
-  <script src="/js/autobot_tab.js?v=2.6"></script>
-  <script src="/js/radar_drawer.js?v=2.6"></script>
-  <script src="/js/app.js?v=2.6"></script>
+  <script src="/js/charts.js?v=2.7"></script>
+  <script src="/js/risk_calc.js?v=2.7"></script>
+  <script src="/js/scalp_tab.js?v=2.7"></script>
+  <script src="/js/predictions_tab.js?v=2.7"></script>
+  <script src="/js/movers_tab.js?v=2.7"></script>
+  <script src="/js/squeezes_tab.js?v=2.7"></script>
+  <script src="/js/autobot_tab.js?v=2.7"></script>
+  <script src="/js/radar_drawer.js?v=2.7"></script>
+  <script src="/js/app.js?v=2.7"></script>
 </body>
 </html>

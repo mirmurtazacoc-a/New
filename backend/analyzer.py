@@ -1397,6 +1397,27 @@ def analyze_timeframe(
     effective_rvol = max(rvol_now, rvol_prev_closed)
     atr_pct = (atr_now / max(last_close, 1e-12)) * 100.0
 
+    # Pre-Breakout Volatility Compression / Coil Detector (predicts expansion BEFORE the move!)
+    coil_squeeze = False
+    bbw_pct = 0.0
+    coil_percentile = 50.0
+    if len(closes) >= 24:
+        sma20 = compute_sma(closes, 20)
+        bbw_series: List[float] = []
+        start_b = max(20, len(closes) - 60)
+        for bi in range(start_b, len(closes) + 1):
+            win_c = closes[bi - 20 : bi]
+            m_val = float(np.mean(win_c))
+            if m_val > 0:
+                bbw_series.append((4.0 * float(np.std(win_c)) / m_val) * 100.0)
+        if bbw_series:
+            bbw_pct = round(bbw_series[-1], 2)
+            coil_percentile = round(float(sum(1 for x in bbw_series if x <= bbw_series[-1])) / len(bbw_series) * 100.0, 1)
+        recent_6_rng = float(np.max(highs[-7:-1]) - np.min(lows[-7:-1])) if len(highs) >= 8 else 0.0
+        prior_24_rng = float(np.max(highs[-25:-7]) - np.min(lows[-25:-7])) if len(highs) >= 25 else recent_6_rng
+        rng_comp = (recent_6_rng / max(prior_24_rng * 0.45, 1e-12)) if prior_24_rng > 0 else 1.0
+        coil_squeeze = bool(coil_percentile <= 28.0 or rng_comp <= 0.65)
+
     # Local 20-bar breakout check (checks current close OR just-closed candle breakout)
     local_breakout = "NONE"
     if len(candles) >= 22:
@@ -1452,6 +1473,9 @@ def analyze_timeframe(
             "effective_rvol": round(effective_rvol, 2),
             "vol_spike": bool(effective_rvol >= 2.5),
             "local_breakout": local_breakout,
+            "coil_squeeze": coil_squeeze,
+            "bbw_pct": bbw_pct,
+            "coil_percentile": coil_percentile,
         },
     }
 
@@ -2471,9 +2495,9 @@ def generate_master_verdict(
         a_trigger = f"15m pullback hold above {_round_tick(a_entry_low)} + BOS ↑"
 
     a_entry_mid = (a_entry_low + a_entry_high) / 2.0
-    # Crisp noise-resistant structural invalidation stop + Whale Stop-Hunt Protection behind local SSL Long Stops
-    min_stop_dist = max(0.75 * atr15, a_entry_mid * 0.0040)
-    max_stop_dist = max(1.60 * atr15, a_entry_mid * 0.012)
+    # Noise-safe structural invalidation stop (>=0.70% floor on 15m so 2-minute wicks don't stop out manual trades!)
+    min_stop_dist = max(0.95 * atr15, a_entry_mid * 0.0070)
+    max_stop_dist = max(1.85 * atr15, a_entry_mid * 0.016)
     raw_a_sl = a_entry_low - 0.45 * atr15
     a_sl = min(a_entry_mid - min_stop_dist, max(raw_a_sl, a_entry_mid - max_stop_dist))
 
@@ -2662,8 +2686,8 @@ def generate_master_verdict(
         b_trigger = f"15m lower-high rejection below {_round_tick(b_entry_high)} + BOS ↓"
 
     b_entry_mid = (b_entry_low + b_entry_high) / 2.0
-    min_b_stop = max(0.75 * atr15, b_entry_mid * 0.0040)
-    max_b_stop = max(1.60 * atr15, b_entry_mid * 0.012)
+    min_b_stop = max(0.95 * atr15, b_entry_mid * 0.0070)
+    max_b_stop = max(1.85 * atr15, b_entry_mid * 0.016)
     raw_b_sl = b_entry_high + 0.45 * atr15
     b_sl = max(b_entry_mid + min_b_stop, min(raw_b_sl, b_entry_mid + max_b_stop))
 
@@ -2882,6 +2906,124 @@ def generate_master_verdict(
         squeeze_intel=sq,
         wf_macro_90d=macro.get("wf_90d_short"),
     )
+
+    # 6-Point Institutional Pre-Trade Confidence Checklist for Manual Execution
+    def _build_checklist(play_obj: Dict[str, Any], wf_st: Dict[str, Any], wf_90: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        is_long_p = play_obj["side"] == "LONG"
+        pred_p = play_obj.get("prediction") or {}
+        entry_p = float(play_obj["entry_price"])
+        sl_p = float(play_obj["stop_loss"])
+        tp1_p = float(play_obj["tp1"])
+        tp2_p = float(play_obj["tp2"])
+        rr_p = float(play_obj["rr_ratio"])
+        dist_pct = ((entry_p - price) / max(price, 1e-12)) * 100.0
+        abs_dist_pct = abs(dist_pct)
+        stop_pct = (abs(entry_p - sl_p) / max(entry_p, 1e-12)) * 100.0
+
+        # 1) Multi-TF Trend & Structure Alignment (1D / 4H / 1H)
+        htf_ok = (
+            (s1h.get("trend") == "UPTREND" and (macro["trend_4h"] != "DOWNTREND" or cyc_phase in ("REVERSING_UP_FROM_LOW", "MULTI_MONTH_BASE_BREAKOUT")))
+            if is_long_p
+            else (s1h.get("trend") == "DOWNTREND" and (macro["trend_4h"] != "UPTREND" or cyc_phase == "CYCLE_TOP_EXHAUSTION"))
+        )
+        htf_detail = f"1H {s1h.get('trend', 'RANGE')} • 4H {macro['trend_4h']} • 1D {macro['bias_1d']}"
+
+        # 2) Non-Overextended & Volatility Coil / BTC Sync
+        stretch25 = float(macro.get("stretch_4h_ma25_pct", 0.0) or 0.0)
+        not_chasing = (stretch25 < 6.5) if is_long_p else (stretch25 > -6.5)
+        btc_sync_str = str(macro.get("btc_sync", "SYNCED"))
+        btc_ok = not_chasing and not (is_long_p and btc_sync_str == "IDIOSYNCRATIC DUMP")
+        coil_tag = " • Tight Volatility Coil 🔥" if s15.get("coil_squeeze") else ""
+        regime_detail = f"{btc_sync_str} • 4H Stretch {stretch25:+.1f}%{coil_tag}"
+
+        # 3) Structural Anchor (OB / FVG / S-R / Sweep — Not Mid-Air)
+        trig_txt = str(play_obj.get("trigger", ""))
+        has_struct_anchor = any(k in trig_txt for k in ("OB", "Breaker", "FVG", "shelf", "Floor", "Ceiling", "Sweep", "liquidity"))
+        struct_detail = trig_txt[:58] + ("…" if len(trig_txt) > 58 else "")
+
+        # 4) Capital, Funding & Squeeze Safety (Hard Veto on Shorting Negative-Funding Rockets!)
+        oi_24 = float(deriv.get("oi_delta_24h_pct", 0.0) or 0.0)
+        if is_long_p:
+            flow_safe = funding_rate_pct < 0.075 and "FUNDING_WHIPSAW" not in trap_codes and sq_phase not in ("FIRING_LONG_SQUEEZE", "EXHAUSTED_UP_SHORT_NEXT")
+            flow_detail = f"Fund {funding_rate_pct:+.3f}% • 24h OI {oi_24:+.1f}% • Taker {taker_ratio:.2f}"
+        else:
+            flow_safe = (
+                funding_rate_pct > -0.055
+                and not (oi_24 >= 80.0 and price >= (vwap15 or price))
+                and "FUNDING_WHIPSAW" not in trap_codes
+                and sq_phase not in ("FIRING_SHORT_SQUEEZE", "EXHAUSTED_DOWN_LONG_NEXT")
+            )
+            flow_detail = (
+                f"DANGER: Neg Funding {funding_rate_pct:+.3f}% / OI {oi_24:+.0f}% Squeeze Fuel!"
+                if not flow_safe
+                else f"Fund {funding_rate_pct:+.3f}% • 24h OI {oi_24:+.1f}% • Taker {taker_ratio:.2f}"
+            )
+
+        # 5) Noise-Safe Stop & R:R >= 1:2.0
+        risk_ok = bool(play_obj.get("valid")) and rr_p >= 2.0 and stop_pct >= 0.65
+        risk_detail = f"SL {stop_pct:.2f}% away • R:R 1:{rr_p:.2f}" + (" • Pool-Guarded" if play_obj["liquidity"]["sl_protected"] else "")
+
+        # 6) Historical Walk-Forward & Calibrated Win Edge
+        wf_pf_v = float(wf_st.get("profit_factor", 1.0) or 1.0)
+        wf_n_v = int(wf_st.get("sample_trades", 0) or 0)
+        wf90_pf_v = float((wf_90 or {}).get("profit_factor", 1.0) or 1.0)
+        win_p = float(pred_p.get("win_prob_pct", 50.0))
+        ml_raw = float((pred_p.get("ml_calibration") or {}).get("ml_raw_prob_pct", win_p))
+        edge_ok = win_p >= 62.0 and ml_raw >= 48.0 and not (wf_n_v >= 6 and wf_pf_v < 0.95) and not (wf90_pf_v < 0.85 and wf_pf_v < 1.05)
+        edge_detail = f"Win Prob {win_p:.1f}% • 15m PF {wf_pf_v:.2f} • 90D PF {wf90_pf_v:.2f}"
+
+        checks = [
+            {"id": "htf", "label": "1H / 4H Structure Aligned", "ok": bool(htf_ok), "detail": htf_detail},
+            {"id": "regime", "label": "Market Sync & No Overextension", "ok": bool(btc_ok), "detail": regime_detail},
+            {"id": "structure", "label": "Anchored at Real OB / FVG / S-R", "ok": bool(has_struct_anchor), "detail": struct_detail},
+            {"id": "flow", "label": "Funding & OI Squeeze-Safe", "ok": bool(flow_safe), "detail": flow_detail},
+            {"id": "risk", "label": "Noise-Safe Stop & R:R ≥ 1:2.0", "ok": bool(risk_ok), "detail": risk_detail},
+            {"id": "edge", "label": "Backtest & AI Edge Confirmed", "ok": bool(edge_ok), "detail": edge_detail},
+        ]
+        passed_cnt = sum(1 for c in checks if c["ok"])
+        hard_blocked = (not flow_safe) or (not risk_ok)
+
+        if passed_cnt == 6 and not hard_blocked:
+            tier = "SNIPER_READY"
+            badge = "🟢 6/6 SNIPER CONFIDENCE"
+        elif passed_cnt == 5 and not hard_blocked:
+            tier = "HIGH_CONFIDENCE"
+            badge = "🟢 5/6 HIGH CONFIDENCE"
+        elif passed_cnt >= 4 and not hard_blocked:
+            tier = "PATIENCE_LIMIT"
+            badge = "🟡 4/6 LIMIT ORDER ONLY"
+        else:
+            tier = "WAIT"
+            badge = f"🔴 {passed_cnt}/6 WAIT — DO NOT FORCE"
+
+        first_blocker = next((c for c in checks if not c["ok"]), None)
+        side_verb = "Limit BUY" if is_long_p else "Limit SELL"
+        if tier in ("SNIPER_READY", "HIGH_CONFIDENCE"):
+            if abs_dist_pct <= 0.30:
+                guidance = f"READY NOW: Place {side_verb} @ {entry_p} (in zone), Mark SL @ {sl_p}, TP1 (50%) @ {tp1_p}, TP2 @ {tp2_p}."
+            else:
+                guidance = f"DO NOT CHASE MARKET: Place resting {side_verb} @ {entry_p} ({abs_dist_pct:.2f}% away) and wait for pullback."
+        elif tier == "PATIENCE_LIMIT":
+            guidance = f"PATIENCE: Only take via resting {side_verb} @ {entry_p} ({abs_dist_pct:.2f}% away) if price holds; Watch: {first_blocker['label'] if first_blocker else 'flow'}."
+        else:
+            guidance = f"STAND ASIDE: Skip manual entry right now — Blocker: {first_blocker['label'] + ' (' + first_blocker['detail'] + ')' if first_blocker else 'Low confluence'}."
+
+        return {
+            "passed": passed_cnt,
+            "total": 6,
+            "score_pct": int(round(passed_cnt / 6.0 * 100)),
+            "tier": tier,
+            "badge": badge,
+            "distance_to_entry_pct": round(dist_pct, 2),
+            "abs_distance_pct": round(abs_dist_pct, 2),
+            "stop_distance_pct": round(stop_pct, 2),
+            "coil_squeeze": bool(s15.get("coil_squeeze", False)),
+            "guidance": guidance,
+            "checks": checks,
+        }
+
+    play_a["checklist"] = _build_checklist(play_a, wf_long, macro.get("wf_90d_long"))
+    play_b["checklist"] = _build_checklist(play_b, wf_short, macro.get("wf_90d_short"))
 
     # Final Verdict Resolution (Actionable & Decisive!)
     dominant_score = max(long_pts, short_pts)

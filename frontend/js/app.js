@@ -175,10 +175,30 @@
         }
       }
 
-      // Play A / Play B tabs
+      // Play A / Play B tabs + Live Dollar Payoff Preview + Global 1-Click Copy
       document.getElementById('tab-play-a')?.addEventListener('click', () => this.selectPlay('A', true));
       document.getElementById('tab-play-b')?.addEventListener('click', () => this.selectPlay('B', true));
       document.getElementById('btn-apply-play')?.addEventListener('click', () => this.selectPlay(this.selectedPlay, true));
+      for (const id of ['calc-equity', 'calc-risk-pct']) {
+        document.getElementById(id)?.addEventListener('input', () => {
+          if (this.snapshot?.verdict) this.selectPlay(this.selectedPlay, false);
+        });
+      }
+      document.addEventListener('click', (e) => {
+        const copyBtn = e.target.closest('[data-copy-val]');
+        if (!copyBtn) return;
+        const val = copyBtn.dataset.copyVal;
+        const lbl = copyBtn.dataset.copyLabel || 'Value';
+        if (!val) return;
+        navigator.clipboard?.writeText(val).then(() => {
+          const orig = copyBtn.textContent;
+          copyBtn.textContent = '✓';
+          setTimeout(() => {
+            copyBtn.textContent = orig;
+          }, 900);
+          this._showToast(`Copied ${lbl}: ${val}`);
+        });
+      });
 
       // Active pin button
       document.getElementById('active-pin-btn')?.addEventListener('click', () => this.togglePin(this.activeSymbol));
@@ -949,12 +969,77 @@
       }
 
       document.getElementById('play-trigger').textContent = play.trigger;
-      document.getElementById('play-entry-zone').textContent = `${play.entry_zone[0]} – ${play.entry_zone[1]}`;
+      document.getElementById('play-entry-zone').textContent = `${play.entry_price} (${play.entry_zone[0]}–${play.entry_zone[1]})`;
       document.getElementById('play-sl').textContent = play.stop_loss;
       document.getElementById('play-tp1').textContent = play.tp1;
       document.getElementById('play-tp2').textContent = play.tp2;
       document.getElementById('play-rr').textContent = `1:${play.rr_ratio}`;
       document.getElementById('play-lev').textContent = `${play.max_leverage}x`;
+
+      // Bind exact tick-rounded prices for 1-click Copy buttons
+      const setCopy = (id, val, lbl) => {
+        const b = document.getElementById(id);
+        if (b) {
+          b.dataset.copyVal = String(val ?? '');
+          b.dataset.copyLabel = lbl;
+        }
+      };
+      setCopy('btn-copy-entry', play.entry_price, `${this.activeSymbol} Entry`);
+      setCopy('btn-copy-sl', play.stop_loss, `${this.activeSymbol} SL`);
+      setCopy('btn-copy-tp1', play.tp1, `${this.activeSymbol} TP1`);
+      setCopy('btn-copy-tp2', play.tp2, `${this.activeSymbol} TP2`);
+      const ticketBtn = document.getElementById('btn-copy-ticket');
+      if (ticketBtn) {
+        ticketBtn.dataset.copyVal = `${this.activeSymbol} ${play.side} | Limit Entry: ${play.entry_price} | Mark SL: ${play.stop_loss} | TP1 (50%): ${play.tp1} | TP2: ${play.tp2} | Max Lev: ${play.max_leverage}x`;
+        ticketBtn.dataset.copyLabel = `${this.activeSymbol} Ticket`;
+      }
+
+      // Render 6-Point Pre-Trade Confidence Checklist & Live Distance / Dollar Preview
+      const chk = play.checklist;
+      const mcBox = document.getElementById('manual-checklist-box');
+      const mcBadge = document.getElementById('mc-badge');
+      const mcGuide = document.getElementById('mc-guidance');
+      const mcList = document.getElementById('mc-checks-list');
+      const distEl = document.getElementById('play-entry-dist');
+      const livePxNow = Number(this.snapshot?.ticker?.last_price || play.entry_price || 0);
+      const distPctNow = livePxNow > 0 ? ((Number(play.entry_price) - livePxNow) / livePxNow) * 100 : 0;
+      if (distEl) {
+        distEl.textContent = Math.abs(distPctNow) <= 0.25 ? 'IN ZONE NOW' : `${distPctNow >= 0 ? '+' : ''}${distPctNow.toFixed(2)}%`;
+      }
+      if (chk && mcBox && mcBadge && mcGuide && mcList) {
+        const isReady = chk.tier === 'SNIPER_READY' || chk.tier === 'HIGH_CONFIDENCE';
+        mcBox.className = 'manual-checklist-box ' + (isReady ? 'tier-ready' : chk.tier === 'WAIT' ? 'tier-wait' : '');
+        mcBadge.textContent = chk.badge || `${chk.passed}/6 CHECKS`;
+        mcBadge.className =
+          'smc-mini-tag mono ' + (isReady ? 'badge-bull' : chk.tier === 'WAIT' ? 'badge-bear' : 'badge-neutral');
+        mcGuide.textContent = chk.guidance || '';
+        mcList.innerHTML = (chk.checks || [])
+          .map(
+            (c) =>
+              `<div class="mc-check-item ${c.ok ? 'ok' : 'fail'}" title="${c.detail || ''}"><span>${c.ok ? '✓' : '✗'}</span><span>${c.label}</span></div>`
+          )
+          .join('');
+      }
+
+      // Compute exact $ Risk, $ TP1, and $ TP2 based on user's Account Equity & Risk % inputs
+      const eqIn = parseFloat(document.getElementById('calc-equity')?.value || '1000');
+      const rkIn = parseFloat(document.getElementById('calc-risk-pct')?.value || '1');
+      if (Number.isFinite(eqIn) && eqIn > 0 && Number.isFinite(rkIn) && rkIn > 0) {
+        const riskBudget = eqIn * (rkIn / 100.0);
+        const stopDist = Math.abs(Number(play.entry_price) - Number(play.stop_loss));
+        if (stopDist > 0) {
+          const tp1R = Math.abs(Number(play.tp1) - Number(play.entry_price)) / stopDist;
+          const tp2R = Math.abs(Number(play.tp2) - Number(play.entry_price)) / stopDist;
+          const blendTp2Usd = riskBudget * (0.5 * tp1R + 0.5 * tp2R);
+          const tp1HalfUsd = riskBudget * (0.5 * tp1R);
+          const elR = document.getElementById('mp-risk-usd');
+          const elT1 = document.getElementById('mp-tp1-usd');
+          const elT2 = document.getElementById('mp-tp2-usd');
+          if (elR) elR.textContent = `-$${riskBudget.toFixed(2)}`;
+          if (elT1) elT1.textContent = `+$${tp1HalfUsd.toFixed(2)} (50%)`;
+          if (elT2) elT2.textContent = `+$${blendTp2Usd.toFixed(2)} total`;
+        }
+      }
 
       const liq = play.liquidity || {};
       const mgmt = play.management || {};

@@ -174,3 +174,46 @@ def test_signal_lifecycle_fill_tp1_breakeven_and_tp2_resolution() -> None:
     dash = predictor.get_dashboard_payload()
     assert dash["stats"]["verified_win_rate_pct"] == 100.0
     assert math.isclose(dash["stats"]["cumulative_realized_r"], 2.0)
+
+
+def test_predictable_first_sniper_gates_and_manual_checklist() -> None:
+    from backend.analyzer import analyze_silent_macro, analyze_timeframe, evaluate_derivatives_traps, generate_master_verdict
+
+    candles = _trend_pullback_candles(120)
+    tf15 = analyze_timeframe(candles, "15m")
+    tf1h = analyze_timeframe(candles, "1h")
+    assert "coil_squeeze" in tf15["summary"]
+
+    px = float(candles[-1]["close"])
+    macro = analyze_silent_macro(candles, candles[-35:], current_price=px)
+    traps = evaluate_derivatives_traps(px, px, -0.31, int(time.time() * 1000) + 3600_000)
+    # Extreme negative funding (-0.31%) + parabolic +380% 24h OI must mark Short checklist flow unsafe!
+    verdict = generate_master_verdict(
+        "MEMEUSDT",
+        tf15,
+        tf1h,
+        macro,
+        traps,
+        {"oi_delta_24h_pct": 380.0, "taker_buy_sell_ratio": 1.15},
+        funding_rate_pct=-0.31,
+        tick_size=0.01,
+    )
+    chk_b = verdict["play_b"]["checklist"]
+    assert chk_b["total"] == 6
+    assert chk_b["tier"] == "WAIT"
+    flow_item = next(c for c in chk_b["checks"] if c["id"] == "flow")
+    assert flow_item["ok"] is False
+
+    # 60-minute post-loss cooldown blocks immediate revenge signals on a stopped coin
+    client = BinanceFuturesClient()
+    radar = MarketRadar(client)
+    predictor = MarketSignalPredictor(client, radar, persist=False)
+    now_ms = int(time.time() * 1000)
+    predictor.signals["ARIA_STOPPED"] = {
+        "id": "ARIA_STOPPED",
+        "symbol": "ARIAUSDT",
+        "lifecycle": "STOPPED",
+        "resolved_ms": now_ms - 5 * 60_000,
+    }
+    assert predictor._is_on_loss_cooldown("ARIAUSDT") is True
+    assert predictor._is_on_loss_cooldown("SOLUSDT") is False

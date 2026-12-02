@@ -305,6 +305,18 @@
           ? `<div style="margin-bottom:3px;color:#cbd5e1">💰 <strong>${[capOiTxt, capCycTxt].filter(Boolean).join(' • ')}</strong></div>`
           : '';
 
+      const chk = s.checklist || {};
+      const chkBadgeHtml = chk.badge
+        ? `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px"><span class="smc-mini-tag badge-bull mono">${chk.badge}</span><span class="muted mono" style="font-size:9.5px">${chk.abs_distance_pct !== undefined ? (chk.abs_distance_pct <= 0.25 ? '⚡ In Entry Zone Now' : `⏳ ${chk.abs_distance_pct}% to Limit`) : ''}</span></div>`
+        : '';
+      const chkGuideHtml = chk.guidance
+        ? `<div class="mc-guidance" style="font-size:10px;margin-bottom:5px">${chk.guidance}</div>`
+        : '';
+      const eStr = Number(s.entry_price).toFixed(p);
+      const slStr = Number(s.active_stop_loss || s.stop_loss).toFixed(p);
+      const tp1Str = Number(s.tp1).toFixed(p);
+      const tp2Str = Number(s.tp2).toFixed(p);
+
       return `<article class="pred-sig-card ${cardBorder}">
         <div class="pred-card-top">
           <div class="pred-sym-cluster">
@@ -321,22 +333,25 @@
           <span class="mono">Win Prob: <strong class="bull-txt">${s.win_prob_pct}%</strong>${s.ml_calibration ? ` <span class="muted" title="Online AI v${s.ml_calibration.model_version} Calibration Shift">(${s.ml_calibration.prob_delta_pct >= 0 ? '+' : ''}${s.ml_calibration.prob_delta_pct}% AI)</span>` : ''} • E[R]: <strong>${Number(s.expected_r) >= 0 ? '+' : ''}${s.expected_r}R</strong></span>
         </div>
 
+        ${chkBadgeHtml}
+        ${chkGuideHtml}
+
         <div class="pred-price-grid mono">
           <div class="pp-cell">
-            <span class="k">Entry (Live ${Number(s.live_price).toFixed(p)})</span>
-            <span class="v accent-txt">${Number(s.entry_price).toFixed(p)}</span>
+            <div class="lvl-top-row"><span class="k">Entry (Live ${Number(s.live_price).toFixed(p)})</span><button type="button" class="copy-mini-btn" data-copy-val="${eStr}" data-copy-label="${s.symbol} Entry" title="Copy Entry">📋</button></div>
+            <span class="v accent-txt">${eStr}</span>
           </div>
           <div class="pp-cell">
-            <span class="k">Protected SL</span>
-            <span class="v bear-txt">${Number(s.active_stop_loss || s.stop_loss).toFixed(p)}</span>
+            <div class="lvl-top-row"><span class="k">Protected SL</span><button type="button" class="copy-mini-btn" data-copy-val="${slStr}" data-copy-label="${s.symbol} SL" title="Copy SL">📋</button></div>
+            <span class="v bear-txt">${slStr}</span>
           </div>
           <div class="pp-cell">
-            <span class="k">TP1 (50% + BE)</span>
-            <span class="v bull-txt">${Number(s.tp1).toFixed(p)}</span>
+            <div class="lvl-top-row"><span class="k">TP1 (50% + BE)</span><button type="button" class="copy-mini-btn" data-copy-val="${tp1Str}" data-copy-label="${s.symbol} TP1" title="Copy TP1">📋</button></div>
+            <span class="v bull-txt">${tp1Str}</span>
           </div>
           <div class="pp-cell">
-            <span class="k">TP2 (Liq Magnet)</span>
-            <span class="v bull-txt">${Number(s.tp2).toFixed(p)}</span>
+            <div class="lvl-top-row"><span class="k">TP2 (Liq Magnet)</span><button type="button" class="copy-mini-btn" data-copy-val="${tp2Str}" data-copy-label="${s.symbol} TP2" title="Copy TP2">📋</button></div>
+            <span class="v bull-txt">${tp2Str}</span>
           </div>
         </div>
 
