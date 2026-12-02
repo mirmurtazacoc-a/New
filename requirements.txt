@@ -3,10 +3,5 @@ ccxt>=4.5.0
 pydantic>=2.9.0
 python-dotenv>=1.0.1
 numpy>=2.0.0
-cupy-cuda12x>=13.3.0
-nvidia-cuda-runtime-cu12
-nvidia-cuda-nvrtc-cu12
-nvidia-cublas-cu12
-nvidia-curand-cu12
 pytest>=8.3.0
 pytest-asyncio>=0.24.0

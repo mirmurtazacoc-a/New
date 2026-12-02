@@ -12,7 +12,7 @@ DATA_DIR = ROOT_DIR / "data"
 WATCHLIST_PATH = DATA_DIR / "watchlist.json"
 FRONTEND_DIR = ROOT_DIR / "frontend"
 
-HOST = os.getenv("HOST", "127.0.0.1")
+HOST = os.getenv("HOST", "0.0.0.0" if os.getenv("RENDER") else "127.0.0.1")
 PORT = int(os.getenv("PORT", "8000"))
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()

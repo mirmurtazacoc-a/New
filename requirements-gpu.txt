@@ -1,0 +1,6 @@
+-r requirements.txt
+cupy-cuda12x>=13.3.0
+nvidia-cuda-runtime-cu12
+nvidia-cuda-nvrtc-cu12
+nvidia-cublas-cu12
+nvidia-curand-cu12
