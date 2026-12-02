@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/css/styles.css?v=2.4" />
+  <link rel="stylesheet" href="/css/styles.css?v=2.5" />
   <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -104,6 +104,10 @@
           <span id="macro-1d-bias" class="chip-v badge-neutral">—</span>
         </div>
         <div class="macro-chip">
+          <span class="chip-k">90D (3M) Cycle</span>
+          <span id="macro-90d-cycle" class="chip-v badge-neutral mono">—</span>
+        </div>
+        <div class="macro-chip">
           <span class="chip-k">4H Structure</span>
           <span id="macro-4h-trend" class="chip-v badge-neutral">—</span>
         </div>
@@ -178,8 +182,86 @@
         </div>
       </section>
 
-      <!-- RIGHT SIDEBAR: MASTER ANALYST VERDICT + ISOLATED POSITION SIZER + AI SYNTHESIS -->
+      <!-- RIGHT SIDEBAR: REAL-TIME COIN CAPITAL & 90D CYCLE + MASTER VERDICT + SIZER + AI -->
       <aside id="right-sidebar">
+        <!-- Real-Time Coin Capital Investment & 90-Day (3-Month) Cycle X-Ray -->
+        <div class="sidebar-card coin-intel-card" id="coin-intel-card">
+          <div class="card-hdr">
+            <span class="card-title">💰 REAL-TIME CAPITAL &amp; 90D CYCLE</span>
+            <span id="ci-cycle-badge" class="smc-mini-tag badge-neutral mono">SCANNING</span>
+          </div>
+
+          <div class="ci-kpi-grid mono">
+            <div class="ci-kpi-cell highlight">
+              <span class="k">Total Invested (Live OI)</span>
+              <span id="ci-oi-usd" class="v accent-txt">—</span>
+              <span id="ci-oi-sub" class="sub muted">— coins • 30D —%ile</span>
+            </div>
+            <div class="ci-kpi-cell">
+              <span class="k">OI Capital Flow (1H / 24H / 7D)</span>
+              <span id="ci-oi-flow-main" class="v">—</span>
+              <span id="ci-oi-flow-sub" class="sub muted">1H — • 7D —</span>
+            </div>
+            <div class="ci-kpi-cell">
+              <span class="k">24h Total Vol (Perp + Spot)</span>
+              <span id="ci-comb-vol" class="v">—</span>
+              <span id="ci-vol-split" class="sub muted">Perp — • Spot —</span>
+            </div>
+            <div class="ci-kpi-cell">
+              <span class="k">Net Taker Flow (24h Δ$)</span>
+              <span id="ci-net-taker" class="v">—</span>
+              <span id="ci-taker-sub" class="sub muted">1H Δ — • Buy —%</span>
+            </div>
+            <div class="ci-kpi-cell">
+              <span class="k">Top-20 Book Walls ($ Depth)</span>
+              <span id="ci-book-walls" class="v">—</span>
+              <span id="ci-wall-sub" class="sub muted">Max Wall —</span>
+            </div>
+            <div class="ci-kpi-cell">
+              <span class="k">Funding Carry &amp; Trade Size</span>
+              <span id="ci-carry-apr" class="v">—</span>
+              <span id="ci-trade-sub" class="sub muted">Avg Trade —</span>
+            </div>
+          </div>
+
+          <div class="ci-bar-block mono">
+            <div class="ci-bar-hdr">
+              <span id="ci-whale-lbl" class="bull-txt">🐋 Whales —% Long</span>
+              <span id="ci-smart-bias" class="muted">vs</span>
+              <span id="ci-crowd-lbl">👥 Crowd —% Long</span>
+            </div>
+            <div class="ci-dual-track">
+              <div id="ci-whale-fill" class="ci-whale-fill" style="width:50%"></div>
+            </div>
+          </div>
+
+          <div class="ci-cycle-box mono">
+            <div class="ci-cycle-hdr">
+              <span class="bull-txt">90D Low: <strong id="ci-90d-low">—</strong></span>
+              <span id="ci-90d-pos" class="accent-txt">90D Pos: —%</span>
+              <span class="bear-txt">90D High: <strong id="ci-90d-high">—</strong></span>
+            </div>
+            <div class="ci-range-track">
+              <div id="ci-90d-fill" class="ci-range-fill" style="width:50%"></div>
+              <div id="ci-90d-dot" class="ci-range-dot" style="left:50%"></div>
+            </div>
+            <div class="ci-bottom-rows">
+              <div class="ci-bot-line">
+                <span class="muted">Going Up From / 90D Floor:</span>
+                <span id="ci-going-up" class="bull-txt">—</span>
+              </div>
+              <div class="ci-bot-line">
+                <span class="muted">30D Range / 90D POC:</span>
+                <span id="ci-30d-poc">—</span>
+              </div>
+              <div class="ci-bot-line">
+                <span class="muted">3-Month (90D) Backtest:</span>
+                <span id="ci-90d-bt" class="accent-txt">—</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- Master Analyst Verdict -->
         <div class="sidebar-card">
           <div class="card-hdr">
@@ -446,6 +528,20 @@
 
         <!-- RIGHT 30%: OBI + SPREAD GUARD + SCALP PLAYS + FEE-ADJUSTED SIZER + TILT/STALE GUARD -->
         <aside id="scalp-right-sidebar" class="sidebar-scroll">
+          <!-- Compact Real-Time Capital & 90D Cycle Bar on 3m/5m Tabs -->
+          <div class="sidebar-card ci-scalp-mini mono">
+            <div class="card-hdr" style="margin-bottom:4px">
+              <span class="card-title">💰 LIVE CAPITAL &amp; 90D CYCLE</span>
+              <span id="sc-ci-badge" class="smc-mini-tag badge-neutral">—</span>
+            </div>
+            <div class="ci-scalp-strip">
+              <span>Invested OI: <strong id="sc-ci-oi" class="accent-txt">—</strong></span>
+              <span>24h Flow: <strong id="sc-ci-flow">—</strong></span>
+              <span>90D Pos: <strong id="sc-ci-pos">—</strong></span>
+              <span>Floor: <strong id="sc-ci-floor" class="bull-txt">—</strong></span>
+            </div>
+          </div>
+
           <!-- 1. Spread Guard & Top-10 Order Book Imbalance -->
           <div class="sidebar-card">
             <div class="card-hdr">
@@ -1121,14 +1217,14 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script src="/js/charts.js?v=2.4"></script>
-  <script src="/js/risk_calc.js?v=2.4"></script>
-  <script src="/js/scalp_tab.js?v=2.4"></script>
-  <script src="/js/predictions_tab.js?v=2.4"></script>
-  <script src="/js/movers_tab.js?v=2.4"></script>
-  <script src="/js/squeezes_tab.js?v=2.4"></script>
-  <script src="/js/autobot_tab.js?v=2.4"></script>
-  <script src="/js/radar_drawer.js?v=2.4"></script>
-  <script src="/js/app.js?v=2.4"></script>
+  <script src="/js/charts.js?v=2.5"></script>
+  <script src="/js/risk_calc.js?v=2.5"></script>
+  <script src="/js/scalp_tab.js?v=2.5"></script>
+  <script src="/js/predictions_tab.js?v=2.5"></script>
+  <script src="/js/movers_tab.js?v=2.5"></script>
+  <script src="/js/squeezes_tab.js?v=2.5"></script>
+  <script src="/js/autobot_tab.js?v=2.5"></script>
+  <script src="/js/radar_drawer.js?v=2.5"></script>
+  <script src="/js/app.js?v=2.5"></script>
 </body>
 </html>

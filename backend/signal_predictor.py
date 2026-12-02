@@ -269,6 +269,7 @@ def calibrate_setup_prediction(
     obi: Optional[float] = None,
     squeeze_intel: Optional[Dict[str, Any]] = None,
     use_online_ml: bool = True,
+    wf_macro_90d: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Fuse structural/order-flow confluence + Whale Short/Long Liquidity Magnet alignment
@@ -307,18 +308,27 @@ def calibrate_setup_prediction(
         base_logit -= 0.35
 
     structural_prob = 1.0 / (1.0 + math.exp(-base_logit))
-    wf_prob = float(wf_stats.get("posterior_win_prob", 0.54))
+    wf_prob_intra = float(wf_stats.get("posterior_win_prob", 0.54))
     wf_n = int(wf_stats.get("sample_trades", 0) or 0)
     wf_pf = float(wf_stats.get("profit_factor", 1.25) or 1.25)
 
-    # Blend 62% live structural/order-flow model + 38% coin-specific walk-forward posterior
-    blended_prob = max(0.32, min(0.89, 0.62 * structural_prob + 0.38 * wf_prob))
+    wf_90d_n = int((wf_macro_90d or {}).get("sample_trades", 0) or 0)
+    wf_90d_prob = float((wf_macro_90d or {}).get("posterior_win_prob", wf_prob_intra))
+    wf_90d_pf = float((wf_macro_90d or {}).get("profit_factor", 1.25) or 1.25)
+    if wf_macro_90d and wf_90d_n >= 4:
+        w_90d = 0.60 if wf_n < 3 else 0.40
+        wf_prob = (1.0 - w_90d) * wf_prob_intra + w_90d * wf_90d_prob
+    else:
+        wf_prob = wf_prob_intra
+
+    # Blend 58% live structural/order-flow model + 42% multi-horizon (intraday + 90D 3-month) walk-forward posterior
+    blended_prob = max(0.32, min(0.89, 0.58 * structural_prob + 0.42 * wf_prob))
 
     # Anti-Bleed Guard: avoid rejecting 3W-2L small samples due to prior shrinkage; enforce strict 0.565 only on >=10 WF samples
     if timeframe == "5m":
-        negative_wf_edge = (wf_n >= 10 and (wf_pf < 1.08 or wf_prob < 0.565)) or (wf_n >= 5 and (wf_pf < 0.96 or wf_prob < 0.525))
+        negative_wf_edge = (wf_n >= 10 and (wf_pf < 1.08 or wf_prob_intra < 0.565)) or (wf_n >= 5 and (wf_pf < 0.96 or wf_prob_intra < 0.525))
     else:
-        negative_wf_edge = wf_n >= 6 and wf_pf < 0.95
+        negative_wf_edge = (wf_n >= 6 and wf_pf < 0.95) or (wf_90d_n >= 12 and wf_90d_pf < 0.92 and wf_pf < 1.05)
     if negative_wf_edge:
         blended_prob = min(blended_prob, 0.58)
 
@@ -379,6 +389,7 @@ def calibrate_setup_prediction(
         "grade": grade,
         "execution_mode": execution_mode,
         "walk_forward": wf_stats,
+        "walk_forward_90d": wf_macro_90d,
         "ml_calibration": ml_cal,
     }
 
@@ -390,14 +401,19 @@ def classify_setup_archetype(
     funding_rate_pct: float,
     in_macro_zone: bool,
     squeeze_phase: str = "NEUTRAL",
+    cycle_phase: str = "",
 ) -> str:
     if side == "LONG":
         if squeeze_phase == "FIRING_SHORT_SQUEEZE":
             return "🚀 SHORT SQUEEZE FIRING"
+        if cycle_phase == "REVERSING_UP_FROM_LOW":
+            return "💎 90D BOTTOM REVERSAL LONG"
         if squeeze_phase == "GETTING_READY_LONG":
             return "⏳ COILING SHORT SQUEEZE"
         if squeeze_phase == "EXHAUSTED_DOWN_LONG_NEXT":
             return "🌱 CAPITULATION REVERSAL LONG"
+        if cycle_phase == "MULTI_MONTH_BASE_BREAKOUT":
+            return "🚀 90D BASE BREAKOUT LONG"
     else:
         if squeeze_phase == "FIRING_LONG_SQUEEZE":
             return "🩸 LONG FLUSH SQUEEZE"
@@ -621,6 +637,7 @@ class MarketSignalPredictor:
                 live_px,
                 coin_1h_closes=[float(c["close"]) for c in k1h],
                 btc_1h_closes=btc_1h_closes if symbol != "BTCUSDT" else None,
+                deriv=deriv,
             )
             traps_loc = evaluate_derivatives_traps(
                 mark_price=mark_px,
@@ -690,6 +707,8 @@ class MarketSignalPredictor:
             funding_pct=funding_pct,
             in_macro_zone=bool(macro.get("in_macro_zone")),
             ob_metrics=ob_live,
+            deriv=deriv,
+            macro=macro,
         )
 
         # Also evaluate 5m Tactical Scalp on ALL scanned candidates that are $10-slot eligible (<= $6 minNotional) or top Active Roster!
@@ -726,6 +745,8 @@ class MarketSignalPredictor:
                     trap_codes=traps.get("flag_codes", []),
                     in_htf_zone=bool(guard.get("in_htf_zone")),
                     ob_metrics=ob_live,
+                    deriv=deriv,
+                    macro=macro,
                 )
 
     @staticmethod
@@ -765,6 +786,8 @@ class MarketSignalPredictor:
         funding_pct: float,
         in_macro_zone: bool,
         ob_metrics: Optional[Dict[str, Any]] = None,
+        deriv: Optional[Dict[str, Any]] = None,
+        macro: Optional[Dict[str, Any]] = None,
     ) -> None:
         existing = self._has_open_signal(symbol, timeframe)
         if existing and existing["lifecycle"] in ("IN_TRADE", "TP1_LOCKED"):
@@ -859,15 +882,15 @@ class MarketSignalPredictor:
                 or (side == "SHORT" and obi_15 <= -0.08 and (summary.get("trend") == "DOWNTREND" or sq_phase_15 in ("FIRING_LONG_SQUEEZE", "GETTING_READY_SHORT")))
             )
             if aligned_mom:
-                cand_entry = round(live_price - 0.22 * atr, price_prec) if side == "LONG" else round(live_price + 0.22 * atr, price_prec)
-                cand_sl = round(cand_entry - 1.05 * atr, price_prec) if side == "LONG" else round(cand_entry + 1.05 * atr, price_prec)
+                cand_entry = round(live_price - 0.22 * atr, price_precision) if side == "LONG" else round(live_price + 0.22 * atr, price_precision)
+                cand_sl = round(cand_entry - 1.05 * atr, price_precision) if side == "LONG" else round(cand_entry + 1.05 * atr, price_precision)
                 cand_risk = max(abs(cand_entry - cand_sl), 1e-9)
                 cand_rr = abs(tp2_px - cand_entry) / cand_risk
                 if (side == "LONG" and tp2_px > cand_entry and cand_rr >= 2.0) or (side == "SHORT" and tp2_px < cand_entry and cand_rr >= 2.0):
                     entry_px = cand_entry
                     sl_px = cand_sl
-                    ez = [round(entry_px - 0.14 * atr, price_prec), round(entry_px + 0.14 * atr, price_prec)]
-                    tp1_px = round(entry_px + 1.35 * cand_risk, price_prec) if side == "LONG" else round(max(1e-8, entry_px - 1.35 * cand_risk), price_prec)
+                    ez = [round(entry_px - 0.14 * atr, price_precision), round(entry_px + 0.14 * atr, price_precision)]
+                    tp1_px = round(entry_px + 1.35 * cand_risk, price_precision) if side == "LONG" else round(max(1e-8, entry_px - 1.35 * cand_risk), price_precision)
 
         # Hygiene Gate 1: Never register a signal whose TP1 or SL has ALREADY been crossed by live_price!
         if side == "LONG" and (live_price <= sl_px or live_price >= tp1_px):
@@ -879,6 +902,7 @@ class MarketSignalPredictor:
         in_zone_now = (ez[0] - 0.20 * atr) <= live_price <= (ez[1] + 0.20 * atr)
         lifecycle = "ENTER_NOW" if (in_zone_now or dist_atr <= 0.38) else "ARMED"
 
+        cyc_90d = (macro or {}).get("cycle_90d") or verdict_pkg.get("cycle_90d") or {}
         archetype = classify_setup_archetype(
             side=side,
             structure=tf_pkg.get("structure", {}),
@@ -886,6 +910,7 @@ class MarketSignalPredictor:
             funding_rate_pct=funding_pct,
             in_macro_zone=in_macro_zone,
             squeeze_phase=sq_phase_15,
+            cycle_phase=str(cyc_90d.get("cycle_phase", "")),
         )
 
         liquidity_context = {
@@ -900,6 +925,23 @@ class MarketSignalPredictor:
             "obi": round(obi_15, 3),
             "obi_state": str(ob_m.get("obi_state", "BALANCED")),
             "squeeze_intel": sq_obj,
+        }
+        dv_15 = deriv or {}
+        st_15 = self.radar.market_state.get(symbol, {})
+        wf_90d_15 = pred.get("walk_forward_90d") or ((macro or {}).get("wf_90d_long" if side == "LONG" else "wf_90d_short"))
+        capital_context = {
+            "open_interest_usdt": round(float(dv_15.get("open_interest_usdt", 0.0) or 0.0), 0),
+            "oi_delta_1h_pct": round(float(dv_15.get("oi_delta_1h_pct", 0.0) or 0.0), 2),
+            "oi_delta_24h_pct": round(float(dv_15.get("oi_delta_24h_pct", 0.0) or 0.0), 2),
+            "quote_volume_24h": round(float(st_15.get("quote_volume_24h", 0.0) or 0.0), 0),
+            "cycle_pos_90d_pct": cyc_90d.get("cycle_pos_90d_pct"),
+            "cycle_badge": cyc_90d.get("cycle_badge", ""),
+            "cycle_phase": cyc_90d.get("cycle_phase", ""),
+            "going_up_from_price": cyc_90d.get("going_up_from_price"),
+            "low_90d": cyc_90d.get("low_90d"),
+            "high_90d": cyc_90d.get("high_90d"),
+            "wf_90d_win_rate_pct": (wf_90d_15 or {}).get("win_rate_pct"),
+            "wf_90d_samples": (wf_90d_15 or {}).get("sample_trades"),
         }
 
         eff_rr = round(abs(tp2_px - entry_px) / max(abs(entry_px - sl_px), 1e-9), 2)
@@ -953,6 +995,8 @@ class MarketSignalPredictor:
             "ml_calibration": ml_cal,
             "confluence_score": int(verdict_pkg.get("confluence_score", 65)),
             "walk_forward": pred.get("walk_forward", {}),
+            "walk_forward_90d": wf_90d_15,
+            "capital_context": capital_context,
             "entry_zone": ez,
             "entry_price": entry_px,
             "stop_loss": sl_px,
@@ -965,7 +1009,7 @@ class MarketSignalPredictor:
             "rationale": self._filter_directional_rationale(side, list(verdict_pkg.get("rationale", [])), archetype),
             "liquidity_context": liquidity_context,
             "management": play.get("management") or {},
-            "price_precision": price_prec,
+            "price_precision": price_precision,
             "created_ms": existing["created_ms"] if existing else now_ms,
             "updated_ms": now_ms,
             "expires_ms": now_ms + (90 * 60 * 1000 if timeframe == "15m" else 35 * 60 * 1000),
@@ -993,6 +1037,8 @@ class MarketSignalPredictor:
         trap_codes: List[str],
         in_htf_zone: bool,
         ob_metrics: Optional[Dict[str, Any]] = None,
+        deriv: Optional[Dict[str, Any]] = None,
+        macro: Optional[Dict[str, Any]] = None,
     ) -> None:
         existing = self._has_open_signal(symbol, "5m")
         if existing and existing["lifecycle"] in ("IN_TRADE", "TP1_LOCKED"):
@@ -1124,6 +1170,25 @@ class MarketSignalPredictor:
             "squeeze_intel": sq_st,
         }
 
+        cyc_5m = (macro or {}).get("cycle_90d") or {}
+        wf_90d_5m = (macro or {}).get("wf_90d_long" if side == "LONG" else "wf_90d_short")
+        dv_5m = deriv or {}
+        st_5m = self.radar.market_state.get(symbol, {})
+        capital_context_5m = {
+            "open_interest_usdt": round(float(dv_5m.get("open_interest_usdt", 0.0) or 0.0), 0),
+            "oi_delta_1h_pct": round(float(dv_5m.get("oi_delta_1h_pct", 0.0) or 0.0), 2),
+            "oi_delta_24h_pct": round(float(dv_5m.get("oi_delta_24h_pct", 0.0) or 0.0), 2),
+            "quote_volume_24h": round(float(st_5m.get("quote_volume_24h", 0.0) or 0.0), 0),
+            "cycle_pos_90d_pct": cyc_5m.get("cycle_pos_90d_pct"),
+            "cycle_badge": cyc_5m.get("cycle_badge", ""),
+            "cycle_phase": cyc_5m.get("cycle_phase", ""),
+            "going_up_from_price": cyc_5m.get("going_up_from_price"),
+            "low_90d": cyc_5m.get("low_90d"),
+            "high_90d": cyc_5m.get("high_90d"),
+            "wf_90d_win_rate_pct": (wf_90d_5m or {}).get("win_rate_pct"),
+            "wf_90d_samples": (wf_90d_5m or {}).get("sample_trades"),
+        }
+
         pred = calibrate_setup_prediction(
             confluence_score=max(long_sc, short_sc),
             counter_score=min(long_sc, short_sc),
@@ -1142,6 +1207,7 @@ class MarketSignalPredictor:
             liquidity_context=liquidity_context,
             obi=obi_val,
             squeeze_intel=sq_st,
+            wf_macro_90d=wf_90d_5m,
         )
         if pred["grade"] not in ("A+", "A"):
             return
@@ -1166,6 +1232,8 @@ class MarketSignalPredictor:
             "ml_calibration": pred.get("ml_calibration"),
             "confluence_score": int(verdict5.get("confluence_score", 68)),
             "walk_forward": wf,
+            "walk_forward_90d": wf_90d_5m,
+            "capital_context": capital_context_5m,
             "entry_zone": ez,
             "entry_price": entry_px,
             "stop_loss": float(play["stop_loss"]),

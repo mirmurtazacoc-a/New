@@ -4,10 +4,26 @@
 (function () {
   function fmtUsd(val) {
     const n = Number(val || 0);
-    if (n >= 1e9) return `$${(n / 1e9).toFixed(2)}B`;
-    if (n >= 1e6) return `$${(n / 1e6).toFixed(1)}M`;
-    if (n >= 1e3) return `$${(n / 1e3).toFixed(0)}K`;
-    return `$${n.toFixed(0)}`;
+    const a = Math.abs(n);
+    const sign = n < 0 ? '-' : '';
+    if (a >= 1e9) return `${sign}$${(a / 1e9).toFixed(2)}B`;
+    if (a >= 1e6) return `${sign}$${(a / 1e6).toFixed(1)}M`;
+    if (a >= 1e3) return `${sign}$${(a / 1e3).toFixed(0)}K`;
+    return `${sign}$${a.toFixed(0)}`;
+  }
+
+  function fmtSignedUsd(val) {
+    const n = Number(val || 0);
+    if (n === 0) return '$0';
+    return `${n > 0 ? '+' : ''}${fmtUsd(n)}`;
+  }
+
+  function fmtCoins(val) {
+    const n = Number(val || 0);
+    if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
+    if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+    return n.toFixed(n < 10 ? 2 : 0);
   }
 
   function formatCountdown(nextMs) {
@@ -449,11 +465,41 @@
 
       this._renderTrapPills(snap.traps, snap.squeeze_intel);
 
-      // Silent 4H / 1D Macro Strip
+      // Silent 4H / 1D Macro Strip + 90D Cycle Chip
       const b1d = document.getElementById('macro-1d-bias');
       b1d.textContent = m.bias_1d || 'RANGE';
       b1d.className =
         'chip-v ' + (m.bias_1d === 'BULLISH' ? 'badge-bull' : m.bias_1d === 'BEARISH' ? 'badge-bear' : 'badge-neutral');
+
+      const cyc90 = snap.coin_intel?.cycle_90d || m.cycle_90d || {};
+      const cycChip = document.getElementById('macro-90d-cycle');
+      if (cycChip) {
+        if (cyc90.available !== false && cyc90.cycle_pos_90d_pct !== undefined) {
+          const pos = Number(cyc90.cycle_pos_90d_pct);
+          const ph = cyc90.cycle_phase || '';
+          const tag =
+            ph === 'REVERSING_UP_FROM_LOW'
+              ? `🟢 ${pos.toFixed(0)}% (REVERSING ↑)`
+              : ph === 'AT_90D_LOWEST_FLOOR'
+              ? `💎 ${pos.toFixed(0)}% (90D LOW)`
+              : ph === 'MULTI_MONTH_BASE_BREAKOUT'
+              ? `🚀 ${pos.toFixed(0)}% (BASE BRK ↑)`
+              : ph === 'CYCLE_TOP_EXHAUSTION'
+              ? `⚠️ ${pos.toFixed(0)}% (90D HIGH)`
+              : `${pos.toFixed(0)}% OF 90D`;
+          cycChip.textContent = tag;
+          cycChip.className =
+            'chip-v mono ' +
+            (ph === 'REVERSING_UP_FROM_LOW' || ph === 'MULTI_MONTH_BASE_BREAKOUT' || ph === 'AT_90D_LOWEST_FLOOR'
+              ? 'badge-bull'
+              : ph === 'CYCLE_TOP_EXHAUSTION'
+              ? 'badge-bear'
+              : 'badge-neutral');
+          cycChip.title = cyc90.reversal_summary || '';
+        } else {
+          cycChip.textContent = '—';
+        }
+      }
 
       const t4h = document.getElementById('macro-4h-trend');
       t4h.textContent = m.trend_4h || 'RANGE';
@@ -506,11 +552,184 @@
       this._renderChartSmcBadges('hdr-1h-smc', snap.tf_1h?.structure, prec);
       const is1h = this.activeTab === 'tf1h';
       this._renderSmcVpSidebar(is1h ? snap.tf_1h?.structure : snap.tf_15m?.structure, prec, is1h ? '1H' : '15m');
+      this._renderCoinIntel(snap, prec);
 
       // Charts + Verdict + Calculator
       window.PerpPulseRiskCalc.updateSymbolContext(snap);
       this._renderVerdict(snap.verdict, isSymbolSwitch);
       window.PerpPulseCharts.loadSnapshot(snap, isSymbolSwitch);
+    }
+
+    _renderCoinIntel(snap, prec = 4) {
+      const ci = snap.coin_intel || {};
+      const d = snap.derivatives || {};
+      const t = snap.ticker || {};
+      const m = snap.macro || {};
+      const cyc = ci.cycle_90d || m.cycle_90d || {};
+      const setTxt = (id, txt, cls = null, title = null) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.textContent = txt;
+        if (cls !== null) el.className = cls;
+        if (title !== null) el.title = title;
+      };
+
+      const oiUsd = Number(ci.open_interest_usdt ?? d.open_interest_usdt ?? 0);
+      const oiCoins = Number(ci.open_interest_coins ?? d.open_interest_coins ?? 0);
+      const oiPctile = Number(ci.oi_30d_percentile ?? d.oi_30d_percentile ?? 50);
+      const baseSym = ci.base_asset || snap.meta?.baseAsset || snap.symbol.replace(/USDT$/, '');
+
+      setTxt('ci-oi-usd', oiUsd > 0 ? fmtUsd(oiUsd) : '—');
+      setTxt(
+        'ci-oi-sub',
+        `${fmtCoins(oiCoins)} ${baseSym} • 30D ${oiPctile.toFixed(0)}%ile`,
+        'sub muted',
+        `OI/24h Vol Ratio: ${ci.oi_to_vol_ratio_pct ?? '—'}%`
+      );
+
+      const d24Pct = Number(ci.oi_delta_24h_pct ?? d.oi_delta_24h_pct ?? 0);
+      const d24Usd = Number(ci.oi_delta_24h_usd ?? d.oi_delta_24h_usd ?? 0);
+      const d1hPct = Number(ci.oi_delta_1h_pct ?? d.oi_delta_1h_pct ?? 0);
+      const d7dPct = Number(ci.oi_delta_7d_pct ?? d.oi_delta_7d_pct ?? 0);
+      setTxt(
+        'ci-oi-flow-main',
+        `24H ${d24Pct >= 0 ? '+' : ''}${d24Pct.toFixed(1)}% (${fmtSignedUsd(d24Usd)})`,
+        'v ' + (d24Pct > 0.5 ? 'bull-txt' : d24Pct < -0.5 ? 'bear-txt' : '')
+      );
+      setTxt(
+        'ci-oi-flow-sub',
+        `1H ${d1hPct >= 0 ? '+' : ''}${d1hPct.toFixed(1)}% • 7D ${d7dPct >= 0 ? '+' : ''}${d7dPct.toFixed(1)}%`,
+        'sub muted'
+      );
+
+      const perpVol = Number(ci.perp_vol_24h_usd ?? t.quote_volume_24h ?? 0);
+      const spotVol = Number(ci.spot_vol_24h_usd ?? 0);
+      const combVol = Number(ci.combined_vol_24h_usd || perpVol + spotVol);
+      setTxt('ci-comb-vol', fmtUsd(combVol));
+      setTxt(
+        'ci-vol-split',
+        ci.has_spot ? `Perp ${fmtUsd(perpVol)} • Spot ${fmtUsd(spotVol)}` : `Perp ${fmtUsd(perpVol)} (Perp-Only)`,
+        'sub muted'
+      );
+
+      const net24 = Number(ci.net_taker_24h_usd ?? 0);
+      const net1h = Number(ci.net_taker_1h_usd ?? 0);
+      const tbPct = Number(ci.taker_buy_24h_pct ?? 50);
+      setTxt(
+        'ci-net-taker',
+        `${fmtSignedUsd(net24)} ${net24 >= 0 ? 'Buy' : 'Sell'}`,
+        'v ' + (net24 > 0 ? 'bull-txt' : net24 < 0 ? 'bear-txt' : '')
+      );
+      setTxt('ci-taker-sub', `1H ${fmtSignedUsd(net1h)} • ${tbPct.toFixed(1)}% Buyers`, 'sub muted');
+
+      const bid20 = Number(ci.bid_depth_20_usd ?? d.bid_depth_20_usd ?? 0);
+      const ask20 = Number(ci.ask_depth_20_usd ?? d.ask_depth_20_usd ?? 0);
+      setTxt(
+        'ci-book-walls',
+        bid20 > 0 || ask20 > 0 ? `B ${fmtUsd(bid20)} / A ${fmtUsd(ask20)}` : '—',
+        'v ' + (bid20 > ask20 * 1.15 ? 'bull-txt' : ask20 > bid20 * 1.15 ? 'bear-txt' : '')
+      );
+      const bWall = ci.largest_bid_wall || d.largest_bid_wall;
+      const aWall = ci.largest_ask_wall || d.largest_ask_wall;
+      const wallTxt =
+        bWall && aWall
+          ? (bWall.notional_usd >= aWall.notional_usd
+              ? `Bid Wall ${fmtUsd(bWall.notional_usd)} @ ${Number(bWall.price).toFixed(prec)}`
+              : `Ask Wall ${fmtUsd(aWall.notional_usd)} @ ${Number(aWall.price).toFixed(prec)}`)
+          : 'Top-20 resting liquidity';
+      setTxt('ci-wall-sub', wallTxt, 'sub muted');
+
+      const apr = Number(ci.funding_apr_pct ?? t.funding_apr_pct ?? 0);
+      const avgTr = Number(ci.avg_trade_usd ?? t.avg_trade_usd ?? 0);
+      const trCnt = Number(ci.trades_24h ?? t.trades_24h ?? 0);
+      setTxt(
+        'ci-carry-apr',
+        `${apr >= 0 ? '+' : ''}${apr.toFixed(1)}% APR`,
+        'v ' + (apr <= -15 ? 'bull-txt' : apr >= 35 ? 'bear-txt' : '')
+      );
+      setTxt(
+        'ci-trade-sub',
+        avgTr > 0 ? `Avg $${avgTr.toFixed(0)}/trade • ${fmtCoins(trCnt)} fills` : '—',
+        'sub muted'
+      );
+
+      // Whales vs Crowd L/S Bar
+      const wLong = Number(ci.whale_long_pct ?? d.whale_long_pct ?? 50);
+      const cLong = Number(ci.crowd_long_pct ?? d.crowd_long_pct ?? 50);
+      const smBias = ci.smart_money_bias || d.smart_money_bias || 'NEUTRAL';
+      setTxt('ci-whale-lbl', `🐋 Whales ${wLong.toFixed(1)}% L`, wLong >= 52 ? 'bull-txt' : wLong <= 48 ? 'bear-txt' : '');
+      setTxt(
+        'ci-smart-bias',
+        smBias === 'WHALES_LONG_VS_CROWD'
+          ? 'Whales Accumulating ↑'
+          : smBias === 'WHALES_SHORT_VS_CROWD'
+          ? 'Whales Hedging ↓'
+          : 'vs'
+      );
+      setTxt('ci-crowd-lbl', `👥 Crowd ${cLong.toFixed(1)}% L`);
+      const wFill = document.getElementById('ci-whale-fill');
+      if (wFill) wFill.style.width = `${Math.max(5, Math.min(95, wLong))}%`;
+
+      // 90-Day (3-Month) Cycle & Bottom Reversal Box
+      const cPos = Number(cyc.cycle_pos_90d_pct ?? 50);
+      const lo90 = cyc.low_90d ? Number(cyc.low_90d).toFixed(prec) : '—';
+      const hi90 = cyc.high_90d ? Number(cyc.high_90d).toFixed(prec) : '—';
+      const hDays = cyc.history_days ? `${Math.round(cyc.history_days)}D` : '90D';
+      const phase = cyc.cycle_phase || 'MID_CYCLE_RANGE';
+      const badgeCls =
+        phase === 'REVERSING_UP_FROM_LOW' || phase === 'MULTI_MONTH_BASE_BREAKOUT' || phase === 'AT_90D_LOWEST_FLOOR'
+          ? 'smc-mini-tag badge-bull mono'
+          : phase === 'CYCLE_TOP_EXHAUSTION'
+          ? 'smc-mini-tag badge-bear mono'
+          : 'smc-mini-tag badge-neutral mono';
+      setTxt('ci-cycle-badge', cyc.cycle_badge || `${hDays} SCAN`, badgeCls, cyc.reversal_summary || '');
+      setTxt('ci-90d-low', lo90);
+      setTxt('ci-90d-high', hi90);
+      setTxt(
+        'ci-90d-pos',
+        `${hDays} Pos: ${cPos.toFixed(1)}% (+${Number(cyc.gain_from_90d_low_pct || 0).toFixed(1)}% off low)`
+      );
+      const rFill = document.getElementById('ci-90d-fill');
+      const rDot = document.getElementById('ci-90d-dot');
+      if (rFill) rFill.style.width = `${Math.max(2, Math.min(98, cPos))}%`;
+      if (rDot) rDot.style.left = `${Math.max(2, Math.min(98, cPos))}%`;
+
+      const flr = cyc.accumulation_floor;
+      const upFrom = cyc.going_up_from_price;
+      let flrLine = 'Scanning multi-month swing lows...';
+      if (flr && upFrom) {
+        flrLine = `↑ From ${Number(upFrom).toFixed(prec)} (${flr.bounces}x Floor • Avg +${flr.avg_rally_pct}% bounce)`;
+      } else if (flr) {
+        flrLine = `Floor ${Number(flr.bottom).toFixed(prec)}–${Number(flr.top).toFixed(prec)} (${flr.bounces}x • Avg +${flr.avg_rally_pct}%)`;
+      } else if (upFrom) {
+        flrLine = `↑ Turning up from ${Number(upFrom).toFixed(prec)} (+${Number(cyc.going_up_gain_pct || 0).toFixed(1)}%)`;
+      }
+      setTxt('ci-going-up', flrLine, 'bull-txt', cyc.reversal_summary || '');
+
+      const lo30 = cyc.low_30d ? Number(cyc.low_30d).toFixed(prec) : '—';
+      const hi30 = cyc.high_30d ? Number(cyc.high_30d).toFixed(prec) : '—';
+      const poc90 = cyc.poc_90d ? Number(cyc.poc_90d).toFixed(prec) : '—';
+      setTxt('ci-30d-poc', `30D ${lo30}–${hi30} • POC ${poc90}`);
+
+      const wf90L = cyc.wf_90d_long || m.wf_90d_long;
+      const wf90S = cyc.wf_90d_short || m.wf_90d_short;
+      if (wf90L && wf90L.sample_trades > 0) {
+        const sPart = wf90S && wf90S.sample_trades > 0 ? ` | S: ${wf90S.win_rate_pct}% (${wf90S.sample_trades})` : '';
+        setTxt('ci-90d-bt', `L: ${wf90L.wins}W-${wf90L.losses}L (${wf90L.win_rate_pct}% WR)${sPart}`, 'accent-txt');
+      } else {
+        setTxt('ci-90d-bt', `${hDays} history loaded (${cyc.bars_4h || 0}×4H bars)`, 'accent-txt');
+      }
+
+      // Mirror compact summary to 3m/5m Scalp sidebar too
+      setTxt('sc-ci-badge', cyc.cycle_badge || `${cPos.toFixed(0)}% 90D`, badgeCls);
+      setTxt('sc-ci-oi', oiUsd > 0 ? fmtUsd(oiUsd) : '—');
+      setTxt(
+        'sc-ci-flow',
+        `${d24Pct >= 0 ? '+' : ''}${d24Pct.toFixed(1)}% OI • ${fmtSignedUsd(net24)}`,
+        d24Pct >= 0 && net24 >= 0 ? 'bull-txt' : d24Pct < 0 && net24 < 0 ? 'bear-txt' : ''
+      );
+      setTxt('sc-ci-pos', `${cPos.toFixed(1)}% (Lo ${lo90})`);
+      setTxt('sc-ci-floor', upFrom ? `↑ ${Number(upFrom).toFixed(prec)}` : lo90, 'bull-txt');
     }
 
     _renderTopTicker(t, prec) {
@@ -867,12 +1086,49 @@
             window.PerpPulseCharts.updateLiveCandle(msg.data.interval, c);
             if (this.snapshot) {
               this.snapshot.ticker.last_price = c.close;
-              this._renderTopTicker(this.snapshot.ticker, this.snapshot.meta?.pricePrecision ?? 4);
+              const prec = this.snapshot.meta?.pricePrecision ?? 4;
+              this._renderTopTicker(this.snapshot.ticker, prec);
+              const ci = this.snapshot.coin_intel;
+              if (ci) {
+                if (ci.open_interest_coins > 0) {
+                  ci.open_interest_usdt = ci.open_interest_coins * c.close;
+                  const elOi = document.getElementById('ci-oi-usd');
+                  if (elOi) elOi.textContent = fmtUsd(ci.open_interest_usdt);
+                  const elTopOi = document.getElementById('top-oi-val');
+                  if (elTopOi) elTopOi.textContent = fmtUsd(ci.open_interest_usdt);
+                }
+                const c90 = ci.cycle_90d;
+                if (c90 && c90.high_90d > c90.low_90d) {
+                  const pos = Math.max(0, Math.min(100, ((c.close - c90.low_90d) / (c90.high_90d - c90.low_90d)) * 100));
+                  const gain = ((c.close - c90.low_90d) / Math.max(c90.low_90d, 1e-12)) * 100;
+                  c90.cycle_pos_90d_pct = pos;
+                  c90.gain_from_90d_low_pct = gain;
+                  const posEl = document.getElementById('ci-90d-pos');
+                  const hDays = c90.history_days ? `${Math.round(c90.history_days)}D` : '90D';
+                  if (posEl) posEl.textContent = `${hDays} Pos: ${pos.toFixed(1)}% (+${gain.toFixed(1)}% off low)`;
+                  const rFill = document.getElementById('ci-90d-fill');
+                  const rDot = document.getElementById('ci-90d-dot');
+                  if (rFill) rFill.style.width = `${Math.max(2, Math.min(98, pos))}%`;
+                  if (rDot) rDot.style.left = `${Math.max(2, Math.min(98, pos))}%`;
+                }
+              }
             }
           } else if (msg.type === 'mark_tick' && msg.data?.symbol === this.activeSymbol) {
             if (this.snapshot) {
               Object.assign(this.snapshot.ticker, msg.data);
               this._renderTopTicker(this.snapshot.ticker, this.snapshot.meta?.pricePrecision ?? 4);
+              if (msg.data.live_oi_usdt && this.snapshot.coin_intel) {
+                this.snapshot.coin_intel.open_interest_usdt = msg.data.live_oi_usdt;
+                const elOi = document.getElementById('ci-oi-usd');
+                if (elOi) elOi.textContent = fmtUsd(msg.data.live_oi_usdt);
+                const elScOi = document.getElementById('sc-ci-oi');
+                if (elScOi) elScOi.textContent = fmtUsd(msg.data.live_oi_usdt);
+              }
+              if (msg.data.funding_apr_pct !== undefined && msg.data.funding_apr_pct !== null) {
+                const apr = Number(msg.data.funding_apr_pct);
+                const aprEl = document.getElementById('ci-carry-apr');
+                if (aprEl) aprEl.textContent = `${apr >= 0 ? '+' : ''}${apr.toFixed(1)}% APR`;
+              }
               if (msg.data.traps) this._renderTrapPills(msg.data.traps);
             }
           } else if (msg.type === 'predictions_update') {

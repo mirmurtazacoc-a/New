@@ -295,6 +295,87 @@ def test_volume_profile_poc_value_area_and_buy_sell_split() -> None:
     assert any(b["is_poc"] for b in vp["bins"])
 
 
+def test_90d_cycle_bottom_reversal_and_proven_accumulation_floor() -> None:
+    from backend.analyzer import analyze_90d_cycle_and_bottoms, analyze_silent_macro
+
+    k4h: List[Dict[str, Any]] = []
+    base_ms = 1_750_000_000_000
+    step_4h_ms = 4 * 3600 * 1000
+
+    # 540 x 4H bars = 90.0 days (3 months):
+    # Peak near 150 -> multi-month floor bounces near 100.0 (at bars 180 and 360) -> fresh turn UP from 100.4 to 105.0
+    for i in range(540):
+        if i < 90:
+            px = 132.0 + 18.0 * math.sin(i / 28.0)
+        elif i < 180:
+            px = 148.0 - (i - 90) * (48.0 / 90.0)
+        elif i < 230:
+            px = 100.0 + (i - 180) * (16.0 / 50.0)  # +16% rally off 100 floor
+        elif i < 360:
+            px = 116.0 - (i - 230) * (16.0 / 130.0)  # retest 100 floor
+        elif i < 420:
+            px = 100.0 + (i - 360) * (15.0 / 60.0)  # +15% second rally off 100 floor
+        elif i < 528:
+            px = 115.0 - (i - 420) * (14.6 / 108.0)  # third dip into 100.4 floor
+        else:
+            px = 100.4 + (i - 528) * 0.42  # fresh higher-low reversal up to ~105.0
+
+        op = px - 0.25 if i >= 528 else px + 0.15
+        hi = max(op, px) + 0.9
+        lo = min(op, px) - (0.3 if i >= 528 else 0.7)
+        t_open = base_ms + i * step_4h_ms
+        k4h.append(
+            {
+                "time": t_open // 1000,
+                "open_ms": t_open,
+                "close_ms": t_open + step_4h_ms - 1,
+                "open": round(op, 4),
+                "high": round(hi, 4),
+                "low": round(lo, 4),
+                "close": round(px, 4),
+                "volume": 2500.0 if abs(px - 101.0) < 2.5 else 1100.0,
+                "quote_volume": 250_000.0,
+                "taker_buy_base": 1400.0,
+                "taker_buy_quote": 140_000.0,
+                "is_closed": True,
+            }
+        )
+
+    live_px = k4h[-1]["close"]
+    deriv_mock = {
+        "oi_delta_24h_pct": 6.4,
+        "oi_delta_1h_pct": 1.5,
+        "taker_buy_sell_ratio": 1.14,
+        "smart_money_bias": "WHALES_LONG_VS_CROWD",
+    }
+    cyc = analyze_90d_cycle_and_bottoms(k4h, [], live_px, deriv=deriv_mock)
+    assert cyc["available"] is True
+    assert math.isclose(cyc["history_days"], 90.0, abs_tol=0.2)
+    assert cyc["low_90d"] < 101.0
+    assert cyc["high_90d"] > 148.0
+    assert 0.0 <= cyc["cycle_pos_90d_pct"] <= 25.0
+    assert cyc["accumulation_floor"] is not None
+    assert cyc["accumulation_floor"]["bounces"] >= 2
+    assert cyc["accumulation_floor"]["avg_rally_pct"] >= 6.0
+    assert cyc["going_up_from_price"] is not None
+    assert cyc["cycle_phase"] == "REVERSING_UP_FROM_LOW"
+
+    macro = analyze_silent_macro(k4h, [], live_px, deriv=deriv_mock)
+    assert "cycle_90d" in macro
+    assert macro["wf_90d_long"] is not None
+    assert "win_rate_pct" in macro["wf_90d_long"]
+
+
+def test_90d_cycle_short_history_new_listing_safety() -> None:
+    from backend.analyzer import analyze_90d_cycle_and_bottoms
+
+    short_4h = [_make_candle(i, 10.0, 10.5, 9.8, 10.2, v=500.0) for i in range(18)]
+    res = analyze_90d_cycle_and_bottoms(short_4h, [], 10.2)
+    assert res["available"] is True
+    assert math.isclose(res["history_days"], 3.0, abs_tol=0.2)
+    assert 0.0 <= res["cycle_pos_90d_pct"] <= 100.0
+
+
 @pytest.mark.asyncio
 async def test_live_binance_rest_connectivity_btc_and_bigtime() -> None:
     client = BinanceFuturesClient()

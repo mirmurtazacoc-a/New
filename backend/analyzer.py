@@ -1436,16 +1436,377 @@ def analyze_timeframe(
     }
 
 
+def analyze_90d_cycle_and_bottoms(
+    klines_4h: List[Dict[str, Any]],
+    klines_1d: List[Dict[str, Any]],
+    current_price: float,
+    deriv: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    2–3+ MONTH (90–120 DAY) CYCLE & PROVEN BOTTOM REVERSAL ENGINE:
+    Pinpoints exact multi-month lows & highs, 90D Cycle Position %, 90D Volume Profile (POC/VAL/VAH),
+    and Proven Accumulation Launchpads ("where coins get to lowest and from where they are going up")
+    strictly from completed historical candles (zero lookahead leakage).
+    """
+    px = float(current_price or 0.0)
+    if px <= 0:
+        if klines_4h:
+            px = float(klines_4h[-1]["close"])
+        elif klines_1d:
+            px = float(klines_1d[-1]["close"])
+
+    if not klines_4h and not klines_1d:
+        return {
+            "available": False,
+            "history_days": 0.0,
+            "bars_4h": 0,
+            "bars_1d": 0,
+            "low_90d": px,
+            "high_90d": px,
+            "low_30d": px,
+            "high_30d": px,
+            "low_7d": px,
+            "high_7d": px,
+            "cycle_pos_90d_pct": 50.0,
+            "cycle_pos_30d_pct": 50.0,
+            "gain_from_90d_low_pct": 0.0,
+            "drawdown_from_90d_high_pct": 0.0,
+            "days_since_90d_low": 0.0,
+            "days_since_90d_high": 0.0,
+            "poc_90d": px,
+            "val_90d": px,
+            "vah_90d": px,
+            "accumulation_floor": None,
+            "distribution_ceiling": None,
+            "going_up_from_price": None,
+            "going_up_gain_pct": 0.0,
+            "cycle_phase": "MID_CYCLE_RANGE",
+            "cycle_badge": "⚖️ LIMITED BACK HISTORY",
+            "reversal_up_score": 40,
+            "reversal_summary": "Awaiting multi-month kline history.",
+        }
+
+    k4 = klines_4h[-540:] if klines_4h else []
+    k1d = klines_1d[-120:] if klines_1d else []
+    history_days = round(max(len(k4) / 6.0, float(len(k1d))), 1)
+
+    def _bar_ms(bar: Dict[str, Any], prefer_close: bool = False) -> int:
+        raw_t = bar.get("close_ms" if prefer_close else "open_ms") or bar.get("close_time") or bar.get("time") or 0
+        val = int(raw_t)
+        return val * 1000 if 0 < val < 100_000_000_000 else val
+
+    now_ms = (
+        _bar_ms(k4[-1], prefer_close=True)
+        if k4
+        else (_bar_ms(k1d[-1], prefer_close=True) if k1d else int(time.time() * 1000))
+    )
+
+    # Primary 90-day range from 540 x 4H candles (or 90 x 1D fallback)
+    src_90d = k4 if len(k4) >= 18 else k1d[-90:]
+    lows_90 = np.array([float(c["low"]) for c in src_90d], dtype=float)
+    highs_90 = np.array([float(c["high"]) for c in src_90d], dtype=float)
+    closes_90 = np.array([float(c["close"]) for c in src_90d], dtype=float)
+
+    low_idx = int(np.argmin(lows_90))
+    high_idx = int(np.argmax(highs_90))
+    low_90d = float(lows_90[low_idx])
+    high_90d = float(highs_90[high_idx])
+
+    # Include 90-day 1D extremes if 1D covers slightly wider daily wicks
+    if k1d:
+        k1d_90 = k1d[-90:]
+        d_lo = float(min(float(c["low"]) for c in k1d_90))
+        d_hi = float(max(float(c["high"]) for c in k1d_90))
+        low_90d = min(low_90d, d_lo)
+        high_90d = max(high_90d, d_hi)
+
+    low_ts = _bar_ms(src_90d[low_idx]) or now_ms
+    high_ts = _bar_ms(src_90d[high_idx]) or now_ms
+    days_since_low = round(max(0.0, (now_ms - low_ts) / 86_400_000.0), 1)
+    days_since_high = round(max(0.0, (now_ms - high_ts) / 86_400_000.0), 1)
+
+    # 30-day & 7-day sub-cycles
+    src_30d = k4[-180:] if len(k4) >= 18 else k1d[-30:]
+    src_7d = k4[-42:] if len(k4) >= 6 else k1d[-7:]
+    low_30d = float(min(float(c["low"]) for c in src_30d)) if src_30d else low_90d
+    high_30d = float(max(float(c["high"]) for c in src_30d)) if src_30d else high_90d
+    low_7d = float(min(float(c["low"]) for c in src_7d)) if src_7d else low_30d
+    high_7d = float(max(float(c["high"]) for c in src_7d)) if src_7d else high_30d
+
+    low_120d = float(min(float(c["low"]) for c in k1d)) if k1d else low_90d
+    high_120d = float(max(float(c["high"]) for c in k1d)) if k1d else high_90d
+
+    rng_90 = max(high_90d - low_90d, 1e-12)
+    rng_30 = max(high_30d - low_30d, 1e-12)
+    cycle_pos_90d = round(max(0.0, min(100.0, (px - low_90d) / rng_90 * 100.0)), 1)
+    cycle_pos_30d = round(max(0.0, min(100.0, (px - low_30d) / rng_30 * 100.0)), 1)
+    gain_from_low_90d = round((px - low_90d) / max(low_90d, 1e-12) * 100.0, 2)
+    dd_from_high_90d = round((px - high_90d) / max(high_90d, 1e-12) * 100.0, 2)
+
+    # 90-Day Macro Volume Profile (POC / VAL / VAH)
+    vp_src = k4 if len(k4) >= 24 else k1d
+    vp_90d = compute_volume_profile(vp_src, num_bins=24, lookback_bars=540) if len(vp_src) >= 10 else {}
+    poc_90d = float(vp_90d.get("poc") or px)
+    val_90d = float(vp_90d.get("val") or low_30d)
+    vah_90d = float(vp_90d.get("vah") or high_30d)
+
+    # Proven Multi-Month Accumulation Launchpads & Distribution Ceilings (Chronological, Leak-Free)
+    accumulation_floor: Optional[Dict[str, Any]] = None
+    distribution_ceiling: Optional[Dict[str, Any]] = None
+
+    scan_bars = k4 if len(k4) >= 30 else k1d
+    if len(scan_bars) >= 20:
+        s_highs = np.array([float(c["high"]) for c in scan_bars], dtype=float)
+        s_lows = np.array([float(c["low"]) for c in scan_bars], dtype=float)
+        s_closes = np.array([float(c["close"]) for c in scan_bars], dtype=float)
+        atr_arr = compute_atr(s_highs, s_lows, s_closes, 14)
+        valid_atr = atr_arr[~np.isnan(atr_arr)]
+        med_atr = float(np.median(valid_atr)) if len(valid_atr) > 0 else px * 0.015
+        band_tol = max(px * 0.024, 1.35 * med_atr)
+
+        piv_lr = 5 if len(scan_bars) >= 60 else 3
+        fwd_horizon = 42 if scan_bars is k4 else 10  # ~7-10 days forward bounce window (completed bars only)
+        sh_piv, sl_piv = detect_pivots(scan_bars, left=piv_lr, right=piv_lr)
+
+        bounce_events: List[Dict[str, float]] = []
+        for p in sl_piv:
+            idx = int(p["index"])
+            if idx >= len(scan_bars) - piv_lr:
+                continue
+            lo_p = float(p["price"])
+            end_i = min(len(scan_bars), idx + 1 + fwd_horizon)
+            if end_i <= idx + 1:
+                continue
+            max_hi_after = float(np.max(s_highs[idx + 1 : end_i]))
+            rally_pct = (max_hi_after - lo_p) / max(lo_p, 1e-12) * 100.0
+            pos_in_90 = (lo_p - low_90d) / rng_90 * 100.0
+            if rally_pct >= 5.5 and pos_in_90 <= 55.0:
+                bounce_events.append({"price": lo_p, "rally_pct": rally_pct, "index": float(idx)})
+
+        # Always include the absolute 90D low if price already bounced >= 3% from it
+        if gain_from_low_90d >= 3.0 and not any(abs(b["price"] - low_90d) <= band_tol * 0.6 for b in bounce_events):
+            bounce_events.append({"price": low_90d, "rally_pct": gain_from_low_90d, "index": float(low_idx)})
+
+        if bounce_events:
+            bounce_events.sort(key=lambda x: x["price"])
+            clusters: List[List[Dict[str, float]]] = []
+            for ev in bounce_events:
+                placed = False
+                for cl in clusters:
+                    cl_mid = float(np.mean([x["price"] for x in cl]))
+                    if abs(ev["price"] - cl_mid) <= band_tol:
+                        cl.append(ev)
+                        placed = True
+                        break
+                if not placed:
+                    clusters.append([ev])
+
+            scored_floors: List[Dict[str, Any]] = []
+            for cl in clusters:
+                prices = [x["price"] for x in cl]
+                rallies = [x["rally_pct"] for x in cl]
+                mid_f = float(np.mean(prices))
+                bot_f = float(min(prices)) - 0.15 * med_atr
+                top_f = float(max(prices)) + 0.25 * med_atr
+                dist_pct = (px - mid_f) / max(mid_f, 1e-12) * 100.0
+                # Prefer high-bounce, low-cycle launchpads at or below live price
+                proximity_bonus = 18.0 if -3.0 <= dist_pct <= 18.0 else (8.0 if dist_pct > 18.0 else 4.0)
+                depth_bonus = max(0.0, (55.0 - ((mid_f - low_90d) / rng_90 * 100.0)) * 0.45)
+                strength = len(cl) * 14.0 + min(30.0, float(np.mean(rallies)) * 1.1) + proximity_bonus + depth_bonus
+                scored_floors.append(
+                    {
+                        "bottom": max(1e-12, bot_f),
+                        "top": top_f,
+                        "mid": mid_f,
+                        "bounces": len(cl),
+                        "avg_rally_pct": round(float(np.mean(rallies)), 1),
+                        "max_rally_pct": round(float(max(rallies)), 1),
+                        "distance_pct": round(dist_pct, 2),
+                        "strength": round(strength, 1),
+                    }
+                )
+            scored_floors.sort(key=lambda x: x["strength"], reverse=True)
+            accumulation_floor = scored_floors[0]
+
+        drop_events: List[Dict[str, float]] = []
+        for p in sh_piv:
+            idx = int(p["index"])
+            if idx >= len(scan_bars) - piv_lr:
+                continue
+            hi_p = float(p["price"])
+            end_i = min(len(scan_bars), idx + 1 + fwd_horizon)
+            if end_i <= idx + 1:
+                continue
+            min_lo_after = float(np.min(s_lows[idx + 1 : end_i]))
+            drop_pct = (hi_p - min_lo_after) / max(hi_p, 1e-12) * 100.0
+            pos_in_90 = (hi_p - low_90d) / rng_90 * 100.0
+            if drop_pct >= 5.5 and pos_in_90 >= 45.0:
+                drop_events.append({"price": hi_p, "drop_pct": drop_pct})
+
+        if drop_events:
+            drop_events.sort(key=lambda x: x["price"], reverse=True)
+            d_clusters: List[List[Dict[str, float]]] = []
+            for ev in drop_events:
+                placed = False
+                for cl in d_clusters:
+                    cl_mid = float(np.mean([x["price"] for x in cl]))
+                    if abs(ev["price"] - cl_mid) <= band_tol:
+                        cl.append(ev)
+                        placed = True
+                        break
+                if not placed:
+                    d_clusters.append([ev])
+            best_ceil = max(
+                d_clusters,
+                key=lambda cl: len(cl) * 14.0 + float(np.mean([x["drop_pct"] for x in cl])),
+            )
+            c_prices = [x["price"] for x in best_ceil]
+            c_drops = [x["drop_pct"] for x in best_ceil]
+            c_mid = float(np.mean(c_prices))
+            distribution_ceiling = {
+                "bottom": float(min(c_prices)) - 0.20 * med_atr,
+                "top": float(max(c_prices)) + 0.15 * med_atr,
+                "mid": c_mid,
+                "rejections": len(best_ceil),
+                "avg_drop_pct": round(float(np.mean(c_drops)), 1),
+                "distance_pct": round((c_mid - px) / max(px, 1e-12) * 100.0, 2),
+            }
+
+    # Recent structural turn & 4H trend confirmation
+    ma7_4h = px
+    ma25_4h = px
+    chg_12h_pct = 0.0
+    higher_low_turn = False
+    recent_swing_low = low_7d
+    if len(k4) >= 12:
+        c4 = np.array([float(c["close"]) for c in k4], dtype=float)
+        l4 = np.array([float(c["low"]) for c in k4], dtype=float)
+        m7 = compute_sma(c4, 7)
+        m25 = compute_sma(c4, 25)
+        if not np.isnan(m7[-1]):
+            ma7_4h = float(m7[-1])
+        if not np.isnan(m25[-1]):
+            ma25_4h = float(m25[-1])
+        chg_12h_pct = (px - float(c4[-4])) / max(float(c4[-4]), 1e-12) * 100.0
+        recent_swing_low = float(np.min(l4[-36:])) if len(l4) >= 36 else float(np.min(l4))
+        # Higher low in last 3 bars vs prior 12-bar swing low
+        if len(l4) >= 15:
+            prev_lo = float(np.min(l4[-15:-3]))
+            cur_lo = float(np.min(l4[-3:]))
+            higher_low_turn = cur_lo > prev_lo and px > cur_lo * 1.012
+
+    dv = deriv or {}
+    oi_d24 = float(dv.get("oi_delta_24h_pct", 0.0) or 0.0)
+    oi_d1h = float(dv.get("oi_delta_1h_pct", 0.0) or 0.0)
+    taker_r = float(dv.get("taker_buy_sell_ratio", 1.0) or 1.0)
+    sm_bias = str(dv.get("smart_money_bias", "NEUTRAL"))
+
+    capital_inflow_bull = oi_d24 >= 2.0 or oi_d1h >= 0.8 or taker_r >= 1.05 or sm_bias in ("WHALES_LONG_VS_CROWD", "WHALES_NET_LONG")
+    turning_up_now = (px >= ma7_4h and chg_12h_pct >= 0.6) or higher_low_turn or (px > ma25_4h and chg_12h_pct > 0)
+
+    near_accum_floor = bool(
+        accumulation_floor and -2.5 <= float(accumulation_floor["distance_pct"]) <= 12.5
+    )
+
+    going_up_from_price: Optional[float] = None
+    if turning_up_now or cycle_pos_90d <= 55.0:
+        if near_accum_floor and accumulation_floor:
+            going_up_from_price = float(min(recent_swing_low, accumulation_floor["mid"]) if recent_swing_low >= accumulation_floor["bottom"] * 0.98 else accumulation_floor["mid"])
+        else:
+            going_up_from_price = float(recent_swing_low if recent_swing_low <= px else low_7d)
+    going_up_gain_pct = round((px - going_up_from_price) / max(going_up_from_price, 1e-12) * 100.0, 2) if going_up_from_price else 0.0
+
+    # Classify Multi-Month Cycle Phase & Bottom Reversal Score (0–99)
+    rev_score = 45
+    if (cycle_pos_90d <= 35.0 or near_accum_floor) and turning_up_now:
+        cycle_phase = "REVERSING_UP_FROM_LOW"
+        cycle_badge = "🟢 REVERSING UP FROM 90D LOW"
+        rev_score = 74
+        rev_score += 8 if cycle_pos_90d <= 20.0 else 4
+        rev_score += min(9, (accumulation_floor["bounces"] * 3) if accumulation_floor else 3)
+        rev_score += 7 if capital_inflow_bull else 0
+        flr_txt = (
+            f"proven {accumulation_floor['bounces']}x floor (avg +{accumulation_floor['avg_rally_pct']:.0f}%)"
+            if accumulation_floor
+            else "multi-month low"
+        )
+        rev_summary = f"Turned UP +{going_up_gain_pct:.1f}% from {flr_txt}; {cycle_pos_90d:.0f}% of {history_days:.0f}D range."
+    elif cycle_pos_90d <= 16.0:
+        cycle_phase = "AT_90D_LOWEST_FLOOR"
+        cycle_badge = "💎 AT 90D LOWEST FLOOR"
+        rev_score = 66 + (6 if capital_inflow_bull else 0) + (5 if near_accum_floor else 0)
+        rev_summary = f"Testing {history_days:.0f}D lowest demand zone ({cycle_pos_90d:.0f}% cycle); await 15m/1H sweep & reclaim."
+    elif 16.0 < cycle_pos_90d <= 56.0 and px > ma25_4h and gain_from_low_90d >= 7.0 and (px >= ma7_4h or chg_12h_pct >= 0.0):
+        cycle_phase = "MULTI_MONTH_BASE_BREAKOUT"
+        cycle_badge = "🚀 BREAKING UP FROM 90D BASE"
+        rev_score = 71 + (7 if px >= poc_90d else 2) + (6 if capital_inflow_bull else 0)
+        rev_summary = f"Expanding +{gain_from_low_90d:.1f}% off {history_days:.0f}D low & holding above 4H MA25 ({cycle_pos_90d:.0f}% cycle)."
+    elif cycle_pos_90d >= 85.0:
+        cycle_phase = "CYCLE_TOP_EXHAUSTION"
+        cycle_badge = "⚠️ 90D CYCLE HIGH SUPPLY"
+        rev_score = 22
+        rev_summary = f"At {cycle_pos_90d:.0f}% of {history_days:.0f}D range ({dd_from_high_90d:+.1f}% from peak) — avoid late FOMO longs."
+    elif px >= ma25_4h:
+        cycle_phase = "MID_CYCLE_UPTREND"
+        cycle_badge = "📈 90D MID-CYCLE UPTREND"
+        rev_score = 60 + (5 if capital_inflow_bull else 0)
+        rev_summary = f"Constructive {history_days:.0f}D structure ({cycle_pos_90d:.0f}% of range, +{gain_from_low_90d:.1f}% above 90D low)."
+    elif px < ma25_4h and cycle_pos_90d < 45.0:
+        cycle_phase = "MID_CYCLE_DOWNTREND"
+        cycle_badge = "📉 BLEEDING TOWARD 90D FLOOR"
+        rev_score = 34
+        rev_summary = f"Below 4H MA25 at {cycle_pos_90d:.0f}% of {history_days:.0f}D range; wait for floor absorption."
+    else:
+        cycle_phase = "MID_CYCLE_RANGE"
+        cycle_badge = "⚖️ 90D FAIR-VALUE RANGE"
+        rev_score = 50
+        rev_summary = f"Trading near {history_days:.0f}D fair value ({cycle_pos_90d:.0f}% of 90D range)."
+
+    return {
+        "available": True,
+        "history_days": history_days,
+        "bars_4h": len(k4),
+        "bars_1d": len(k1d),
+        "low_90d": low_90d,
+        "high_90d": high_90d,
+        "low_120d": low_120d,
+        "high_120d": high_120d,
+        "low_30d": low_30d,
+        "high_30d": high_30d,
+        "low_7d": low_7d,
+        "high_7d": high_7d,
+        "cycle_pos_90d_pct": cycle_pos_90d,
+        "cycle_pos_30d_pct": cycle_pos_30d,
+        "gain_from_90d_low_pct": gain_from_low_90d,
+        "drawdown_from_90d_high_pct": dd_from_high_90d,
+        "days_since_90d_low": days_since_low,
+        "days_since_90d_high": days_since_high,
+        "poc_90d": poc_90d,
+        "val_90d": val_90d,
+        "vah_90d": vah_90d,
+        "accumulation_floor": accumulation_floor,
+        "distribution_ceiling": distribution_ceiling,
+        "going_up_from_price": going_up_from_price,
+        "going_up_gain_pct": going_up_gain_pct,
+        "cycle_phase": cycle_phase,
+        "cycle_badge": cycle_badge,
+        "reversal_up_score": int(max(5, min(98, rev_score))),
+        "reversal_summary": rev_summary,
+    }
+
+
 def analyze_silent_macro(
     klines_4h: List[Dict[str, Any]],
     klines_1d: List[Dict[str, Any]],
     current_price: float,
     coin_1h_closes: Optional[List[float]] = None,
     btc_1h_closes: Optional[List[float]] = None,
+    deriv: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     SILENT BACKGROUND SCANNER: Extracts compact 4H & 1D bias, MA stretch %, BTC sync,
-    and ONLY the nearest major 4H/1D S/R price bands. Never emits raw 4H/1D candles.
+    90-120D multi-month cycle bottoms/reversals, 90D walk-forward accuracy, and nearest 4H/1D S/R bands.
+    Never emits raw 4H/1D candles.
     """
     # 1D Macro Bias
     bias_1d = "RANGE"
@@ -1533,6 +1894,19 @@ def analyze_silent_macro(
         or abs(stretch_ma99_pct) >= config.OVEREXTENDED_4H_MA99_PCT
     )
 
+    cycle_90d = analyze_90d_cycle_and_bottoms(klines_4h, klines_1d, current_price, deriv=deriv)
+
+    # 90-Day (3-Month) Chronological Walk-Forward Backtest on 4H Bars (Zero Lookahead Leakage)
+    wf_90d_long: Optional[Dict[str, Any]] = None
+    wf_90d_short: Optional[Dict[str, Any]] = None
+    if klines_4h and len(klines_4h) >= 60:
+        from backend.signal_predictor import walk_forward_backtest
+
+        wf_90d_long = walk_forward_backtest(klines_4h[-540:], side="LONG", horizon_bars=18)
+        wf_90d_short = walk_forward_backtest(klines_4h[-540:], side="SHORT", horizon_bars=18)
+        cycle_90d["wf_90d_long"] = wf_90d_long
+        cycle_90d["wf_90d_short"] = wf_90d_short
+
     return {
         "bias_1d": bias_1d,
         "trend_4h": trend_4h,
@@ -1545,6 +1919,9 @@ def analyze_silent_macro(
         "nearest_ceiling": nearest_ceiling,
         "nearest_floor": nearest_floor,
         "projected_zones": projected_zones,
+        "cycle_90d": cycle_90d,
+        "wf_90d_long": wf_90d_long,
+        "wf_90d_short": wf_90d_short,
     }
 
 
@@ -1979,6 +2356,43 @@ def generate_master_verdict(
         long_pts -= 14
         reasons.insert(0, f"{sq.get('badge')}: {sq.get('reason')}")
 
+    # 5c) 90-Day (3-Month) Cycle Bottom Reversal & Real-Time Capital Flow Alignment
+    cyc90 = macro.get("cycle_90d") or {}
+    cyc_phase = str(cyc90.get("cycle_phase", ""))
+    oi_d24 = float(deriv.get("oi_delta_24h_pct", 0.0) or 0.0)
+    sm_bias = str(deriv.get("smart_money_bias", "NEUTRAL"))
+
+    if cyc_phase == "REVERSING_UP_FROM_LOW":
+        long_pts += 13
+        short_pts -= 9
+        reasons.insert(0, f"{cyc90.get('cycle_badge')}: {cyc90.get('reversal_summary')}")
+    elif cyc_phase == "MULTI_MONTH_BASE_BREAKOUT":
+        long_pts += 10
+        short_pts -= 6
+        reasons.append(f"{cyc90.get('cycle_badge')} ({cyc90.get('cycle_pos_90d_pct', 50):.0f}% of 90D range)")
+    elif cyc_phase == "AT_90D_LOWEST_FLOOR":
+        if s15.get("trend") == "UPTREND" or any(sw.get("direction") == "LONG" for sw in sweeps[-2:]):
+            long_pts += 11
+            short_pts -= 8
+            reasons.insert(0, f"{cyc90.get('cycle_badge')} + 15m bullish reclaim")
+        else:
+            short_pts -= 6
+    elif cyc_phase == "CYCLE_TOP_EXHAUSTION":
+        long_pts -= 11
+        short_pts += 8
+        reasons.append("Near 90D (3-Month) Cycle Peak — fade late FOMO longs")
+
+    # Capital Investment & Whale Positioning Confirmation
+    if oi_d24 >= 3.0 and (s15.get("trend") == "UPTREND" or cyc_phase in ("REVERSING_UP_FROM_LOW", "MULTI_MONTH_BASE_BREAKOUT")):
+        long_pts += 5
+        reasons.append(f"24h Capital Inflow +{oi_d24:.1f}% OI backing buyers")
+    elif oi_d24 >= 3.0 and s15.get("trend") == "DOWNTREND":
+        short_pts += 5
+    if sm_bias in ("WHALES_LONG_VS_CROWD", "WHALES_NET_LONG"):
+        long_pts += 4
+    elif sm_bias in ("WHALES_SHORT_VS_CROWD", "WHALES_NET_SHORT"):
+        short_pts += 4
+
     long_pts = int(max(5, min(98, long_pts)))
     short_pts = int(max(5, min(98, short_pts)))
 
@@ -2389,8 +2803,16 @@ def generate_master_verdict(
 
     sq_a_adj = (0.14 if sq_phase in ("FIRING_SHORT_SQUEEZE", "GETTING_READY_LONG", "EXHAUSTED_DOWN_LONG_NEXT") else (-0.18 if sq_phase in ("EXHAUSTED_UP_SHORT_NEXT", "FIRING_LONG_SQUEEZE") else 0.0))
     sq_b_adj = (0.14 if sq_phase in ("FIRING_LONG_SQUEEZE", "GETTING_READY_SHORT", "EXHAUSTED_UP_SHORT_NEXT") else (-0.18 if sq_phase in ("EXHAUSTED_DOWN_LONG_NEXT", "FIRING_SHORT_SQUEEZE") else 0.0))
-    a_liq_logit = (0.14 if liq_15m["liquidity_draw"] == "SHORT_LIQ_MAGNET_UP" else (-0.10 if liq_15m["liquidity_draw"] == "LONG_LIQ_MAGNET_DOWN" else 0.0)) + (0.06 if a_sl_protected else 0.0) + sq_a_adj
-    b_liq_logit = (0.14 if liq_15m["liquidity_draw"] == "LONG_LIQ_MAGNET_DOWN" else (-0.10 if liq_15m["liquidity_draw"] == "SHORT_LIQ_MAGNET_UP" else 0.0)) + (0.06 if b_sl_protected else 0.0) + sq_b_adj
+    cyc_a_adj = (
+        0.14 if cyc_phase == "REVERSING_UP_FROM_LOW"
+        else (0.10 if cyc_phase == "MULTI_MONTH_BASE_BREAKOUT" else (-0.16 if cyc_phase == "CYCLE_TOP_EXHAUSTION" else 0.0))
+    )
+    cyc_b_adj = (
+        0.12 if cyc_phase == "CYCLE_TOP_EXHAUSTION"
+        else (-0.15 if cyc_phase == "REVERSING_UP_FROM_LOW" else 0.0)
+    )
+    a_liq_logit = (0.14 if liq_15m["liquidity_draw"] == "SHORT_LIQ_MAGNET_UP" else (-0.10 if liq_15m["liquidity_draw"] == "LONG_LIQ_MAGNET_DOWN" else 0.0)) + (0.06 if a_sl_protected else 0.0) + sq_a_adj + cyc_a_adj
+    b_liq_logit = (0.14 if liq_15m["liquidity_draw"] == "LONG_LIQ_MAGNET_DOWN" else (-0.10 if liq_15m["liquidity_draw"] == "SHORT_LIQ_MAGNET_UP" else 0.0)) + (0.06 if b_sl_protected else 0.0) + sq_b_adj + cyc_b_adj
 
     play_a["prediction"] = calibrate_setup_prediction(
         confluence_score=long_pts,
@@ -2408,6 +2830,7 @@ def generate_master_verdict(
         timeframe="15m",
         liquidity_context=play_a["liquidity"],
         squeeze_intel=sq,
+        wf_macro_90d=macro.get("wf_90d_long"),
     )
     play_b["prediction"] = calibrate_setup_prediction(
         confluence_score=short_pts,
@@ -2425,6 +2848,7 @@ def generate_master_verdict(
         timeframe="15m",
         liquidity_context=play_b["liquidity"],
         squeeze_intel=sq,
+        wf_macro_90d=macro.get("wf_90d_short"),
     )
 
     # Final Verdict Resolution (Actionable & Decisive!)
@@ -2490,6 +2914,7 @@ def generate_master_verdict(
         "rationale": reasons[:5] if reasons else ["Neutral multi-timeframe consolidation; wait for zone sweep"],
         "liquidity_overview": liquidity_overview,
         "squeeze_intel": sq,
+        "cycle_90d": cyc90,
         "play_a": play_a,
         "play_b": play_b,
     }

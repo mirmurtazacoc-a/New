@@ -230,7 +230,7 @@
 
         <div class="sqz-metrics-grid mono">
           <div><span class="k">1m / 5m / 15m Velocity</span><strong class="v ${c5 >= 0 ? 'bull-txt' : 'bear-txt'}">${c1 >= 0 ? '+' : ''}${c1}% / ${c5 >= 0 ? '+' : ''}${c5}% / ${c15 >= 0 ? '+' : ''}${c15}%</strong></div>
-          <div><span class="k">Vol Surge / 24h Vol</span><strong class="v accent-txt">${Number(r.vol_surge_mult || 1).toFixed(1)}x • ${fmtUsdShort(r.quote_volume_24h)}</strong></div>
+          <div><span class="k">Vol Surge / 24h Vol / OI</span><strong class="v accent-txt">${Number(r.vol_surge_mult || 1).toFixed(1)}x • ${fmtUsdShort(r.quote_volume_24h)}${r.open_interest_usdt > 0 ? ' • OI ' + fmtUsdShort(r.open_interest_usdt) : ''}</strong></div>
           <div><span class="k">Taker Tape Flow</span><strong class="v ${tb >= 52 ? 'bull-txt' : tb <= 48 ? 'bear-txt' : ''}">${tb.toFixed(0)}% Buy / ${(100 - tb).toFixed(0)}% Sell</strong></div>
           <div><span class="k">AI Win Prob • E[R]</span><strong class="v bull-txt">${r.win_prob_pct}% • ${r.expected_r >= 0 ? '+' : ''}${r.expected_r}R</strong></div>
         </div>

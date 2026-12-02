@@ -41,10 +41,10 @@ DEFAULT_PINNED_WATCHLIST = [
 
 # Rate-Limit & Caching Guardrails
 MAX_WEIGHT_PER_MIN = 1800  # Soft ceiling below Binance 2400/min IP cap
-MAX_CONCURRENT_REST = 5
+MAX_CONCURRENT_REST = 8
 EXCHANGE_INFO_TTL_SEC = 6 * 3600  # Refresh every 6 hours
 FUNDING_INFO_TTL_SEC = 3600       # Refresh every 1 hour
-MACRO_SCAN_TTL_SEC = 60           # Refresh silent 4H/1D context every 60s
+MACRO_SCAN_TTL_SEC = 180          # Refresh 90-120D 4H/1D history every 3m (live price applied every tick)
 OI_HIST_TTL_SEC = 45
 
 # Default Risk & Scanner Floors

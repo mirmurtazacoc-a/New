@@ -233,9 +233,17 @@
       const gradeCls = s.grade === 'A+' ? 'aplus' : s.grade === 'A' ? 'a' : 'b';
       const cardBorder = s.grade === 'A+' ? 'grade-aplus' : s.grade === 'A' ? 'grade-a' : '';
       const wf = s.walk_forward || {};
+      const wf90 = s.walk_forward_90d || {};
+      const cap = s.capital_context || {};
+      const wf90Part =
+        wf90 && wf90.sample_trades > 0
+          ? ` • 90D: ${wf90.wins}W-${wf90.losses}L (${wf90.win_rate_pct}%)`
+          : '';
       const wfTxt =
         wf.sample_trades > 0
-          ? `Backtest: ${wf.wins}W-${wf.losses}L (${wf.win_rate_pct}% WR, PF ${wf.profit_factor})`
+          ? `BT: ${wf.wins}W-${wf.losses}L (${wf.win_rate_pct}%)${wf90Part}`
+          : wf90 && wf90.sample_trades > 0
+          ? `90D BT: ${wf90.wins}W-${wf90.losses}L (${wf90.win_rate_pct}% WR)`
           : 'Bayesian Prior Calibrated';
 
       const lcLabels = {
@@ -283,6 +291,18 @@
       const sqRowHtml =
         sq && sq.phase && sq.phase !== 'NEUTRAL'
           ? `<div style="margin-bottom:2px"><span class="sqz-pill ${sq.action_side === 'LONG' ? 'go-long' : 'go-short'}">${sq.badge} (${sq.score})</span> <span class="muted">${sq.reason || ''}</span></div>`
+          : '';
+      const capOiTxt =
+        cap.open_interest_usdt > 0
+          ? `OI $${cap.open_interest_usdt >= 1e9 ? (cap.open_interest_usdt / 1e9).toFixed(2) + 'B' : (cap.open_interest_usdt / 1e6).toFixed(1) + 'M'} (${cap.oi_delta_24h_pct >= 0 ? '+' : ''}${Number(cap.oi_delta_24h_pct || 0).toFixed(1)}% 24h)`
+          : '';
+      const capCycTxt =
+        cap.cycle_pos_90d_pct !== undefined && cap.cycle_pos_90d_pct !== null
+          ? `90D Cycle: ${Number(cap.cycle_pos_90d_pct).toFixed(0)}%${cap.going_up_from_price ? ` (↑ from ${Number(cap.going_up_from_price).toFixed(p)})` : ''}`
+          : '';
+      const capRowHtml =
+        capOiTxt || capCycTxt
+          ? `<div style="margin-bottom:3px;color:#cbd5e1">💰 <strong>${[capOiTxt, capCycTxt].filter(Boolean).join(' • ')}</strong></div>`
           : '';
 
       return `<article class="pred-sig-card ${cardBorder}">
@@ -332,6 +352,7 @@
         </div>
 
         <div class="pred-mgmt-bar mono">
+          ${capRowHtml}
           ${sqRowHtml}
           <div style="display:flex;justify-content:space-between;align-items:center;gap:4px">
             <span>🛡️ <strong>${slGuardTxt}</strong></span>

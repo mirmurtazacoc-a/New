@@ -592,6 +592,10 @@ class MarketDirectionalMoverEngine:
             disp_15m = float(mc.get("k_chg_15m", st.get("change_15m_pct", 0.0)) or 0.0)
             disp_tb = float(mc.get("impulse_taker_buy_pct", mc.get("taker_buy_pct", 50.0)) if is_long else mc.get("taker_buy_pct", 50.0))
 
+            dv_cached = (self.client._deriv_cache.get(sym) or (0.0, {}))[1] if hasattr(self.client, "_deriv_cache") else {}
+            oi_usdt_row = round(float(dv_cached.get("open_interest_usdt", st.get("open_interest_usdt", 0.0)) or 0.0), 0)
+            oi_d24_row = round(float(dv_cached.get("oi_delta_24h_pct", 0.0) or 0.0), 2)
+
             row = {
                 "symbol": sym,
                 "direction": verdict["direction"],
@@ -617,6 +621,8 @@ class MarketDirectionalMoverEngine:
                 "change_24h_pct": round(float(st.get("change_24h_pct", 0.0) or 0.0), 2),
                 "pos_24h_pct": max(0.0, min(100.0, pos24)),
                 "quote_volume_24h": round(float(st.get("quote_volume_24h", 0.0) or 0.0), 0),
+                "open_interest_usdt": oi_usdt_row,
+                "oi_delta_24h_pct": oi_d24_row,
                 "vol_surge_mult": round(max(float(st.get("vol_pace_5m_mult", 1.0) or 1.0), float(mc.get("rvol_5m", 1.0))), 2),
                 "taker_buy_pct": round(disp_tb, 1),
                 "funding_rate_pct": round(float(st.get("funding_rate_pct", 0.0) or 0.0), 4),

@@ -124,7 +124,7 @@ class PerpPulseHub:
         macro_task = self.binance.get_macro_klines_cached(sym, force=force_macro)
         prem_task = self.binance.get_premium_index(sym)
         t24_task = self.binance.get_ticker_24h(sym)
-        deriv_task = self.binance.get_derivatives_positioning(sym)
+        deriv_task = self.binance.get_derivatives_positioning(sym, include_deep_capital=True)
         btc_task = self._get_btc_1h_closes()
 
         k15, k1h, (k4h, k1d), prem, t24, deriv, btc_closes = await asyncio.gather(
@@ -148,6 +148,7 @@ class PerpPulseHub:
                 current_price=cur_px,
                 coin_1h_closes=coin_1h_closes_loc,
                 btc_1h_closes=btc_closes if sym != "BTCUSDT" else None,
+                deriv=deriv,
             )
             price_change_1h_loc = float(tf_1h_loc.get("summary", {}).get("bar_change_pct", 0.0) or 0.0)
             traps_loc = evaluate_derivatives_traps(
@@ -207,30 +208,117 @@ class PerpPulseHub:
         squeeze_intel = pkg["squeeze_intel"]
         verdict = pkg["verdict"]
 
+        now_ms = int(time.time() * 1000)
+        perp_vol_24h = float(t24.get("quote_volume_24h", radar_st.get("quote_volume_24h", 0.0)) or 0.0)
+        spot_obj = deriv.get("spot") or {}
+        spot_vol_24h = float(spot_obj.get("spot_volume_24h_usd", 0.0) or 0.0)
+        combined_vol_24h = round(perp_vol_24h + spot_vol_24h, 2)
+        oi_coins = float(deriv.get("open_interest_coins", 0.0) or 0.0)
+        oi_usdt = round(oi_coins * current_price, 2) if oi_coins > 0 else float(deriv.get("open_interest_usdt", 0.0) or 0.0)
+        fund_pct = float(prem.get("funding_rate_pct", 0.0) or 0.0)
+        fund_hrs = max(1, int(prem.get("funding_interval_hours", 8) or 8))
+        funding_apr_pct = round(fund_pct * (24.0 / fund_hrs) * 365.0, 2)
+
+        # Deterministic Dollar-Denominated Net Taker Capital Inflow/Outflow ($) from 15m & 1H bars
+        k15_1h = k15[-4:] if k15 else []
+        k15_24h = k15[-96:] if k15 else []
+        k1h_7d = k1h[-168:] if k1h else []
+        net_taker_1h_usd = round(sum(2.0 * float(c.get("taker_buy_quote", 0.0)) - float(c.get("quote_volume", 0.0)) for c in k15_1h), 2)
+        net_taker_24h_usd = round(sum(2.0 * float(c.get("taker_buy_quote", 0.0)) - float(c.get("quote_volume", 0.0)) for c in k15_24h), 2)
+        net_taker_7d_usd = round(sum(2.0 * float(c.get("taker_buy_quote", 0.0)) - float(c.get("quote_volume", 0.0)) for c in k1h_7d), 2)
+        q_24h_sum = sum(float(c.get("quote_volume", 0.0)) for c in k15_24h)
+        tb_24h_sum = sum(float(c.get("taker_buy_quote", 0.0)) for c in k15_24h)
+        taker_buy_24h_pct = round((tb_24h_sum / q_24h_sum * 100.0) if q_24h_sum > 0 else 50.0, 1)
+
+        onboard_ms = int(meta.get("onboardDate", 0) or 0)
+        onboard_days_ago = int(max(0, (now_ms - onboard_ms) // 86_400_000)) if onboard_ms > 0 else 0
+
+        coin_intel = {
+            "symbol": sym,
+            "base_asset": meta.get("baseAsset", sym.replace("USDT", "")),
+            "onboard_days_ago": onboard_days_ago,
+            # 1. Overall Capital Invested (Live Open Interest + Multi-Horizon Capital Flows)
+            "open_interest_usdt": oi_usdt,
+            "open_interest_coins": round(oi_coins, 4),
+            "oi_delta_1h_pct": float(deriv.get("oi_delta_1h_pct", 0.0) or 0.0),
+            "oi_delta_1h_usd": float(deriv.get("oi_delta_1h_usd", 0.0) or 0.0),
+            "oi_delta_24h_pct": float(deriv.get("oi_delta_24h_pct", 0.0) or 0.0),
+            "oi_delta_24h_usd": float(deriv.get("oi_delta_24h_usd", 0.0) or 0.0),
+            "oi_delta_7d_pct": float(deriv.get("oi_delta_7d_pct", 0.0) or 0.0),
+            "oi_delta_7d_usd": float(deriv.get("oi_delta_7d_usd", 0.0) or 0.0),
+            "oi_delta_30d_pct": float(deriv.get("oi_delta_30d_pct", 0.0) or 0.0),
+            "oi_30d_percentile": float(deriv.get("oi_30d_percentile", 50.0) or 50.0),
+            "oi_30d_low_usd": float(deriv.get("oi_30d_low_usd", 0.0) or 0.0),
+            "oi_30d_high_usd": float(deriv.get("oi_30d_high_usd", 0.0) or 0.0),
+            "oi_to_vol_ratio_pct": round((oi_usdt / perp_vol_24h * 100.0) if perp_vol_24h > 0 else 0.0, 1),
+            # 2. Real-Time Traded Capital Turnover (Perp + Spot) & Net Buyer/Seller Dollar Flow
+            "perp_vol_24h_usd": round(perp_vol_24h, 2),
+            "spot_vol_24h_usd": round(spot_vol_24h, 2),
+            "has_spot": bool(spot_obj.get("has_spot", False)),
+            "spot_price": float(spot_obj.get("spot_price", 0.0) or 0.0),
+            "combined_vol_24h_usd": combined_vol_24h,
+            "perp_share_pct": round((perp_vol_24h / combined_vol_24h * 100.0) if combined_vol_24h > 0 else 100.0, 1),
+            "trades_24h": int(t24.get("trades_24h", 0) or 0),
+            "spot_trades_24h": int(spot_obj.get("spot_trades_24h", 0) or 0),
+            "avg_trade_usd": round(float(t24.get("avg_trade_usd", 0.0) or 0.0), 2),
+            "vwap_24h": float(t24.get("vwap_24h", 0.0) or 0.0),
+            "net_taker_1h_usd": net_taker_1h_usd,
+            "net_taker_24h_usd": net_taker_24h_usd,
+            "net_taker_7d_usd": net_taker_7d_usd,
+            "taker_buy_24h_pct": taker_buy_24h_pct,
+            "taker_buy_sell_ratio": float(deriv.get("taker_buy_sell_ratio", 1.0) or 1.0),
+            # 3. Whales (Top Traders) vs Retail Crowd + Live Top-20 Book Walls + Funding Carry
+            "whale_long_pct": float(deriv.get("whale_long_pct", 50.0) or 50.0),
+            "whale_short_pct": float(deriv.get("whale_short_pct", 50.0) or 50.0),
+            "whale_ls_ratio": float(deriv.get("whale_ls_ratio", 1.0) or 1.0),
+            "crowd_long_pct": float(deriv.get("crowd_long_pct", 50.0) or 50.0),
+            "crowd_short_pct": float(deriv.get("crowd_short_pct", 50.0) or 50.0),
+            "crowd_ls_ratio": float(deriv.get("crowd_ls_ratio", 1.0) or 1.0),
+            "whale_vs_crowd_diff_pct": float(deriv.get("whale_vs_crowd_diff_pct", 0.0) or 0.0),
+            "smart_money_bias": str(deriv.get("smart_money_bias", "NEUTRAL")),
+            "bid_depth_20_usd": float(deriv.get("bid_depth_20_usd", 0.0) or 0.0),
+            "ask_depth_20_usd": float(deriv.get("ask_depth_20_usd", 0.0) or 0.0),
+            "book_bid_share_pct": float(deriv.get("book_bid_share_pct", 50.0) or 50.0),
+            "largest_bid_wall": deriv.get("largest_bid_wall"),
+            "largest_ask_wall": deriv.get("largest_ask_wall"),
+            "funding_rate_pct": fund_pct,
+            "funding_interval_hours": fund_hrs,
+            "funding_apr_pct": funding_apr_pct,
+            "short_liq_15m_usd": float(radar_st.get("short_liq_15m_usd", 0.0) or 0.0),
+            "long_liq_15m_usd": float(radar_st.get("long_liq_15m_usd", 0.0) or 0.0),
+            # 4. 90-Day (3-Month) Cycle & Bottom Reversal Intelligence
+            "cycle_90d": macro.get("cycle_90d") or {},
+        }
+
         snapshot = {
             "symbol": sym,
-            "timestamp_ms": int(time.time() * 1000),
+            "timestamp_ms": now_ms,
             "meta": meta,
             "pinned": sym in self.radar.pinned_symbols,
             "squeeze_intel": squeeze_intel,
+            "coin_intel": coin_intel,
             "ticker": {
                 "last_price": current_price,
                 "change_24h_pct": float(t24.get("change_24h_pct", radar_st.get("change_24h_pct", 0.0))),
-                "quote_volume_24h": float(t24.get("quote_volume_24h", radar_st.get("quote_volume_24h", 0.0))),
+                "quote_volume_24h": perp_vol_24h,
                 "high_24h": float(t24.get("high_24h", 0.0)),
                 "low_24h": float(t24.get("low_24h", 0.0)),
+                "vwap_24h": float(t24.get("vwap_24h", 0.0)),
+                "trades_24h": int(t24.get("trades_24h", 0) or 0),
+                "avg_trade_usd": round(float(t24.get("avg_trade_usd", 0.0) or 0.0), 2),
                 "mark_price": float(prem.get("mark_price", current_price)),
                 "index_price": float(prem.get("index_price", current_price)),
                 "basis_pct": float(traps["basis_pct"]),
-                "funding_rate_pct": float(prem.get("funding_rate_pct", 0.0)),
-                "funding_interval_hours": int(prem.get("funding_interval_hours", 8)),
+                "funding_rate_pct": fund_pct,
+                "funding_apr_pct": funding_apr_pct,
+                "funding_interval_hours": fund_hrs,
                 "next_funding_ms": int(prem.get("next_funding_ms", 0)),
                 "short_liq_15m_usd": float(radar_st.get("short_liq_15m_usd", 0.0)),
                 "long_liq_15m_usd": float(radar_st.get("long_liq_15m_usd", 0.0)),
             },
             "derivatives": deriv,
             "traps": traps,
-            "macro": macro,  # Compact badges & nearest 4H/1D zones ONLY
+            "macro": macro,  # Compact badges & nearest 4H/1D zones + 90D cycle summary
             "tf_15m": tf_15m,
             "tf_1h": tf_1h,
             "verdict": verdict,
@@ -368,6 +456,18 @@ class PerpPulseHub:
                     elif candle["time"] > candles[-1]["time"]:
                         candles.append(candle)
                 snap["ticker"]["last_price"] = candle["close"]
+                ci = snap.get("coin_intel")
+                if isinstance(ci, dict):
+                    live_px_tick = float(candle["close"])
+                    if float(ci.get("open_interest_coins", 0.0) or 0.0) > 0:
+                        ci["open_interest_usdt"] = round(float(ci["open_interest_coins"]) * live_px_tick, 2)
+                    c90 = ci.get("cycle_90d")
+                    if isinstance(c90, dict) and c90.get("high_90d", 0) > c90.get("low_90d", 0):
+                        lo90 = float(c90["low_90d"])
+                        hi90 = float(c90["high_90d"])
+                        c90["cycle_pos_90d_pct"] = round(max(0.0, min(100.0, (live_px_tick - lo90) / (hi90 - lo90) * 100.0)), 1)
+                        c90["gain_from_90d_low_pct"] = round((live_px_tick - lo90) / max(lo90, 1e-12) * 100.0, 2)
+                        c90["drawdown_from_90d_high_pct"] = round((live_px_tick - hi90) / max(hi90, 1e-12) * 100.0, 2)
             await self._broadcast({"type": "kline_tick", "data": data})
             if candle.get("is_closed"):
                 asyncio.create_task(self._refresh_and_push_active())
@@ -375,6 +475,8 @@ class PerpPulseHub:
         elif event_type == "mark_price":
             snap = self._active_snapshot
             traps_payload = None
+            live_oi_usdt = None
+            live_apr_pct = None
             if snap and snap.get("symbol") == self.active_symbol:
                 snap["ticker"]["mark_price"] = data["mark_price"]
                 snap["ticker"]["index_price"] = data["index_price"]
@@ -382,6 +484,16 @@ class PerpPulseHub:
                 snap["ticker"]["funding_rate_pct"] = round(data["funding_rate_pct"], 4)
                 snap["ticker"]["next_funding_ms"] = data["next_funding_ms"]
                 snap["ticker"]["funding_interval_hours"] = data["funding_interval_hours"]
+                hrs = max(1, int(data.get("funding_interval_hours", 8) or 8))
+                live_apr_pct = round(float(data["funding_rate_pct"]) * (24.0 / hrs) * 365.0, 2)
+                snap["ticker"]["funding_apr_pct"] = live_apr_pct
+                ci = snap.get("coin_intel")
+                if isinstance(ci, dict):
+                    ci["funding_rate_pct"] = round(float(data["funding_rate_pct"]), 4)
+                    ci["funding_apr_pct"] = live_apr_pct
+                    if float(ci.get("open_interest_coins", 0.0) or 0.0) > 0:
+                        live_oi_usdt = round(float(ci["open_interest_coins"]) * float(data["mark_price"]), 2)
+                        ci["open_interest_usdt"] = live_oi_usdt
                 traps_payload = evaluate_derivatives_traps(
                     mark_price=data["mark_price"],
                     index_price=data["index_price"],
@@ -398,6 +510,8 @@ class PerpPulseHub:
                     "type": "mark_tick",
                     "data": {
                         **data,
+                        "live_oi_usdt": live_oi_usdt,
+                        "funding_apr_pct": live_apr_pct,
                         "traps": traps_payload,
                     },
                 }

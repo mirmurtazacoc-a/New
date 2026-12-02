@@ -107,6 +107,7 @@ class BinanceFuturesClient:
         # Silent 4H / 1D & derivatives short-lived caches
         self._macro_cache: Dict[str, Tuple[float, List[Dict[str, Any]], List[Dict[str, Any]]]] = {}
         self._deriv_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._deep_cap_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
     async def ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -248,7 +249,7 @@ class BinanceFuturesClient:
     async def get_macro_klines_cached(
         self, symbol: str, force: bool = False
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """Fetch silent 4h & 1d klines with 60s backend cache."""
+        """Fetch 90-Day (540 x 4h = 3 months) & 120-Day (120 x 1d = 4 months) klines with 3m backend cache."""
         sym = symbol.upper()
         now = time.time()
         cached = self._macro_cache.get(sym)
@@ -256,7 +257,7 @@ class BinanceFuturesClient:
             return cached[1], cached[2]
 
         k4h, k1d = await asyncio.gather(
-            self.get_klines(sym, "4h", limit=180),
+            self.get_klines(sym, "4h", limit=540),
             self.get_klines(sym, "1d", limit=120),
         )
         self._macro_cache[sym] = (now, k4h, k1d)
@@ -295,39 +296,74 @@ class BinanceFuturesClient:
         data = await self._get("/fapi/v1/ticker/24hr", params={"symbol": symbol.upper()}, allow_when_heavy=True)
         if not isinstance(data, dict):
             return {}
+        qvol = float(data.get("quoteVolume", 0.0) or 0.0)
+        trades = int(data.get("count", 0) or 0)
         return {
             "symbol": symbol.upper(),
             "last_price": float(data.get("lastPrice", 0.0) or 0.0),
+            "open_24h": float(data.get("openPrice", 0.0) or 0.0),
+            "vwap_24h": float(data.get("weightedAvgPrice", 0.0) or 0.0),
+            "change_24h_abs": float(data.get("priceChange", 0.0) or 0.0),
             "change_24h_pct": float(data.get("priceChangePercent", 0.0) or 0.0),
-            "quote_volume_24h": float(data.get("quoteVolume", 0.0) or 0.0),
+            "base_volume_24h": float(data.get("volume", 0.0) or 0.0),
+            "quote_volume_24h": qvol,
+            "trades_24h": trades,
+            "avg_trade_usd": round(qvol / trades, 2) if trades > 0 else 0.0,
             "high_24h": float(data.get("highPrice", 0.0) or 0.0),
             "low_24h": float(data.get("lowPrice", 0.0) or 0.0),
         }
 
-    async def get_derivatives_positioning(self, symbol: str, force: bool = False) -> Dict[str, Any]:
-        """Fetch Open Interest, 15m/1H OI Delta %, and Taker Buy/Sell Ratio (cached 45s)."""
+    async def get_derivatives_positioning(
+        self, symbol: str, force: bool = False, include_deep_capital: bool = False
+    ) -> Dict[str, Any]:
+        """
+        Fetch Open Interest ($ & coins), 5m/15m/1H/24H/7D/30D Capital Inflow/Outflow,
+        Taker Buy/Sell $ Flow, and (when include_deep_capital=True) Top Whale Position L/S %,
+        Global Crowd L/S %, Spot 24h Capital Turnover, and Order Book Wall Depth $.
+        """
         sym = symbol.upper()
         now = time.time()
-        cached = self._deriv_cache.get(sym)
-        if not force and cached and (now - cached[0]) < config.OI_HIST_TTL_SEC:
-            return cached[1]
+        if include_deep_capital:
+            deep_c = self._deep_cap_cache.get(sym)
+            if not force and deep_c and (now - deep_c[0]) < 25.0:
+                return deep_c[1]
+        else:
+            cached = self._deriv_cache.get(sym)
+            if not force and cached and (now - cached[0]) < config.OI_HIST_TTL_SEC:
+                return cached[1]
 
-        oi_now_task = self._get("/fapi/v1/openInterest", params={"symbol": sym})
+        oi_now_task = self._get("/fapi/v1/openInterest", params={"symbol": sym}, allow_when_heavy=include_deep_capital)
         oi_hist_15m_task = self._get(
             "/futures/data/openInterestHist",
             params={"symbol": sym, "period": "15m", "limit": 6},
+            allow_when_heavy=include_deep_capital,
         )
         oi_hist_5m_task = self._get(
             "/futures/data/openInterestHist",
             params={"symbol": sym, "period": "5m", "limit": 3},
         )
+        oi_hist_1d_task = self._get(
+            "/futures/data/openInterestHist",
+            params={"symbol": sym, "period": "1d", "limit": 30},
+        )
         taker_task = self._get(
             "/futures/data/takerlongshortRatio",
-            params={"symbol": sym, "period": "15m", "limit": 4},
+            params={"symbol": sym, "period": "15m", "limit": 8},
+            allow_when_heavy=include_deep_capital,
         )
-        results = await asyncio.gather(
-            oi_now_task, oi_hist_15m_task, taker_task, oi_hist_5m_task, return_exceptions=True
-        )
+
+        tasks: List[Any] = [oi_now_task, oi_hist_15m_task, taker_task, oi_hist_5m_task, oi_hist_1d_task]
+        if include_deep_capital:
+            tasks.extend(
+                [
+                    self._get("/futures/data/topLongShortPositionRatio", params={"symbol": sym, "period": "15m", "limit": 2}, allow_when_heavy=True),
+                    self._get("/futures/data/globalLongShortAccountRatio", params={"symbol": sym, "period": "15m", "limit": 2}, allow_when_heavy=True),
+                    self._get("/fapi/v1/depth", params={"symbol": sym, "limit": 20}, allow_when_heavy=True),
+                    self._fetch_spot_24h_safe(sym),
+                ]
+            )
+
+        results = await asyncio.gather(*tasks, return_exceptions=True)
 
         oi_coins = 0.0
         if isinstance(results[0], dict):
@@ -337,6 +373,7 @@ class BinanceFuturesClient:
         oi_delta_5m_pct = 0.0
         oi_delta_15m_pct = 0.0
         oi_delta_1h_pct = 0.0
+        oi_delta_1h_usd = 0.0
         hist = results[1] if isinstance(results[1], list) else []
         if hist:
             latest_val = float(hist[-1].get("sumOpenInterestValue", 0.0) or 0.0)
@@ -350,8 +387,11 @@ class BinanceFuturesClient:
                     oi_delta_15m_pct = ((latest_coins - prev_15m) / prev_15m) * 100.0
             idx_1h = max(0, len(hist) - 5)
             prev_1h = float(hist[idx_1h].get("sumOpenInterest", 0.0) or 0.0)
+            prev_1h_val = float(hist[idx_1h].get("sumOpenInterestValue", 0.0) or 0.0)
             if prev_1h > 0:
                 oi_delta_1h_pct = ((latest_coins - prev_1h) / prev_1h) * 100.0
+            if prev_1h_val > 0 and latest_val > 0:
+                oi_delta_1h_usd = latest_val - prev_1h_val
 
         hist_5m = results[3] if isinstance(results[3], list) else []
         if len(hist_5m) >= 2:
@@ -359,29 +399,178 @@ class BinanceFuturesClient:
             c5_prev = float(hist_5m[-2].get("sumOpenInterest", 0.0) or 0.0)
             if c5_prev > 0:
                 oi_delta_5m_pct = ((c5_now - c5_prev) / c5_prev) * 100.0
+            if oi_usdt <= 0:
+                oi_usdt = float(hist_5m[-1].get("sumOpenInterestValue", 0.0) or 0.0)
+
+        # 24H, 7D & 30D Open Interest Capital Flow ($ and %)
+        oi_delta_24h_pct = 0.0
+        oi_delta_24h_usd = 0.0
+        oi_delta_7d_pct = 0.0
+        oi_delta_7d_usd = 0.0
+        oi_delta_30d_pct = 0.0
+        oi_30d_percentile = 50.0
+        oi_30d_high_usd = oi_usdt
+        oi_30d_low_usd = oi_usdt
+        hist_1d = results[4] if isinstance(results[4], list) else []
+        if hist_1d:
+            vals_1d = [float(x.get("sumOpenInterestValue", 0.0) or 0.0) for x in hist_1d if float(x.get("sumOpenInterestValue", 0.0) or 0.0) > 0]
+            coins_1d = [float(x.get("sumOpenInterest", 0.0) or 0.0) for x in hist_1d if float(x.get("sumOpenInterest", 0.0) or 0.0) > 0]
+            cur_val = oi_usdt if oi_usdt > 0 else (vals_1d[-1] if vals_1d else 0.0)
+            cur_c = oi_coins if oi_coins > 0 else (coins_1d[-1] if coins_1d else 0.0)
+            if oi_usdt <= 0 and cur_val > 0:
+                oi_usdt = cur_val
+            if len(vals_1d) >= 2 and cur_val > 0:
+                p24_v = vals_1d[-2]
+                p24_c = coins_1d[-2] if len(coins_1d) >= 2 else 0.0
+                oi_delta_24h_usd = cur_val - p24_v
+                oi_delta_24h_pct = (((cur_c - p24_c) / p24_c) * 100.0) if p24_c > 0 else (((cur_val - p24_v) / p24_v) * 100.0)
+            if len(vals_1d) >= 7 and cur_val > 0:
+                p7_v = vals_1d[-7]
+                p7_c = coins_1d[-7] if len(coins_1d) >= 7 else 0.0
+                oi_delta_7d_usd = cur_val - p7_v
+                oi_delta_7d_pct = (((cur_c - p7_c) / p7_c) * 100.0) if p7_c > 0 else (((cur_val - p7_v) / p7_v) * 100.0)
+            if len(vals_1d) >= 3 and cur_val > 0:
+                p30_v = vals_1d[0]
+                p30_c = coins_1d[0] if coins_1d else 0.0
+                oi_delta_30d_pct = (((cur_c - p30_c) / p30_c) * 100.0) if p30_c > 0 else (((cur_val - p30_v) / p30_v) * 100.0)
+                oi_30d_high_usd = max(max(vals_1d), cur_val)
+                oi_30d_low_usd = min(min(vals_1d), cur_val)
+                if oi_30d_high_usd > oi_30d_low_usd:
+                    oi_30d_percentile = ((cur_val - oi_30d_low_usd) / (oi_30d_high_usd - oi_30d_low_usd)) * 100.0
 
         taker_ratio = 1.0
         taker_buy_vol = 0.0
         taker_sell_vol = 0.0
+        taker_2h_buy_vol = 0.0
+        taker_2h_sell_vol = 0.0
         taker_rows = results[2] if isinstance(results[2], list) else []
         if taker_rows:
             last_t = taker_rows[-1]
             taker_ratio = float(last_t.get("buySellRatio", 1.0) or 1.0)
             taker_buy_vol = float(last_t.get("buyVol", 0.0) or 0.0)
             taker_sell_vol = float(last_t.get("sellVol", 0.0) or 0.0)
+            taker_2h_buy_vol = sum(float(x.get("buyVol", 0.0) or 0.0) for x in taker_rows)
+            taker_2h_sell_vol = sum(float(x.get("sellVol", 0.0) or 0.0) for x in taker_rows)
 
-        snapshot = {
+        snapshot: Dict[str, Any] = {
             "open_interest_coins": oi_coins,
-            "open_interest_usdt": oi_usdt,
-            "oi_delta_5m_pct": oi_delta_5m_pct,
-            "oi_delta_15m_pct": oi_delta_15m_pct,
-            "oi_delta_1h_pct": oi_delta_1h_pct,
-            "taker_buy_sell_ratio": taker_ratio,
+            "open_interest_usdt": round(oi_usdt, 2),
+            "oi_delta_5m_pct": round(oi_delta_5m_pct, 3),
+            "oi_delta_15m_pct": round(oi_delta_15m_pct, 3),
+            "oi_delta_1h_pct": round(oi_delta_1h_pct, 3),
+            "oi_delta_1h_usd": round(oi_delta_1h_usd, 2),
+            "oi_delta_24h_pct": round(oi_delta_24h_pct, 2),
+            "oi_delta_24h_usd": round(oi_delta_24h_usd, 2),
+            "oi_delta_7d_pct": round(oi_delta_7d_pct, 2),
+            "oi_delta_7d_usd": round(oi_delta_7d_usd, 2),
+            "oi_delta_30d_pct": round(oi_delta_30d_pct, 2),
+            "oi_30d_percentile": round(oi_30d_percentile, 1),
+            "oi_30d_high_usd": round(oi_30d_high_usd, 2),
+            "oi_30d_low_usd": round(oi_30d_low_usd, 2),
+            "taker_buy_sell_ratio": round(taker_ratio, 4),
             "taker_buy_vol": taker_buy_vol,
             "taker_sell_vol": taker_sell_vol,
+            "taker_2h_buy_coins": taker_2h_buy_vol,
+            "taker_2h_sell_coins": taker_2h_sell_vol,
         }
+
+        if include_deep_capital and len(results) >= 9:
+            # Top Trader (Whale) Position Ratio
+            whale_l_pct = 50.0
+            whale_s_pct = 50.0
+            whale_ratio = 1.0
+            if isinstance(results[5], list) and results[5]:
+                w_last = results[5][-1]
+                whale_l_pct = float(w_last.get("longAccount", 0.5) or 0.5) * 100.0
+                whale_s_pct = float(w_last.get("shortAccount", 0.5) or 0.5) * 100.0
+                whale_ratio = float(w_last.get("longShortRatio", 1.0) or 1.0)
+
+            # Global Retail Account Ratio
+            crowd_l_pct = 50.0
+            crowd_s_pct = 50.0
+            crowd_ratio = 1.0
+            if isinstance(results[6], list) and results[6]:
+                c_last = results[6][-1]
+                crowd_l_pct = float(c_last.get("longAccount", 0.5) or 0.5) * 100.0
+                crowd_s_pct = float(c_last.get("shortAccount", 0.5) or 0.5) * 100.0
+                crowd_ratio = float(c_last.get("longShortRatio", 1.0) or 1.0)
+
+            # Top-20 Live Order Book Depth & Biggest Whale Walls
+            bid_depth_20_usd = 0.0
+            ask_depth_20_usd = 0.0
+            max_bid_wall = {"price": 0.0, "usd": 0.0}
+            max_ask_wall = {"price": 0.0, "usd": 0.0}
+            if isinstance(results[7], dict):
+                for p_s, q_s in results[7].get("bids", [])[:20]:
+                    p_f, q_f = float(p_s), float(q_s)
+                    u = p_f * q_f
+                    bid_depth_20_usd += u
+                    if u > max_bid_wall["usd"]:
+                        max_bid_wall = {"price": p_f, "usd": round(u, 2)}
+                for p_s, q_s in results[7].get("asks", [])[:20]:
+                    p_f, q_f = float(p_s), float(q_s)
+                    u = p_f * q_f
+                    ask_depth_20_usd += u
+                    if u > max_ask_wall["usd"]:
+                        max_ask_wall = {"price": p_f, "usd": round(u, 2)}
+
+            tot_book = bid_depth_20_usd + ask_depth_20_usd
+            book_bid_pct = (bid_depth_20_usd / tot_book * 100.0) if tot_book > 0 else 50.0
+
+            spot_info = results[8] if isinstance(results[8], dict) else {"has_spot": False, "spot_volume_24h_usd": 0.0}
+            whale_vs_crowd_edge = round(whale_l_pct - crowd_l_pct, 1)
+            if whale_vs_crowd_edge >= 6.0:
+                smart_money_bias = "WHALES_LONG_VS_CROWD"
+            elif whale_vs_crowd_edge <= -6.0:
+                smart_money_bias = "WHALES_SHORT_VS_CROWD"
+            elif whale_l_pct >= 56.0:
+                smart_money_bias = "WHALES_NET_LONG"
+            elif whale_s_pct >= 56.0:
+                smart_money_bias = "WHALES_NET_SHORT"
+            else:
+                smart_money_bias = "BALANCED"
+
+            snapshot.update(
+                {
+                    "whale_long_pct": round(whale_l_pct, 1),
+                    "whale_short_pct": round(whale_s_pct, 1),
+                    "whale_ls_ratio": round(whale_ratio, 3),
+                    "crowd_long_pct": round(crowd_l_pct, 1),
+                    "crowd_short_pct": round(crowd_s_pct, 1),
+                    "crowd_ls_ratio": round(crowd_ratio, 3),
+                    "whale_vs_crowd_diff_pct": whale_vs_crowd_edge,
+                    "smart_money_bias": smart_money_bias,
+                    "bid_depth_20_usd": round(bid_depth_20_usd, 2),
+                    "ask_depth_20_usd": round(ask_depth_20_usd, 2),
+                    "book_bid_share_pct": round(book_bid_pct, 1),
+                    "largest_bid_wall": max_bid_wall,
+                    "largest_ask_wall": max_ask_wall,
+                    "spot": spot_info,
+                }
+            )
+            self._deep_cap_cache[sym] = (now, snapshot)
+
         self._deriv_cache[sym] = (now, snapshot)
         return snapshot
+
+    async def _fetch_spot_24h_safe(self, symbol: str) -> Dict[str, Any]:
+        """Fetch live Spot 24h capital volume for the same base asset if listed on Binance Spot."""
+        try:
+            session = await self.ensure_session()
+            url = f"https://api.binance.com/api/v3/ticker/24hr?symbol={symbol.upper()}"
+            async with self._sem:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=4)) as resp:
+                    if resp.status != 200:
+                        return {"has_spot": False, "spot_volume_24h_usd": 0.0}
+                    d = await resp.json()
+                    return {
+                        "has_spot": True,
+                        "spot_price": float(d.get("lastPrice", 0.0) or 0.0),
+                        "spot_volume_24h_usd": round(float(d.get("quoteVolume", 0.0) or 0.0), 2),
+                        "spot_trades_24h": int(d.get("count", 0) or 0),
+                    }
+        except Exception:
+            return {"has_spot": False, "spot_volume_24h_usd": 0.0}
 
     async def get_orderbook_snapshot(self, symbol: str, limit: int = 10) -> Dict[str, Any]:
         """Fetch initial Top-10 depth + bookTicker for Tab 2 Scalping initialization."""
