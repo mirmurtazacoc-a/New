@@ -165,7 +165,7 @@ def test_dynamic_30_coin_roster_rotation_and_volume_floor() -> None:
     radar.ingest_force_order({"o": {"s": "COIN0USDT", "S": "BUY", "q": "15000", "ap": "10.0"}})
 
     roster = radar.rebuild_active_roster()
-    assert len(roster) <= 30
+    assert len(roster) <= 60
     assert "MICROUSDT" not in roster
     for p in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BIGTIMEUSDT"):
         assert roster[p] == "PINNED"
@@ -308,7 +308,7 @@ async def test_live_market_radar_routed_stream_handshake() -> None:
         assert len(radar.market_state) >= 50
         roster = radar.rebuild_active_roster()
         await radar._sync_tier2_subscriptions()
-        assert 20 <= len(roster) <= 30
+        assert 20 <= len(roster) <= 60
         assert len(radar.subscribed_15m) == len(roster)
     finally:
         await radar.stop()

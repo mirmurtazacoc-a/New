@@ -506,7 +506,13 @@ class MarketRadar:
                 if pinned:
                     self.pinned_symbols = list(dict.fromkeys(pinned))
                 if "min_volume_usdt" in raw:
-                    self.min_volume_usdt = float(raw["min_volume_usdt"])
+                    saved_vol = float(raw["min_volume_usdt"])
+                    # Migrate legacy $20M default down to $5M whole-market mid-cap floor
+                    if not raw.get("schema_v2") and saved_vol == 20_000_000.0:
+                        self.min_volume_usdt = config.DEFAULT_MIN_VOL_USDT
+                        self.save_watchlist_file()
+                    else:
+                        self.min_volume_usdt = saved_vol
         except Exception as exc:
             logger.warning("Could not read watchlist.json: %s", exc)
 
@@ -516,6 +522,7 @@ class MarketRadar:
             payload = {
                 "pinned": self.pinned_symbols,
                 "min_volume_usdt": self.min_volume_usdt,
+                "schema_v2": True,
             }
             config.WATCHLIST_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         except Exception as exc:
@@ -800,12 +807,13 @@ class MarketRadar:
     # ------------------------------------------------------------------
     def rebuild_active_roster(self) -> Dict[str, str]:
         """
-        Assemble the Active Deep-Scan Roster (max 30 symbols):
+        Assemble the Stratified Active Deep-Scan Roster (up to 60 symbols across all 522 perps):
           1. User's Pinned Watchlist (PINNED)
-          2. Live Squeeze / Liquidation Cascade symbols (AUTO-SQUEEZE)
-          3. Top 8 24h Gainers >= min_volume_usdt (AUTO-GAINER)
-          4. Top 8 24h Losers  >= min_volume_usdt (AUTO-LOSER)
-          5. Top 6 Highest 24h USDT Volume Movers (AUTO-VOLUME)
+          2. Live Squeeze / Coiling / Liquidation Cascade symbols (AUTO-SQUEEZE)
+          3. Top Institutional Volume Majors & Large-Caps (AUTO-VOLUME)
+          4. Healthy Non-Overextended Trend & Coil Leaders (AUTO-TREND)
+          5. Active Mid-Cap Momentum ($5M-$35M vol) (AUTO-MIDCAP)
+          6. Top Tradeable 24h Gainers & Losers (AUTO-GAINER / AUTO-LOSER)
         """
         roster: Dict[str, str] = {}
         cap = config.ACTIVE_ROSTER_MAX
@@ -825,15 +833,15 @@ class MarketRadar:
 
         all_states = list(self.market_state.values())
 
-        # 2. Live Squeeze, Coiling Squeeze, Exhaustion Reversal, or Liquidation Burst symbols (ranked by conviction score)
+        # 2. Live Squeeze, Coiling Squeeze, Exhaustion Reversal, or Liquidation Burst symbols
         squeeze_candidates = [
             s
             for s in all_states
             if (
                 any(t in s.get("anomalies", []) for t in ("SHORT_SQUEEZE", "LONG_SQUEEZE", "LIQ_CASCADE"))
-                or int(s.get("squeeze_intel", {}).get("score", 0)) >= 68
+                or int(s.get("squeeze_intel", {}).get("score", 0)) >= 66
             )
-            and float(s.get("quote_volume_24h", 0.0) or 0.0) >= max(5_000_000.0, self.min_volume_usdt * 0.25)
+            and float(s.get("quote_volume_24h", 0.0) or 0.0) >= max(4_000_000.0, self.min_volume_usdt * 0.5)
         ]
         squeeze_candidates.sort(
             key=lambda s: (
@@ -850,31 +858,74 @@ class MarketRadar:
             s for s in all_states if float(s.get("quote_volume_24h", 0.0) or 0.0) >= self.min_volume_usdt
         ]
 
-        # 3. Top 8 24h Gainers (distinct from already-promoted coins)
+        # 3. Top 12 Institutional Volume Leaders FIRST (ensures BNB, XRP, SUI, LINK, AVAX, DOGE, etc. are never starved!)
+        vol_leaders = sorted(
+            [s for s in liquid if s["symbol"] not in roster],
+            key=lambda s: float(s.get("quote_volume_24h", 0.0)),
+            reverse=True,
+        )[:12]
+        for s in vol_leaders:
+            _try_add(s["symbol"], "AUTO-VOLUME")
+
+        # 4. Top 14 Steady Trend & Pullback Leaders (2.5% <= |24h chg| <= 20%, clean trend without parabolic blow-off)
+        trend_leaders = sorted(
+            [
+                s
+                for s in liquid
+                if s["symbol"] not in roster
+                and 2.5 <= abs(float(s.get("change_24h_pct", 0.0))) <= 20.0
+            ],
+            key=lambda s: (
+                float(s.get("vol_pace_5m_mult", 1.0) or 1.0) * 2.5
+                + abs(float(s.get("change_15m_pct", 0.0) or 0.0)) * 2.0
+                + min(6.0, float(s.get("quote_volume_24h", 0.0) or 0.0) / 25_000_000.0)
+            ),
+            reverse=True,
+        )[:14]
+        for s in trend_leaders:
+            _try_add(s["symbol"], "AUTO-TREND")
+
+        # 5. Top 8 Active Mid-Cap Momentum Coins ($5M - $40M 24h volume with live 5m/15m activity)
+        midcaps = sorted(
+            [
+                s
+                for s in liquid
+                if s["symbol"] not in roster
+                and float(s.get("quote_volume_24h", 0.0) or 0.0) <= 45_000_000.0
+                and abs(float(s.get("change_24h_pct", 0.0) or 0.0)) <= 32.0
+            ],
+            key=lambda s: (
+                abs(float(s.get("change_5m_pct", 0.0) or 0.0)) * 3.0
+                + abs(float(s.get("change_15m_pct", 0.0) or 0.0)) * 1.8
+                + float(s.get("vol_pace_5m_mult", 1.0) or 1.0) * 2.0
+            ),
+            reverse=True,
+        )[:8]
+        for s in midcaps:
+            _try_add(s["symbol"], "AUTO-MIDCAP")
+
+        # 6. Top 8 Tradeable 24h Gainers & Top 8 Tradeable 24h Losers (preferring non-blown-off <45% movers first)
         gainers = sorted(
             [s for s in liquid if float(s.get("change_24h_pct", 0.0)) > 0 and s["symbol"] not in roster],
-            key=lambda s: float(s.get("change_24h_pct", 0.0)),
+            key=lambda s: (
+                1 if float(s.get("change_24h_pct", 0.0)) <= 45.0 else 0,
+                float(s.get("change_24h_pct", 0.0)),
+            ),
             reverse=True,
         )[:8]
         for s in gainers:
             _try_add(s["symbol"], "AUTO-GAINER")
 
-        # 4. Top 8 24h Losers (distinct from already-promoted coins)
         losers = sorted(
             [s for s in liquid if float(s.get("change_24h_pct", 0.0)) < 0 and s["symbol"] not in roster],
-            key=lambda s: float(s.get("change_24h_pct", 0.0)),
+            key=lambda s: (
+                1 if float(s.get("change_24h_pct", 0.0)) >= -40.0 else 0,
+                abs(float(s.get("change_24h_pct", 0.0))),
+            ),
+            reverse=True,
         )[:8]
         for s in losers:
             _try_add(s["symbol"], "AUTO-LOSER")
-
-        # 5. Top 6 Highest 24h USDT Volume Movers (distinct from already-promoted coins)
-        vol_leaders = sorted(
-            [s for s in liquid if s["symbol"] not in roster],
-            key=lambda s: float(s.get("quote_volume_24h", 0.0)),
-            reverse=True,
-        )[:6]
-        for s in vol_leaders:
-            _try_add(s["symbol"], "AUTO-VOLUME")
 
         self.active_roster = roster
         return roster

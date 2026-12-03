@@ -217,3 +217,72 @@ def test_predictable_first_sniper_gates_and_manual_checklist() -> None:
     }
     assert predictor._is_on_loss_cooldown("ARIAUSDT") is True
     assert predictor._is_on_loss_cooldown("SOLUSDT") is False
+
+
+def test_5m_net_rr_grade_a_unlock_and_true_resting_limit_fills() -> None:
+    # 5m scalp with realistic after-fee net_rr = 1.68 (gross ~2.18) must achieve Grade A (no 1.95 lockout!)
+    pred_5m = calibrate_setup_prediction(
+        confluence_score=74,
+        counter_score=34,
+        rr_ratio=1.68,
+        entry_distance_atr=0.22,
+        atr_pct=0.45,
+        rvol=1.55,
+        wf_stats={"posterior_win_prob": 0.58, "sample_trades": 10, "wins": 6, "losses": 4, "profit_factor": 1.45},
+        trap_codes=[],
+        side="LONG",
+        timeframe="5m",
+        use_online_ml=False,
+    )
+    assert pred_5m["grade"] in ("A+", "A")
+    assert pred_5m["win_prob_pct"] >= 63.0
+
+    # True Resting Limit Fill Guard: LONG @ 100.0 (zone [99.5, 100.5]) must NOT chase at 100.4!
+    client = BinanceFuturesClient()
+    radar = MarketRadar(client)
+    radar.set_valid_symbols({"LINKUSDT"})
+    predictor = MarketSignalPredictor(client, radar, persist=False)
+    now_ms = int(time.time() * 1000)
+    predictor.signals["LINK_TEST"] = {
+        "id": "LINK_TEST",
+        "symbol": "LINKUSDT",
+        "timeframe": "15m",
+        "tab_target": "swing",
+        "side": "LONG",
+        "archetype": "MULTI-TF CONFLUENCE PULLBACK",
+        "grade": "A",
+        "win_prob_pct": 66.0,
+        "expected_r": 0.55,
+        "confluence_score": 72,
+        "entry_zone": [99.5, 100.5],
+        "entry_price": 100.0,
+        "stop_loss": 99.0,
+        "active_stop_loss": 99.0,
+        "tp1": 101.5,
+        "tp2": 102.4,
+        "rr_ratio": 2.4,
+        "max_leverage": 4,
+        "trigger": "EMA/VWAP pocket",
+        "rationale": ["1H UPTREND"],
+        "price_precision": 2,
+        "created_ms": now_ms,
+        "updated_ms": now_ms,
+        "expires_ms": now_ms + 3600_000,
+        "lifecycle": "ARMED",
+        "live_price": 100.4,
+        "fill_price": None,
+        "filled_ms": None,
+        "resolved_ms": None,
+        "unrealized_r": 0.0,
+        "realized_r": None,
+    }
+    radar.ingest_ticker_array([{"s": "LINKUSDT", "c": "100.40", "P": "3.0", "q": "40000000"}])
+    predictor.update_live_lifecycles(now_ms=now_ms + 500)
+    assert predictor.signals["LINK_TEST"]["lifecycle"] == "ARMED"
+    assert predictor.signals["LINK_TEST"]["fill_price"] is None
+
+    # Retest to 99.95 fills resting limit at <= 100.0!
+    radar.ingest_ticker_array([{"s": "LINKUSDT", "c": "99.95", "P": "2.6", "q": "41000000"}])
+    predictor.update_live_lifecycles(now_ms=now_ms + 1500)
+    assert predictor.signals["LINK_TEST"]["lifecycle"] == "IN_TRADE"
+    assert predictor.signals["LINK_TEST"]["fill_price"] <= 100.0

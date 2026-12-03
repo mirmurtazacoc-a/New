@@ -133,12 +133,14 @@ def analyze_scalp_timeframe(candles: List[Dict[str, Any]], timeframe: str) -> Di
     atr14 = compute_atr(highs, lows, closes, 14)
     vol_sma20 = compute_sma(vols, 20)
 
-    sh, sl = detect_pivots(candles, left=2, right=2)
+    # Run micro Sweep, BOS/CHoCH, and FVG detectors strictly on CLOSED candles when live bar is still forming
+    smc_candles = candles[:-1] if (len(candles) >= 12 and not bool(candles[-1].get("is_closed", True))) else candles
+    sh, sl = detect_pivots(smc_candles, left=2, right=2)
     atr_now = float(atr14[-1]) if not np.isnan(atr14[-1]) else float(closes[-1]) * 0.0025
     sr_zones = cluster_sr_zones(candles, timeframe=timeframe, atr_val=atr_now, max_zones=4)
-    sweeps = detect_liquidity_sweeps(candles, sh, sl, vol_sma20, lookback_bars=45)
-    bos_events, micro_trend = detect_bos_choch(candles, sh, sl)
-    fvgs = detect_fvgs(candles, max_zones=5)
+    sweeps = detect_liquidity_sweeps(smc_candles, sh, sl, vol_sma20[: len(smc_candles)], lookback_bars=45)
+    bos_events, micro_trend = detect_bos_choch(smc_candles, sh, sl)
+    fvgs = detect_fvgs(smc_candles, max_zones=5)
     order_blocks = detect_order_blocks(candles, atr_val=atr_now, bos_events=bos_events, max_blocks=4)
     volume_profile = compute_volume_profile(candles, num_bins=22, lookback_bars=100)
     liquidity_map = analyze_liquidity_map(candles, float(closes[-1]), atr_now, timeframe=timeframe)
@@ -572,20 +574,20 @@ def generate_scalp_verdict(
         tp2_a = ceil["bottom"]
         a_mag_lbl = f"Capped by {ceil['timeframe']} Ceiling"
     else:
-        tp2_a = pullback_long + max(2.35 * base_unit_a, 1.95 * risk_a)
+        tp2_a = pullback_long + max(2.45 * base_unit_a, 2.15 * risk_a)
 
     # Snap scalp TP1/TP2 to overhead Short Liquidity Pools (EQH / 100x-50x Short Liq) when clean
-    if short_pools and tp2_a >= pullback_long + 1.75 * risk_a:
+    if short_pools and tp2_a >= pullback_long + 1.85 * risk_a:
         s_tp1 = [p for p in short_pools if (pullback_long + 1.10 * base_unit_a) <= p["price"] <= (pullback_long + 1.85 * base_unit_a)]
         if s_tp1:
             tp1_a = s_tp1[0]["price"]
-        s_tp2 = [p for p in short_pools if (pullback_long + 1.80 * risk_a) <= p["price"] <= (pullback_long + 3.20 * base_unit_a)]
+        s_tp2 = [p for p in short_pools if (pullback_long + 1.95 * risk_a) <= p["price"] <= (pullback_long + 3.40 * base_unit_a)]
         if s_tp2:
             best_s = max(s_tp2, key=lambda p: p["heat"])
             tp2_a = best_s["price"]
             a_mag_lbl = f"{best_s['label']} ({_rt(tp2_a)})"
 
-    tp2_a = min(tp2_a, pullback_long + 3.2 * base_unit_a)
+    tp2_a = min(tp2_a, pullback_long + max(3.4 * base_unit_a, 2.65 * risk_a))
     tp1_a = min(tp1_a, pullback_long + 0.56 * max(tick_size, tp2_a - pullback_long))
     fee_calc_a = calculate_fee_adjusted_scalp_size(1000.0, 0.5, pullback_long, sl_long, tp2_a, "MAKER", "TAKER", False, 0.0001)
     a_in_zone = abs(price - pullback_long) <= 0.45 * atr3
@@ -669,19 +671,19 @@ def generate_scalp_verdict(
         tp2_b = flr["top"]
         b_mag_lbl = f"Capped by {flr['timeframe']} Floor"
     else:
-        tp2_b = max(tick_size, pullback_short - max(2.35 * base_unit_b, 1.95 * risk_b))
+        tp2_b = max(tick_size, pullback_short - max(2.45 * base_unit_b, 2.15 * risk_b))
 
-    if long_pools and tp2_b <= pullback_short - 1.75 * risk_b:
+    if long_pools and tp2_b <= pullback_short - 1.85 * risk_b:
         l_tp1 = [p for p in long_pools if (pullback_short - 1.85 * base_unit_b) <= p["price"] <= (pullback_short - 1.10 * base_unit_b)]
         if l_tp1:
             tp1_b = l_tp1[0]["price"]
-        l_tp2 = [p for p in long_pools if max(tick_size, pullback_short - 3.20 * base_unit_b) <= p["price"] <= (pullback_short - 1.80 * risk_b)]
+        l_tp2 = [p for p in long_pools if max(tick_size, pullback_short - 3.40 * base_unit_b) <= p["price"] <= (pullback_short - 1.95 * risk_b)]
         if l_tp2:
             best_l = max(l_tp2, key=lambda p: p["heat"])
             tp2_b = best_l["price"]
             b_mag_lbl = f"{best_l['label']} ({_rt(tp2_b)})"
 
-    tp2_b = max(tick_size, max(tp2_b, pullback_short - 3.2 * base_unit_b))
+    tp2_b = max(tick_size, max(tp2_b, pullback_short - max(3.4 * base_unit_b, 2.65 * risk_b)))
     tp1_b = max(tp1_b, pullback_short - 0.56 * max(tick_size, pullback_short - tp2_b))
     fee_calc_b = calculate_fee_adjusted_scalp_size(1000.0, 0.5, pullback_short, sl_short, tp2_b, "MAKER", "TAKER", False, 0.0001)
     b_in_zone = abs(price - pullback_short) <= 0.45 * atr3

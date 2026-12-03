@@ -423,21 +423,38 @@ class OnlineTradingModelLearner:
         autobot_file: Optional[Path] = None,
         agent_portfolio_file: Optional[Path] = None,
         include_legacy_agent: bool = False,
+        include_autobot: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
-        Ingest all historical resolved outcomes from `predicted_trades.json`, `auto_bot_state.json`,
-        and `data/agent/paper_portfolio.json` (if present), deduplicating cleanly and retraining.
+        Ingest historical resolved outcomes from `predicted_trades.json` (and optionally
+        `auto_bot_state.json` / `paper_portfolio.json` when explicitly requested), deduplicating
+        cleanly, purging pre-fix adverse-slippage/cross-engine rows on default live startup, and retraining.
         """
+        is_default_live = predictions_file is None and autobot_file is None and agent_portfolio_file is None
+        use_autobot = bool(autobot_file is not None) if include_autobot is None else bool(include_autobot)
         p_file = predictions_file if predictions_file is not None else (config.DATA_DIR / "predicted_trades.json")
         b_file = autobot_file if autobot_file is not None else (config.DATA_DIR / "auto_bot_state.json")
         a_file = agent_portfolio_file if agent_portfolio_file is not None else (config.DATA_DIR / "agent" / "paper_portfolio.json")
 
         added: List[Dict[str, Any]] = []
+        purged = False
         with self._lock:
-            # 1. Predicted Trades (`TP2_WON`, `TP1_BE_WIN`, `STOPPED` only; count & skip unfilled `MISSED_RUN`)
+            # On default live server startup, purge cross-engine AUTO_BOT / AGENT_8090 rows & rebuild clean manual signal ledger
+            if is_default_live:
+                stale_ids = [
+                    k for k, v in self.samples_by_id.items()
+                    if v.get("source") in ("AUTO_BOT", "AGENT_8090")
+                ]
+                if stale_ids:
+                    for k in stale_ids:
+                        self.samples_by_id.pop(k, None)
+                    purged = True
+
+            # 1. Predicted Trades (`TP2_WON`, `TP1_BE_WIN`, `STOPPED` only; count & skip unfilled `MISSED_RUN` and adverse chased fills)
             if p_file.exists():
                 try:
                     pt_raw = json.loads(p_file.read_text(encoding="utf-8"))
+                    valid_pred_ids = set()
                     for sig in pt_raw.get("signals", []):
                         lc = str(sig.get("lifecycle", ""))
                         if lc in ("MISSED_RUN", "EXPIRED", "INVALIDATED"):
@@ -445,14 +462,22 @@ class OnlineTradingModelLearner:
                             continue
                         if lc in ("TP2_WON", "TP1_BE_WIN", "STOPPED") and sig.get("realized_r") is not None:
                             row = self._build_sample_from_predicted_signal(sig)
-                            if row and row["sample_id"] not in self.samples_by_id:
-                                self.samples_by_id[row["sample_id"]] = row
-                                added.append(row)
+                            if row:
+                                valid_pred_ids.add(row["sample_id"])
+                                if row["sample_id"] not in self.samples_by_id:
+                                    self.samples_by_id[row["sample_id"]] = row
+                                    added.append(row)
+                            elif is_default_live and sig.get("id"):
+                                # Remove previously ingested slippage-corrupted row if present in ledger
+                                bad_key = f"PRED_{sig['id']}"
+                                if bad_key in self.samples_by_id:
+                                    self.samples_by_id.pop(bad_key, None)
+                                    purged = True
                 except Exception as exc:
                     logger.debug("Bootstrap predicted_trades skipped: %s", exc)
 
-            # 2. Multi-Slot Auto-Bot (`trade_history` aggregated by base trade ID to prevent TP1+Runner group leakage!)
-            if b_file.exists():
+            # 2. Multi-Slot Auto-Bot (`trade_history` aggregated by base trade ID — enabled only when explicitly requested)
+            if use_autobot and b_file.exists():
                 try:
                     ab_raw = json.loads(b_file.read_text(encoding="utf-8"))
                     grouped: Dict[str, List[Dict[str, Any]]] = {}
@@ -516,9 +541,9 @@ class OnlineTradingModelLearner:
                 except Exception as exc:
                     logger.debug("Bootstrap agent portfolio skipped: %s", exc)
 
-            if added:
+            if added or purged:
                 self._rewrite_ledger()
-            if self.samples_by_id and (added or self.model_version == 0):
+            if (self.samples_by_id and (added or purged or self.model_version == 0)) or purged:
                 return self.train_and_validate()
             return self.get_status_payload()
 
@@ -529,6 +554,19 @@ class OnlineTradingModelLearner:
         sid = str(sig.get("id", ""))
         if not sid or sig.get("realized_r") is None:
             return None
+        # Hygiene Guard: Exclude historical chased fills worse than resting limit `entry_price`
+        if sig.get("fill_price") is not None and sig.get("entry_price"):
+            side_chk = str(sig.get("side", "LONG")).upper()
+            fill_v = float(sig["fill_price"])
+            entry_v = float(sig["entry_price"])
+            if entry_v > 0 and (
+                (side_chk == "LONG" and fill_v > entry_v * 1.0005)
+                or (side_chk == "SHORT" and fill_v < entry_v * 0.9995)
+            ):
+                self.schema_diagnostics["dropped_adverse_fill_signals"] = (
+                    int(self.schema_diagnostics.get("dropped_adverse_fill_signals", 0)) + 1
+                )
+                return None
         # Train strictly on net-of-fees realized R when available
         realized_r = float(sig.get("realized_r_net") if sig.get("realized_r_net") is not None else sig["realized_r"])
         lc = sig.get("liquidity_context") if isinstance(sig.get("liquidity_context"), dict) else None
@@ -704,12 +742,17 @@ class OnlineTradingModelLearner:
                 self.model_version += 1
                 self.last_trained_ms = now_ms
                 self.promoted_linear = False
+                self.log_weights = np.zeros(len(FEATURE_NAMES), dtype=np.float64)
+                self.log_intercept = 0.0
+                self.ridge_weights = np.zeros(len(FEATURE_NAMES), dtype=np.float64)
+                self.ridge_intercept = 0.15
                 self.metrics = {
                     "status": "WARMING_UP",
                     "total_samples": n_total,
+                    "rich_context_samples": sum(1 for s in samples if float(s["features"].get("has_full_context", 0.0)) > 0.5),
                     "train_samples": n_total,
                     "val_samples": 0,
-                    "note": f"Collecting initial resolved trades ({n_total}/12) before enabling linear weights; Empirical-Bayes slice calibration active.",
+                    "note": f"Collecting clean limit-filled trades ({n_total}/12) before enabling linear weights; Empirical-Bayes slice calibration active.",
                 }
                 self._save_model_state()
                 return self.get_status_payload()
@@ -844,6 +887,13 @@ class OnlineTradingModelLearner:
             )
             final_w, final_b = fit_l2_logistic_irls(X_all_std, y_all, l2_reg=best_l2, sample_weights=sw_all)
             final_rw, final_rb = fit_l2_ridge(X_all_std, r_all, l2_reg=best_ridge_l2, sample_weights=sw_all)
+            # Domain sign guardrail on small/medium samples: prevent noisy inversion of walk-forward or confluence
+            if n_mod < 150:
+                for pos_feat in ("wf_posterior", "confluence_norm", "edge_spread_norm"):
+                    if pos_feat in FEATURE_NAMES:
+                        fi = FEATURE_NAMES.index(pos_feat)
+                        final_w[fi] = max(-0.04, float(final_w[fi]))
+                        final_rw[fi] = max(-0.04, float(final_rw[fi]))
 
             self.scaler_mean = full_mean
             self.scaler_std = full_std
@@ -944,14 +994,16 @@ class OnlineTradingModelLearner:
             for table, key in ((sym_acc, sym), (arch_acc, arch), (tfs_acc, tfs)):
                 if not key:
                     continue
-                if src == "AGENT_8090" and table is tfs_acc:
+                if src == "AGENT_8090":
+                    continue
+                if src == "AUTO_BOT" and table is arch_acc:
                     continue
                 st = table.setdefault(
                     key,
                     {"raw_n": 0.0, "eff_n": 0.0, "eff_w": 0.0, "eff_r": 0.0, "raw_wins": 0.0, "cum_r": 0.0, "last_ms": 0.0},
                 )
                 local_age = int(st["raw_n"])
-                w = (0.965 ** local_age) * (0.45 if src == "AGENT_8090" else 1.0)
+                w = (0.965 ** local_age) * (0.45 if src == "AUTO_BOT" else 1.0)
                 st["raw_n"] += 1.0
                 st["raw_wins"] += win
                 st["cum_r"] += r_val
@@ -991,16 +1043,19 @@ class OnlineTradingModelLearner:
         # Auto-quarantine repeat-loser symbols & archetypes with 48h/72h wall-clock cooldown recovery (no permanent ban deadlock!)
         sym_cooldown_ms = 48 * 3600 * 1000
         arch_cooldown_ms = 72 * 3600 * 1000
+        major_guard = {"BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"}
         q_syms: Dict[str, str] = {}
         for sym, st in self.symbol_posteriors.items():
             if live_clock_active and st["last_resolved_ms"] > 0 and (ref_now_ms - st["last_resolved_ms"]) >= sym_cooldown_ms:
                 continue
+            min_tr = 8 if sym in major_guard else 4
+            max_wr = 28.0 if sym in major_guard else 35.0
             if (
-                st["trades"] >= 3
-                and st["raw_win_rate_pct"] <= 38.0
-                and st["posterior_win_prob"] <= 0.465
-                and st["cumulative_r"] <= -1.25
-            ) or (st["trades"] >= 10 and st["raw_win_rate_pct"] <= 41.5 and st["cumulative_r"] <= -4.5):
+                st["trades"] >= min_tr
+                and st["raw_win_rate_pct"] <= max_wr
+                and st["posterior_win_prob"] <= 0.455
+                and st["cumulative_r"] <= -2.0
+            ) or (st["trades"] >= 12 and st["raw_win_rate_pct"] <= 38.0 and st["cumulative_r"] <= -5.0):
                 q_syms[sym] = f"{st['wins']}W-{st['losses']}L ({st['cumulative_r']:+.2f}R)"
         self.quarantined_symbols = q_syms
 
@@ -1011,10 +1066,10 @@ class OnlineTradingModelLearner:
             if live_clock_active and st["last_resolved_ms"] > 0 and (ref_now_ms - st["last_resolved_ms"]) >= arch_cooldown_ms:
                 continue
             if (
-                st["trades"] >= 5
-                and st["raw_win_rate_pct"] <= 38.0
-                and st["posterior_win_prob"] <= 0.465
-                and st["cumulative_r"] <= -1.50
+                st["trades"] >= 6
+                and st["raw_win_rate_pct"] <= 30.0
+                and st["posterior_win_prob"] <= 0.455
+                and st["cumulative_r"] <= -2.50
             ):
                 q_archs[arch] = f"{st['wins']}W-{st['losses']}L ({st['cumulative_r']:+.2f}R)"
         self.quarantined_archetypes = q_archs

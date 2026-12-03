@@ -202,6 +202,41 @@ def evaluate_directional_mover(
         )
 
     # ------------------------------------------------------------------
+    # 3B. 📈 TREND PULLBACK CONTINUATION LONG (Healthy Uptrend Dip Bounce in 28%-68% Range)
+    # ------------------------------------------------------------------
+    in_healthy_uptrend_dip = (
+        2.2 <= chg24h <= 34.0
+        and 28.0 <= pos24 <= 68.0
+        and -7.5 <= off_hi <= -1.0
+        and 36.0 <= rsi5 <= 65.0
+    )
+    dip_buyers_stepping_in = (
+        chg5m_up >= 0.22
+        and chg15m >= -0.60
+        and (eff_buy_pct >= 51.2 or ema_bull or above_vwap)
+        and fund < 0.06
+    )
+    if in_healthy_uptrend_dip and dip_buyers_stepping_in:
+        sc = 63
+        sc += min(9, int(chg5m_up * 5.0))
+        sc += 6 if above_vwap else 2
+        sc += 5 if ema_bull else 0
+        sc += 5 if eff_buy_pct >= 53.0 else 0
+        sc += 4 if fund <= 0.0 else 0
+        candidates.append(
+            {
+                "direction": "LONG",
+                "stage": "GETTING_READY",
+                "setup_type": "TREND_PULLBACK_LONG",
+                "badge": "📈 TREND DIP → NEXT LONG",
+                "score": min(93, sc),
+                "readiness_pct": min(92, sc),
+                "reason": f"24h +{chg24h:.1f}% trend pullback ({off_hi:.1f}% off high) • 5m {chg5m_up:+.2f}% turn • {eff_buy_pct:.0f}% Buyers",
+                "playbook": "Enter LONG on EMA21/VWAP pullback hold with stop below pullback swing low; ride trend resumption.",
+            }
+        )
+
+    # ------------------------------------------------------------------
     # 4. 🩸 DUMPING SHORT NOW (Fresh High-Velocity Breakdown & Multi-Wave Dumpers)
     # ------------------------------------------------------------------
     fresh_dn_vel = (
@@ -292,6 +327,41 @@ def evaluate_directional_mover(
             }
         )
 
+    # ------------------------------------------------------------------
+    # 6B. 📉 DOWNTREND BOUNCE REJECTION SHORT (Healthy Downtrend Lower-High in 32%-72% Range)
+    # ------------------------------------------------------------------
+    in_healthy_downtrend_bounce = (
+        -34.0 <= chg24h <= -2.2
+        and 32.0 <= pos24 <= 72.0
+        and 1.0 <= off_lo <= 7.5
+        and 35.0 <= rsi5 <= 64.0
+    )
+    bounce_sellers_stepping_in = (
+        chg5m_dn <= -0.22
+        and chg15m <= 0.60
+        and (eff_sell_pct >= 51.2 or ema_bear or not above_vwap)
+        and fund > -0.045
+    )
+    if in_healthy_downtrend_bounce and bounce_sellers_stepping_in:
+        sc = 63
+        sc += min(9, int(abs(chg5m_dn) * 5.0))
+        sc += 6 if not above_vwap else 2
+        sc += 5 if ema_bear else 0
+        sc += 5 if eff_sell_pct >= 53.0 else 0
+        sc += 4 if fund >= 0.012 else 0
+        candidates.append(
+            {
+                "direction": "SHORT",
+                "stage": "GETTING_READY",
+                "setup_type": "TREND_PULLBACK_SHORT",
+                "badge": "📉 TREND BOUNCE → SHORT",
+                "score": min(93, sc),
+                "readiness_pct": min(92, sc),
+                "reason": f"24h {chg24h:.1f}% downtrend bounce rejecting • 5m {chg5m_dn:+.2f}% • {eff_sell_pct:.0f}% Sellers",
+                "playbook": "Enter SHORT on EMA21/VWAP lower-high rejection with stop above bounce wick; ride continuation down.",
+            }
+        )
+
     if not candidates:
         return neutral
 
@@ -372,15 +442,16 @@ class MarketDirectionalMoverEngine:
             hi24 = float(st.get("high_24h", 0.0) or 0.0)
             lo24 = float(st.get("low_24h", 0.0) or 0.0)
             pos = ((px - lo24) / (hi24 - lo24)) if hi24 > lo24 > 0 else 0.5
-            edge_prox = abs(pos - 0.5) * 2.0
-            # Include strong 24h momentum weight (`c24 * 0.32`) so +20%..+50% runners like IDOL are ALWAYS deep-scanned!
-            heat = c1 * 5.0 + c5 * 3.5 + c15 * 1.6 + c24 * 0.32 + max(0.0, vp - 1.0) * 3.5 + edge_prox * 3.0
+            edge_prox = abs(pos - 0.5) * 1.4
+            trend_pullback_bonus = 2.4 if (2.5 <= c24 <= 28.0 and 0.28 <= pos <= 0.72 and c5 >= 0.22) else 0.0
+            # Include 24h momentum + mid-range trend-pullback turns so steady majors & mid-caps are deep-scanned!
+            heat = c1 * 5.0 + c5 * 3.5 + c15 * 1.6 + c24 * 0.32 + max(0.0, vp - 1.0) * 3.5 + edge_prox + trend_pullback_bonus
             scored_pre.append((heat, sym))
 
         scored_pre.sort(reverse=True)
         stale_targets = [
             sym
-            for _, sym in scored_pre[:64]
+            for _, sym in scored_pre[:84]
             if sym not in self.micro_cache or (now - self.micro_cache[sym][0]) >= 18.0
         ][:max_fetch]
 
@@ -541,11 +612,11 @@ class MarketDirectionalMoverEngine:
         short_rows: List[Dict[str, Any]] = []
 
         for sym, st in list(self.radar.market_state.items()):
-            if sym in self.learner.quarantined_symbols:
-                continue
             cached = self.micro_cache.get(sym)
             micro = cached[1] if (cached and (now_s - cached[0]) < 90.0) else None
             verdict = evaluate_directional_mover(st, micro=micro, min_vol_usdt=eff_min_vol)
+            if sym in self.learner.quarantined_symbols:
+                verdict = {**verdict, "score": max(0, int(verdict["score"]) - 4)}
             if verdict["direction"] == "NEUTRAL" or verdict["score"] < 62:
                 continue
 

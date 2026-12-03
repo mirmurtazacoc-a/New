@@ -118,3 +118,28 @@ def test_idol_usdt_multi_wave_leader_above_28pct_24h_and_bull_flag_caught():
     assert res["stage"] in ("IGNITING_NOW", "GETTING_READY")
     assert res["score"] >= 75
 
+
+def test_mid_range_trend_pullback_continuation_long_caught():
+    """Verify healthy uptrend pullback into 42% of 24h range (formerly dead zone) flags TREND_PULLBACK_LONG."""
+    dip_state = {
+        "symbol": "SUIUSDT",
+        "last_price": 3.42,
+        "high_24h": 3.56,
+        "low_24h": 3.22,
+        "vwap_24h": 3.39,
+        "change_1m_pct": 0.15,
+        "change_5m_pct": 0.42,
+        "change_15m_pct": 0.10,
+        "change_24h_pct": 6.8,
+        "quote_volume_24h": 95_000_000.0,
+        "vol_pace_5m_mult": 1.3,
+        "funding_rate_pct": 0.004,
+    }
+    res = evaluate_directional_mover(
+        dip_state,
+        micro={"taker_buy_pct": 54.5, "ema_bull_stack": True, "rsi_5m": 51.0, "compression_ratio": 0.88},
+    )
+    assert res["direction"] == "LONG"
+    assert res["setup_type"] == "TREND_PULLBACK_LONG"
+    assert res["score"] >= 68
+
