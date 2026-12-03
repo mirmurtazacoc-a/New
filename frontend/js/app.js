@@ -799,6 +799,14 @@
         const cls = squeezeIntel.action_side === 'LONG' ? 'clear' : 'danger';
         pills.push(`<span class="trap-pill ${cls}" title="${squeezeIntel.reason || ''}">${squeezeIntel.badge}</span>`);
       }
+      const inst = this.snapshot?.verdict?.institutional_intel;
+      if (inst?.oi_quadrant?.quadrant && inst.oi_quadrant.quadrant !== 'BALANCED_FLOW') {
+        const qCls = inst.oi_quadrant.quadrant === 'FRESH_LONGS_BUILDING' ? 'clear' : inst.oi_quadrant.quadrant === 'FRESH_SHORTS_BUILDING' ? 'danger' : 'info';
+        pills.push(`<span class="trap-pill ${qCls}" title="${inst.oi_quadrant.summary || ''}">${inst.oi_quadrant.badge}</span>`);
+      }
+      if (inst?.pdh_pdl?.sweep_badge) {
+        pills.push(`<span class="trap-pill info">${inst.pdh_pdl.sweep_badge}</span>`);
+      }
       const flags = traps?.flags || [];
       for (const f of flags.slice(0, 2)) {
         pills.push(`<span class="trap-pill ${f.severity}" title="${f.detail}">${f.label}</span>`);
@@ -969,7 +977,11 @@
       }
 
       document.getElementById('play-trigger').textContent = play.trigger;
-      document.getElementById('play-entry-zone').textContent = `${play.entry_price} (${play.entry_zone[0]}–${play.entry_zone[1]})`;
+      const lad = play.entry_ladder;
+      document.getElementById('play-entry-zone').textContent =
+        lad && lad.e1_price && Number(lad.e1_price) !== Number(play.entry_price)
+          ? `40% @ ${lad.e1_price} • 60% @ ${play.entry_price}`
+          : `${play.entry_price} (${play.entry_zone[0]}–${play.entry_zone[1]})`;
       document.getElementById('play-sl').textContent = play.stop_loss;
       document.getElementById('play-tp1').textContent = play.tp1;
       document.getElementById('play-tp2').textContent = play.tp2;
@@ -990,7 +1002,11 @@
       setCopy('btn-copy-tp2', play.tp2, `${this.activeSymbol} TP2`);
       const ticketBtn = document.getElementById('btn-copy-ticket');
       if (ticketBtn) {
-        ticketBtn.dataset.copyVal = `${this.activeSymbol} ${play.side} | Limit Entry: ${play.entry_price} | Mark SL: ${play.stop_loss} | TP1 (50%): ${play.tp1} | TP2: ${play.tp2} | Max Lev: ${play.max_leverage}x`;
+        const ladTxt =
+          lad && lad.e1_price && Number(lad.e1_price) !== Number(play.entry_price)
+            ? `E1 (40%): ${lad.e1_price}, E2 (60%): ${play.entry_price}`
+            : `Limit Entry: ${play.entry_price}`;
+        ticketBtn.dataset.copyVal = `${this.activeSymbol} ${play.side} | ${ladTxt} | Mark SL: ${play.stop_loss} | TP1 (50%): ${play.tp1} | TP2: ${play.tp2} | Max Lev: ${play.max_leverage}x`;
         ticketBtn.dataset.copyLabel = `${this.activeSymbol} Ticket`;
       }
 

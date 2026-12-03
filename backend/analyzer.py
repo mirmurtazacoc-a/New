@@ -1552,8 +1552,10 @@ def analyze_90d_cycle_and_bottoms(
         else (_bar_ms(k1d[-1], prefer_close=True) if k1d else int(time.time() * 1000))
     )
 
-    # Primary 90-day range from 540 x 4H candles (or 90 x 1D fallback)
-    src_90d = k4 if len(k4) >= 18 else k1d[-90:]
+    # Primary 90-day range from 540 x 4H candles (or 90 x 1D fallback; safe on <18-bar brand-new listings!)
+    src_90d = k4 if (len(k4) >= 18 or not k1d) else k1d[-90:]
+    if not src_90d:
+        return {"available": False, "cycle_phase": "INSUFFICIENT_DATA", "cycle_badge": "NEW LISTING", "reversal_up_score": 50}
     lows_90 = np.array([float(c["low"]) for c in src_90d], dtype=float)
     highs_90 = np.array([float(c["high"]) for c in src_90d], dtype=float)
     closes_90 = np.array([float(c["close"]) for c in src_90d], dtype=float)
@@ -1850,6 +1852,163 @@ def analyze_90d_cycle_and_bottoms(
     }
 
 
+def classify_price_oi_quadrant(price_chg_1h_pct: float, oi_delta_1h_pct: float) -> Dict[str, Any]:
+    """
+    Classify futures order-flow into the 4 institutional Price x Open Interest quadrants:
+      1) Price UP   + OI UP   -> FRESH_LONGS_BUILDING (True bullish fuel)
+      2) Price UP   + OI DOWN -> SHORT_COVERING_BOUNCE (Hollow rally / fade at resistance)
+      3) Price DOWN + OI UP   -> FRESH_SHORTS_BUILDING (True bearish pressure / squeeze watch if neg fund)
+      4) Price DOWN + OI DOWN -> LONG_LIQUIDATION_FLUSH (Capitulation flush / prime sweep-reclaim)
+    """
+    p = float(price_chg_1h_pct or 0.0)
+    o = float(oi_delta_1h_pct or 0.0)
+    if p >= 0.35 and o >= 0.60:
+        return {
+            "quadrant": "FRESH_LONGS_BUILDING",
+            "badge": "🟢 ΔP↑ ΔOI↑ Fresh Longs",
+            "long_pts": 8,
+            "short_pts": -5,
+            "summary": f"1H Price {p:+.2f}% + OI {o:+.2f}% (New leveraged longs driving trend)",
+        }
+    if p >= 0.35 and o <= -0.60:
+        return {
+            "quadrant": "SHORT_COVERING_BOUNCE",
+            "badge": "🟡 ΔP↑ ΔOI↓ Short Cover",
+            "long_pts": -3,
+            "short_pts": 4,
+            "summary": f"1H Price {p:+.2f}% on falling OI {o:+.2f}% (Short-covering bounce, not fresh buying)",
+        }
+    if p <= -0.35 and o >= 0.60:
+        return {
+            "quadrant": "FRESH_SHORTS_BUILDING",
+            "badge": "🔴 ΔP↓ ΔOI↑ Fresh Shorts",
+            "long_pts": -5,
+            "short_pts": 8,
+            "summary": f"1H Price {p:+.2f}% + OI {o:+.2f}% (Aggressive new shorts pressing lower)",
+        }
+    if p <= -0.35 and o <= -0.60:
+        return {
+            "quadrant": "LONG_LIQUIDATION_FLUSH",
+            "badge": "🟠 ΔP↓ ΔOI↓ Long Flush",
+            "long_pts": 4,
+            "short_pts": -3,
+            "summary": f"1H Price {p:+.2f}% + OI {o:+.2f}% (Longs flushing out; watch for sweep bottom)",
+        }
+    return {
+        "quadrant": "BALANCED_FLOW",
+        "badge": "⚪ ΔP/ΔOI Balanced",
+        "long_pts": 0,
+        "short_pts": 0,
+        "summary": f"1H Price {p:+.2f}% • OI {o:+.2f}%",
+    }
+
+
+def analyze_pdh_pdl_and_killzones(
+    klines_1d: List[Dict[str, Any]],
+    klines_15m: List[Dict[str, Any]],
+    current_price: float,
+    now_ms: Optional[int] = None,
+    pdh_override: Optional[float] = None,
+    pdl_override: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Extract Previous Day High/Low/EQ (`PDH`, `PDL`, `PDEQ`), Asia Session Range (`00:00-07:00 UTC`),
+    active institutional Killzone (`ASIA`, `LONDON_OPEN`, `NY_OPEN`), and closed-bar PDH/PDL/Asia sweeps.
+    """
+    ref_ms = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+    utc_hour = ((ref_ms // 1000) % 86400) / 3600.0
+    if 7.0 <= utc_hour < 10.5:
+        killzone = "LONDON_OPEN"
+        kz_badge = "🇬🇧 London Open Killzone"
+    elif 12.5 <= utc_hour < 16.5:
+        killzone = "NY_OPEN"
+        kz_badge = "🇺🇸 NY Open Killzone"
+    elif 0.0 <= utc_hour < 7.0:
+        killzone = "ASIA_RANGE"
+        kz_badge = "🇯🇵 Asia Range Build"
+    elif 19.0 <= utc_hour < 21.5:
+        killzone = "NY_CLOSE"
+        kz_badge = "🔔 NY Close Fix"
+    else:
+        killzone = "INTRADAY"
+        kz_badge = "🌐 Intraday Session"
+
+    pdh: Optional[float] = pdh_override
+    pdl: Optional[float] = pdl_override
+    if (pdh is None or pdl is None) and klines_1d and len(klines_1d) >= 2:
+        prev_d = klines_1d[-2]
+        pdh = float(prev_d["high"])
+        pdl = float(prev_d["low"])
+    pdeq: Optional[float] = ((pdh + pdl) / 2.0) if (pdh is not None and pdl is not None) else None
+
+    asia_high: Optional[float] = None
+    asia_low: Optional[float] = None
+    day_start_sec = ((ref_ms // 1000) // 86400) * 86400
+    if klines_15m:
+        asia_bars = [
+            c for c in klines_15m
+            if day_start_sec <= int(c.get("time", 0)) < (day_start_sec + 7 * 3600)
+            and bool(c.get("is_closed", True))
+        ]
+        if len(asia_bars) >= 4:
+            asia_high = max(float(c["high"]) for c in asia_bars)
+            asia_low = min(float(c["low"]) for c in asia_bars)
+
+    closed_15m = [c for c in (klines_15m or []) if bool(c.get("is_closed", True))]
+    recent_4 = closed_15m[-4:] if len(closed_15m) >= 4 else closed_15m
+
+    sweep_signal = "NONE"
+    sweep_badge = ""
+    long_pts = 0
+    short_pts = 0
+
+    if pdl and pdh and current_price > 0 and recent_4:
+        if any(float(c["low"]) < pdl for c in recent_4) and current_price > pdl:
+            sweep_signal = "PDL_SWEEP_RECLAIM_LONG"
+            sweep_badge = "⚡ PDL Swept & Reclaimed ↑"
+            long_pts += 10
+            short_pts -= 6
+        elif any(float(c["high"]) > pdh for c in recent_4) and current_price < pdh:
+            sweep_signal = "PDH_SWEEP_REJECT_SHORT"
+            sweep_badge = "⚡ PDH Swept & Rejected ↓"
+            short_pts += 10
+            long_pts -= 6
+        elif current_price > pdh * 1.003:
+            sweep_signal = "ABOVE_PDH_ACCEPTANCE"
+            sweep_badge = "📈 Accepted Above PDH"
+            long_pts += 4
+        elif current_price < pdl * 0.997:
+            sweep_signal = "BELOW_PDL_ACCEPTANCE"
+            sweep_badge = "📉 Breakdown Below PDL"
+            short_pts += 4
+
+    if sweep_signal == "NONE" and asia_high and asia_low and utc_hour >= 7.0 and recent_4:
+        if any(float(c["low"]) < asia_low for c in recent_4) and current_price > asia_low:
+            sweep_signal = "ASIA_LOW_SWEEP_LONG"
+            sweep_badge = f"⚡ Asia Low Swept ({kz_badge})"
+            long_pts += 8
+            short_pts -= 4
+        elif any(float(c["high"]) > asia_high for c in recent_4) and current_price < asia_high:
+            sweep_signal = "ASIA_HIGH_SWEEP_SHORT"
+            sweep_badge = f"⚡ Asia High Swept ({kz_badge})"
+            short_pts += 8
+            long_pts -= 4
+
+    return {
+        "pdh": pdh,
+        "pdl": pdl,
+        "pdeq": pdeq,
+        "asia_high": asia_high,
+        "asia_low": asia_low,
+        "killzone": killzone,
+        "killzone_badge": kz_badge,
+        "sweep_signal": sweep_signal,
+        "sweep_badge": sweep_badge,
+        "long_pts": long_pts,
+        "short_pts": short_pts,
+    }
+
+
 def analyze_silent_macro(
     klines_4h: List[Dict[str, Any]],
     klines_1d: List[Dict[str, Any]],
@@ -1922,9 +2081,12 @@ def analyze_silent_macro(
     nearest_ceiling = ceilings[0] if ceilings else (inside[0] if inside else None)
     nearest_floor = floors[0] if floors else (inside[0] if inside else None)
 
-    # BTC Correlation Status (24-bar 1H return correlation)
+    # BTC Correlation & Idiosyncratic Beta-Adjusted Relative Strength (RS Z-Score vs BTC)
     btc_sync = "BTC ANCHOR"
     btc_corr = 1.0
+    rs_vs_btc_pct = 0.0
+    rs_zscore = 0.0
+    rs_regime = "IN_LINE"
     if coin_1h_closes and btc_1h_closes and len(coin_1h_closes) >= 15 and len(btc_1h_closes) >= 15:
         m = min(len(coin_1h_closes), len(btc_1h_closes), 25)
         ca = np.array(coin_1h_closes[-m:], dtype=float)
@@ -1933,6 +2095,20 @@ def analyze_silent_macro(
         bret = np.diff(ba) / np.maximum(ba[:-1], 1e-12)
         if np.std(cret) > 1e-9 and np.std(bret) > 1e-9:
             btc_corr = float(np.corrcoef(cret, bret)[0, 1])
+            beta = float(np.cov(cret, bret)[0, 1] / max(float(np.var(bret)), 1e-12))
+            beta_clamped = max(0.2, min(2.5, beta))
+            # 6H beta-adjusted idiosyncratic alpha vs BTC
+            k_win = min(6, len(ca) - 1)
+            c_6h = (ca[-1] - ca[-1 - k_win]) / max(ca[-1 - k_win], 1e-12) * 100.0
+            b_6h = (ba[-1] - ba[-1 - k_win]) / max(ba[-1 - k_win], 1e-12) * 100.0
+            rs_vs_btc_pct = round(c_6h - beta_clamped * b_6h, 2)
+            resid_std_6h = max(float(np.std(cret - beta_clamped * bret)) * math.sqrt(k_win) * 100.0, 0.35)
+            rs_zscore = round(max(-3.5, min(3.5, rs_vs_btc_pct / resid_std_6h)), 2)
+            if rs_zscore >= 0.75:
+                rs_regime = "ALPHA_LEADER"
+            elif rs_zscore <= -0.75:
+                rs_regime = "WEAK_LAGGARD"
+
             coin_move = (ca[-1] - ca[0]) / max(ca[0], 1e-12) * 100.0
             btc_move = (ba[-1] - ba[0]) / max(ba[0], 1e-12) * 100.0
             if abs(coin_move - btc_move) > 5.0 and abs(btc_corr) < 0.45:
@@ -1970,6 +2146,11 @@ def analyze_silent_macro(
         "is_4h_overextended": overextended,
         "btc_sync": btc_sync,
         "btc_corr": round(btc_corr, 2),
+        "rs_vs_btc_pct": rs_vs_btc_pct,
+        "rs_zscore": rs_zscore,
+        "rs_regime": rs_regime,
+        "pdh": float(klines_1d[-2]["high"]) if (klines_1d and len(klines_1d) >= 2) else None,
+        "pdl": float(klines_1d[-2]["low"]) if (klines_1d and len(klines_1d) >= 2) else None,
         "in_macro_zone": len(inside) > 0,
         "nearest_ceiling": nearest_ceiling,
         "nearest_floor": nearest_floor,
@@ -1994,6 +2175,7 @@ def evaluate_derivatives_traps(
     stretch_4h_ma25_pct: float = 0.0,
     stretch_4h_ma99_pct: float = 0.0,
     now_ms: Optional[int] = None,
+    funding_interval_hours: int = 8,
 ) -> Dict[str, Any]:
     """Evaluate institutional derivatives trap & squeeze flags deterministically."""
     if now_ms is None:
@@ -2032,6 +2214,15 @@ def evaluate_derivatives_traps(
             f"FUNDING WHIPSAW ({mins_to_funding:.0f}m)",
             "danger",
             "Settlement < 15m away on elevated funding; beware pre/post-:00 flush.",
+        )
+    elif 0.0 < mins_to_funding <= 18.0 and (
+        abs(funding_rate_pct) >= 0.055 or (int(funding_interval_hours or 8) <= 4 and abs(funding_rate_pct) >= 0.032)
+    ):
+        _add(
+            "FUNDING_SETTLEMENT_TRAP",
+            f"PAYOUT TRAP ({mins_to_funding:.0f}m • {int(funding_interval_hours or 8)}h)",
+            "warning",
+            "High-APR funding snapshot imminent; algos hunt stops across the :00 payout minute.",
         )
 
     if abs(basis_pct) >= config.BASIS_TRAP_PCT:
@@ -2441,15 +2632,70 @@ def generate_master_verdict(
         short_pts += 8
         reasons.append("Near 90D (3-Month) Cycle Peak — fade late FOMO longs")
 
-    # Capital Investment & Whale Positioning Confirmation
+    # Capital Investment, 4-Quadrant ΔP×ΔOI, Spot-vs-Perp CVD, PDH/PDL Killzones & RS vs BTC
+    chg_1h_bar = float(s1h.get("bar_change_pct", 0.0) or 0.0)
+    oi_quad = classify_price_oi_quadrant(chg_1h_bar, oi_delta_1h)
+    long_pts += int(oi_quad["long_pts"])
+    short_pts += int(oi_quad["short_pts"])
+    if oi_quad["quadrant"] != "BALANCED_FLOW":
+        reasons.append(f"{oi_quad['badge']}: {oi_quad['summary']}")
+
+    sp_regime = str(deriv.get("spot_perp_regime", "NEUTRAL"))
+    sp_label = str(deriv.get("spot_perp_label", ""))
+    if sp_regime == "SPOT_ACCUMULATION_BULL":
+        long_pts += 8
+        short_pts -= 6
+        reasons.insert(0, sp_label)
+    elif sp_regime == "PERP_FOMO_BULL_TRAP":
+        short_pts += 8
+        long_pts -= 8
+        reasons.insert(0, sp_label)
+    elif sp_regime == "SPOT_LED_BREAKOUT":
+        long_pts += 6
+        reasons.append(sp_label)
+    elif sp_regime == "SPOT_LED_DUMP":
+        short_pts += 6
+        reasons.append(sp_label)
+
+    pdh_kz = analyze_pdh_pdl_and_killzones(
+        [],
+        candles_15m_raw,
+        price,
+        pdh_override=macro.get("pdh"),
+        pdl_override=macro.get("pdl"),
+    )
+    long_pts += int(pdh_kz["long_pts"])
+    short_pts += int(pdh_kz["short_pts"])
+    if pdh_kz["sweep_badge"]:
+        reasons.insert(0, pdh_kz["sweep_badge"])
+
+    rs_reg = str(macro.get("rs_regime", "IN_LINE"))
+    rs_z = float(macro.get("rs_zscore", 0.0) or 0.0)
+    if rs_reg == "ALPHA_LEADER":
+        long_pts += 6
+        short_pts -= 4
+        reasons.append(f"Relative Strength Leader vs BTC ({rs_z:+.2f}σ alpha)")
+    elif rs_reg == "WEAK_LAGGARD":
+        short_pts += 6
+        long_pts -= 4
+        reasons.append(f"Relative Weakness Laggard vs BTC ({rs_z:+.2f}σ)")
+
     if oi_d24 >= 3.0 and (s15.get("trend") == "UPTREND" or cyc_phase in ("REVERSING_UP_FROM_LOW", "MULTI_MONTH_BASE_BREAKOUT")):
         long_pts += 5
         reasons.append(f"24h Capital Inflow +{oi_d24:.1f}% OI backing buyers")
     elif oi_d24 >= 3.0 and s15.get("trend") == "DOWNTREND":
         short_pts += 5
-    if sm_bias in ("WHALES_LONG_VS_CROWD", "WHALES_NET_LONG"):
+    if sm_bias == "WHALES_LONG_VS_CROWD":
+        long_pts += 6
+        short_pts -= 3
+        reasons.append(f"Whales Accumulating vs Retail ({deriv.get('whale_long_pct', 50):.0f}% Whale Long)")
+    elif sm_bias == "WHALES_SHORT_VS_CROWD":
+        short_pts += 6
+        long_pts -= 3
+        reasons.append(f"Whales Hedging Short vs Retail ({deriv.get('crowd_long_pct', 50):.0f}% Crowd Long)")
+    elif sm_bias == "WHALES_NET_LONG":
         long_pts += 4
-    elif sm_bias in ("WHALES_SHORT_VS_CROWD", "WHALES_NET_SHORT"):
+    elif sm_bias == "WHALES_NET_SHORT":
         short_pts += 4
 
     long_pts = int(max(5, min(98, long_pts)))
@@ -2637,6 +2883,12 @@ def generate_master_verdict(
         "trigger": a_trigger,
         "entry_zone": [_round_tick(a_entry_low), _round_tick(a_entry_high)],
         "entry_price": _round_tick(a_entry_mid),
+        "entry_ladder": {
+            "e1_label": "40% Zone Edge",
+            "e1_price": _round_tick(max(a_entry_mid, min(price, a_entry_high)) if price >= a_entry_mid else price),
+            "e2_label": "60% Core Anchor",
+            "e2_price": _round_tick(a_entry_mid if price >= a_entry_mid else min(price, a_entry_low)),
+        },
         "stop_loss": _round_tick(a_sl),
         "tp1": _round_tick(a_tp1),
         "tp2": _round_tick(a_tp2),
@@ -2843,6 +3095,12 @@ def generate_master_verdict(
         "trigger": b_trigger,
         "entry_zone": [_round_tick(b_entry_low), _round_tick(b_entry_high)],
         "entry_price": _round_tick(b_entry_mid),
+        "entry_ladder": {
+            "e1_label": "40% Zone Edge",
+            "e1_price": _round_tick(min(b_entry_mid, max(price, b_entry_low)) if price <= b_entry_mid else price),
+            "e2_label": "60% Core Anchor",
+            "e2_price": _round_tick(b_entry_mid if price <= b_entry_mid else max(price, b_entry_high)),
+        },
         "stop_loss": _round_tick(b_sl),
         "tp1": _round_tick(b_tp1),
         "tp2": _round_tick(b_tp2),
@@ -3137,6 +3395,20 @@ def generate_master_verdict(
         "liquidity_overview": liquidity_overview,
         "squeeze_intel": sq,
         "cycle_90d": cyc90,
+        "institutional_intel": {
+            "oi_quadrant": oi_quad,
+            "spot_perp_regime": sp_regime,
+            "spot_perp_label": sp_label,
+            "spot_buy_pct_1h": deriv.get("spot_buy_pct_1h"),
+            "perp_buy_pct_1h": deriv.get("perp_buy_pct_1h"),
+            "smart_money_bias": sm_bias,
+            "whale_long_pct": deriv.get("whale_long_pct"),
+            "crowd_long_pct": deriv.get("crowd_long_pct"),
+            "pdh_pdl": pdh_kz,
+            "rs_vs_btc_pct": macro.get("rs_vs_btc_pct", 0.0),
+            "rs_zscore": rs_z,
+            "rs_regime": rs_reg,
+        },
         "play_a": play_a,
         "play_b": play_b,
     }

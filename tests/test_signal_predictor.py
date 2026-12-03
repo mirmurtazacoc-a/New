@@ -286,3 +286,126 @@ def test_5m_net_rr_grade_a_unlock_and_true_resting_limit_fills() -> None:
     predictor.update_live_lifecycles(now_ms=now_ms + 1500)
     assert predictor.signals["LINK_TEST"]["lifecycle"] == "IN_TRADE"
     assert predictor.signals["LINK_TEST"]["fill_price"] <= 100.0
+
+
+def test_v29_ratchet_trailing_e1_frontrun_and_thesis_flip_invalidation() -> None:
+    client = BinanceFuturesClient()
+    radar = MarketRadar(client)
+    radar.set_valid_symbols({"XMRUSDT", "ETHUSDT"})
+    predictor = MarketSignalPredictor(client, radar, persist=False)
+    now_ms = int(time.time() * 1000)
+
+    # 1. Multi-stage ratchet: XMR SHORT filled @ 355.0, SL @ 360.0 (risk=5), TP1 @ 348.0 (+1.4R), TP2 @ 338.0 (+3.4R)
+    predictor.signals["XMR_RATCHET"] = {
+        "id": "XMR_RATCHET",
+        "engine_version": "2.9",
+        "symbol": "XMRUSDT",
+        "timeframe": "15m",
+        "tab_target": "swing",
+        "side": "SHORT",
+        "archetype": "⏳ CROWDED LONGS COILING",
+        "grade": "A+",
+        "win_prob_pct": 72.4,
+        "expected_r": 0.85,
+        "confluence_score": 78,
+        "entry_zone": [354.0, 356.0],
+        "entry_price": 355.0,
+        "stop_loss": 360.0,
+        "active_stop_loss": 355.0,
+        "tp1": 348.0,
+        "tp2": 338.0,
+        "rr_ratio": 3.4,
+        "max_leverage": 3,
+        "trigger": "Supply rejection",
+        "rationale": ["4H DOWNTREND"],
+        "price_precision": 2,
+        "created_ms": now_ms,
+        "updated_ms": now_ms,
+        "expires_ms": now_ms + 3600_000,
+        "lifecycle": "TP1_LOCKED",
+        "live_price": 347.5,
+        "fill_price": 355.0,
+        "filled_ms": now_ms - 60_000,
+        "resolved_ms": None,
+        "unrealized_r": 1.5,
+        "realized_r": None,
+    }
+    # Drop to 344.0 (+2.20R >= 2.05R) => runner stop must ratchet from 355.0 (BE) down to TP1 (348.0)!
+    radar.ingest_ticker_array([{"s": "XMRUSDT", "c": "344.0", "P": "-4.2", "q": "55000000"}])
+    predictor.update_live_lifecycles(now_ms=now_ms + 1000)
+    assert predictor.signals["XMR_RATCHET"]["ratchet_stage"] == "LOCKED_TP1"
+    assert math.isclose(predictor.signals["XMR_RATCHET"]["active_stop_loss"], 348.0)
+
+    # Bounce back to 348.2 hits ratcheted runner stop at 348.0 => banks full +1.40R (instead of +0.70R BE)!
+    radar.ingest_ticker_array([{"s": "XMRUSDT", "c": "348.2", "P": "-3.1", "q": "56000000"}])
+    predictor.update_live_lifecycles(now_ms=now_ms + 2000)
+    assert predictor.signals["XMR_RATCHET"]["lifecycle"] == "TP1_BE_WIN"
+    assert math.isclose(predictor.signals["XMR_RATCHET"]["realized_r"], 1.4)
+
+    # 2. 2-Tranche E1 (40% Zone Edge) catches fast bounce to TP1 without E2 touch (prevents MISSED_RUN!)
+    predictor.signals["ETH_LADDER"] = {
+        "id": "ETH_LADDER",
+        "engine_version": "2.9",
+        "symbol": "ETHUSDT",
+        "timeframe": "5m",
+        "tab_target": "scalp",
+        "side": "LONG",
+        "archetype": "TREND FVG RETEST",
+        "grade": "A",
+        "win_prob_pct": 66.0,
+        "expected_r": 0.50,
+        "confluence_score": 72,
+        "entry_zone": [1995.0, 2004.0],
+        "entry_price": 2000.0,
+        "entry_ladder": {"e1_label": "40% Zone Edge", "e1_price": 2003.0, "e2_label": "60% Core Anchor", "e2_price": 2000.0},
+        "stop_loss": 1990.0,
+        "active_stop_loss": 1990.0,
+        "tp1": 2016.0,
+        "tp2": 2025.0,
+        "rr_ratio": 2.5,
+        "max_leverage": 4,
+        "trigger": "FVG edge",
+        "rationale": ["Spot accumulating"],
+        "price_precision": 2,
+        "created_ms": now_ms,
+        "updated_ms": now_ms,
+        "expires_ms": now_ms + 1800_000,
+        "lifecycle": "ARMED",
+        "live_price": 2008.0,
+        "fill_price": None,
+        "filled_ms": None,
+        "resolved_ms": None,
+        "unrealized_r": 0.0,
+        "realized_r": None,
+    }
+    # Dips to 2002.8 (touches E1=2003.0, misses E2=2000.0), then rips to 2017.0 (>= TP1)!
+    radar.ingest_ticker_array([{"s": "ETHUSDT", "c": "2002.8", "P": "1.5", "q": "400000000"}])
+    predictor.update_live_lifecycles(now_ms=now_ms + 3000)
+    assert predictor.signals["ETH_LADDER"]["e1_touched"] is True
+    radar.ingest_ticker_array([{"s": "ETHUSDT", "c": "2017.0", "P": "2.2", "q": "410000000"}])
+    predictor.update_live_lifecycles(now_ms=now_ms + 4000)
+    assert predictor.signals["ETH_LADDER"]["lifecycle"] == "TP1_LOCKED"
+    assert predictor.signals["ETH_LADDER"]["tranche_mode"] == "E1_40PCT_FRONTRUN"
+
+    # 3. Pre-fill Thesis Flip invalidates ARMED order before SL
+    predictor.signals["ETH_FLIP"] = {
+        **predictor.signals["ETH_LADDER"],
+        "id": "ETH_FLIP",
+        "timeframe": "15m",
+        "lifecycle": "ARMED",
+        "fill_price": None,
+        "e1_touched": False,
+    }
+    predictor._maybe_register_signal_from_verdict(
+        symbol="ETHUSDT",
+        timeframe="15m",
+        tab_target="swing",
+        live_price=2006.0,
+        price_precision=2,
+        verdict_pkg={"long_score": 38, "short_score": 74, "squeeze_intel": {"phase": "FIRING_LONG_SQUEEZE"}},
+        tf_pkg={},
+        funding_pct=0.02,
+        in_macro_zone=False,
+    )
+    assert predictor.signals["ETH_FLIP"]["lifecycle"] == "INVALIDATED"
+    assert "CANCEL LIMIT" in predictor.signals["ETH_FLIP"]["cancel_reason"]

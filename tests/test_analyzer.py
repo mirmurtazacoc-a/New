@@ -376,6 +376,50 @@ def test_90d_cycle_short_history_new_listing_safety() -> None:
     assert 0.0 <= res["cycle_pos_90d_pct"] <= 100.0
 
 
+def test_v29_oi_quadrants_pdh_pdl_killzones_rs_and_settlement_guard() -> None:
+    from backend.analyzer import analyze_pdh_pdl_and_killzones, classify_price_oi_quadrant
+
+    q_fl = classify_price_oi_quadrant(1.4, 2.2)
+    assert q_fl["quadrant"] == "FRESH_LONGS_BUILDING"
+    assert q_fl["long_pts"] > 0
+
+    q_sc = classify_price_oi_quadrant(1.2, -1.5)
+    assert q_sc["quadrant"] == "SHORT_COVERING_BOUNCE"
+    assert q_sc["short_pts"] > 0
+
+    q_fs = classify_price_oi_quadrant(-1.5, 2.4)
+    assert q_fs["quadrant"] == "FRESH_SHORTS_BUILDING"
+    assert q_fs["short_pts"] > 0
+
+    # PDL sweep & reclaim during London Open Killzone (08:30 UTC)
+    london_ms = (20_000 * 86400 + int(8.5 * 3600)) * 1000
+    c15 = [_make_candle(i, 101.0, 101.5, 100.5, 101.0) for i in range(6)]
+    c15.append(_make_candle(6, 100.4, 100.8, 98.4, 99.6))  # Sweeps PDL=99.0 and closes back above at 99.6!
+    kz = analyze_pdh_pdl_and_killzones([], c15, current_price=99.8, now_ms=london_ms, pdh_override=105.0, pdl_override=99.0)
+    assert kz["killzone"] == "LONDON_OPEN"
+    assert kz["sweep_signal"] == "PDL_SWEEP_RECLAIM_LONG"
+    assert kz["long_pts"] >= 8
+
+    # 1H/4H interval high-APR funding payout trap (<18m to funding)
+    now_ms = 1_760_000_000_000
+    traps_1h = evaluate_derivatives_traps(
+        mark_price=10.0,
+        index_price=10.0,
+        funding_rate_pct=-0.042,
+        next_funding_ms=now_ms + 12 * 60_000,
+        now_ms=now_ms,
+        funding_interval_hours=1,
+    )
+    assert "FUNDING_SETTLEMENT_TRAP" in traps_1h["flag_codes"]
+
+    # RS vs BTC beta-adjusted alpha leader
+    btc_1h = [100.0 + i * 0.05 for i in range(24)]
+    coin_1h = [10.0 + i * 0.01 for i in range(18)] + [10.2, 10.4, 10.65, 10.9, 11.2, 11.5]
+    macro = analyze_silent_macro(c15, [], current_price=11.5, coin_1h_closes=coin_1h, btc_1h_closes=btc_1h)
+    assert macro["rs_regime"] == "ALPHA_LEADER"
+    assert macro["rs_zscore"] >= 0.75
+
+
 @pytest.mark.asyncio
 async def test_live_binance_rest_connectivity_btc_and_bigtime() -> None:
     client = BinanceFuturesClient()

@@ -108,6 +108,8 @@ class BinanceFuturesClient:
         self._macro_cache: Dict[str, Tuple[float, List[Dict[str, Any]], List[Dict[str, Any]]]] = {}
         self._deriv_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._deep_cap_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._ls_ratio_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._spot_flow_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
     async def ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -452,6 +454,7 @@ class BinanceFuturesClient:
         taker_sell_vol = 0.0
         taker_2h_buy_vol = 0.0
         taker_2h_sell_vol = 0.0
+        perp_buy_pct_1h = 50.0
         taker_rows = results[2] if isinstance(results[2], list) else []
         if taker_rows:
             last_t = taker_rows[-1]
@@ -460,6 +463,52 @@ class BinanceFuturesClient:
             taker_sell_vol = float(last_t.get("sellVol", 0.0) or 0.0)
             taker_2h_buy_vol = sum(float(x.get("buyVol", 0.0) or 0.0) for x in taker_rows)
             taker_2h_sell_vol = sum(float(x.get("sellVol", 0.0) or 0.0) for x in taker_rows)
+            b_1h = sum(float(x.get("buyVol", 0.0) or 0.0) for x in taker_rows[-4:])
+            s_1h = sum(float(x.get("sellVol", 0.0) or 0.0) for x in taker_rows[-4:])
+            if (b_1h + s_1h) > 0:
+                perp_buy_pct_1h = (b_1h / (b_1h + s_1h)) * 100.0
+
+        # Lightweight cached Whale vs Crowd L/S & Spot 1H CVD Flow (active in ALL background scans!)
+        ls_info, spot_flow = await asyncio.gather(
+            self._get_cached_ls_ratios(sym),
+            self._fetch_spot_1h_flow_safe(sym),
+        )
+        whale_l_pct = float(ls_info.get("whale_long_pct", 50.0))
+        whale_s_pct = float(ls_info.get("whale_short_pct", 50.0))
+        whale_ratio = float(ls_info.get("whale_ls_ratio", 1.0))
+        crowd_l_pct = float(ls_info.get("crowd_long_pct", 50.0))
+        crowd_s_pct = float(ls_info.get("crowd_short_pct", 50.0))
+        crowd_ratio = float(ls_info.get("crowd_ls_ratio", 1.0))
+        whale_vs_crowd_edge = round(whale_l_pct - crowd_l_pct, 1)
+        if whale_vs_crowd_edge >= 6.0:
+            smart_money_bias = "WHALES_LONG_VS_CROWD"
+        elif whale_vs_crowd_edge <= -6.0:
+            smart_money_bias = "WHALES_SHORT_VS_CROWD"
+        elif whale_l_pct >= 56.0:
+            smart_money_bias = "WHALES_NET_LONG"
+        elif whale_s_pct >= 56.0:
+            smart_money_bias = "WHALES_NET_SHORT"
+        else:
+            smart_money_bias = "BALANCED"
+
+        has_spot_flow = bool(spot_flow.get("has_spot_flow"))
+        spot_buy_pct_1h = float(spot_flow.get("spot_buy_pct_1h", 50.0))
+        spot_perp_diff = round(spot_buy_pct_1h - perp_buy_pct_1h, 1) if has_spot_flow else 0.0
+        spot_perp_regime = "NEUTRAL"
+        spot_perp_label = "Balanced Flow"
+        if has_spot_flow:
+            if spot_buy_pct_1h >= 52.5 and (spot_perp_diff >= 3.2 or perp_buy_pct_1h <= 49.0):
+                spot_perp_regime = "SPOT_ACCUMULATION_BULL"
+                spot_perp_label = f"🟢 Spot Accumulating ({spot_buy_pct_1h:.0f}% Spot vs {perp_buy_pct_1h:.0f}% Perp)"
+            elif perp_buy_pct_1h >= 53.0 and spot_buy_pct_1h <= 47.5 and spot_perp_diff <= -4.0:
+                spot_perp_regime = "PERP_FOMO_BULL_TRAP"
+                spot_perp_label = f"⚠️ Perp FOMO Trap ({perp_buy_pct_1h:.0f}% Perp vs {spot_buy_pct_1h:.0f}% Spot Selling)"
+            elif spot_buy_pct_1h >= 53.8 and perp_buy_pct_1h >= 52.2:
+                spot_perp_regime = "SPOT_LED_BREAKOUT"
+                spot_perp_label = f"🟢 Spot+Perp Synced Buying ({spot_buy_pct_1h:.0f}%/{perp_buy_pct_1h:.0f}%)"
+            elif spot_buy_pct_1h <= 46.2 and perp_buy_pct_1h <= 47.8:
+                spot_perp_regime = "SPOT_LED_DUMP"
+                spot_perp_label = f"🔴 Spot+Perp Synced Selling ({100 - spot_buy_pct_1h:.0f}% Sellers)"
 
         snapshot: Dict[str, Any] = {
             "open_interest_coins": oi_coins,
@@ -481,13 +530,24 @@ class BinanceFuturesClient:
             "taker_sell_vol": taker_sell_vol,
             "taker_2h_buy_coins": taker_2h_buy_vol,
             "taker_2h_sell_coins": taker_2h_sell_vol,
+            "perp_buy_pct_1h": round(perp_buy_pct_1h, 1),
+            "has_spot_flow": has_spot_flow,
+            "spot_buy_pct_1h": round(spot_buy_pct_1h, 1),
+            "spot_perp_diff_pct": spot_perp_diff,
+            "spot_perp_regime": spot_perp_regime,
+            "spot_perp_label": spot_perp_label,
+            "whale_long_pct": round(whale_l_pct, 1),
+            "whale_short_pct": round(whale_s_pct, 1),
+            "whale_ls_ratio": round(whale_ratio, 3),
+            "crowd_long_pct": round(crowd_l_pct, 1),
+            "crowd_short_pct": round(crowd_s_pct, 1),
+            "crowd_ls_ratio": round(crowd_ratio, 3),
+            "whale_vs_crowd_diff_pct": whale_vs_crowd_edge,
+            "smart_money_bias": smart_money_bias,
         }
 
         if include_deep_capital and len(results) >= 9:
-            # Top Trader (Whale) Position Ratio
-            whale_l_pct = 50.0
-            whale_s_pct = 50.0
-            whale_ratio = 1.0
+            # Top Trader (Whale) Position Ratio (refresh directly if deep request returned fresh rows)
             if isinstance(results[5], list) and results[5]:
                 w_last = results[5][-1]
                 whale_l_pct = float(w_last.get("longAccount", 0.5) or 0.5) * 100.0
@@ -495,9 +555,6 @@ class BinanceFuturesClient:
                 whale_ratio = float(w_last.get("longShortRatio", 1.0) or 1.0)
 
             # Global Retail Account Ratio
-            crowd_l_pct = 50.0
-            crowd_s_pct = 50.0
-            crowd_ratio = 1.0
             if isinstance(results[6], list) and results[6]:
                 c_last = results[6][-1]
                 crowd_l_pct = float(c_last.get("longAccount", 0.5) or 0.5) * 100.0
@@ -561,6 +618,74 @@ class BinanceFuturesClient:
 
         self._deriv_cache[sym] = (now, snapshot)
         return snapshot
+
+    async def _get_cached_ls_ratios(self, symbol: str) -> Dict[str, float]:
+        """Fetch Top-Trader (Whale) vs Global Retail Account L/S ratios (5m TTL matching 15m exchange cadence)."""
+        sym = symbol.upper()
+        now = time.time()
+        hit = self._ls_ratio_cache.get(sym)
+        if hit and (now - hit[0]) < 300.0:
+            return hit[1]
+        out = {
+            "whale_long_pct": 50.0,
+            "whale_short_pct": 50.0,
+            "whale_ls_ratio": 1.0,
+            "crowd_long_pct": 50.0,
+            "crowd_short_pct": 50.0,
+            "crowd_ls_ratio": 1.0,
+        }
+        if self.is_weight_high() or self.used_weight_1m >= 1350:
+            return out
+        try:
+            w_res, c_res = await asyncio.gather(
+                self._get("/futures/data/topLongShortPositionRatio", params={"symbol": sym, "period": "15m", "limit": 2}),
+                self._get("/futures/data/globalLongShortAccountRatio", params={"symbol": sym, "period": "15m", "limit": 2}),
+                return_exceptions=True,
+            )
+            if isinstance(w_res, list) and w_res:
+                wl = w_res[-1]
+                out["whale_long_pct"] = float(wl.get("longAccount", 0.5) or 0.5) * 100.0
+                out["whale_short_pct"] = float(wl.get("shortAccount", 0.5) or 0.5) * 100.0
+                out["whale_ls_ratio"] = float(wl.get("longShortRatio", 1.0) or 1.0)
+            if isinstance(c_res, list) and c_res:
+                cl = c_res[-1]
+                out["crowd_long_pct"] = float(cl.get("longAccount", 0.5) or 0.5) * 100.0
+                out["crowd_short_pct"] = float(cl.get("shortAccount", 0.5) or 0.5) * 100.0
+                out["crowd_ls_ratio"] = float(cl.get("longShortRatio", 1.0) or 1.0)
+            self._ls_ratio_cache[sym] = (now, out)
+        except Exception:
+            pass
+        return out
+
+    async def _fetch_spot_1h_flow_safe(self, symbol: str) -> Dict[str, Any]:
+        """Fetch Binance Spot 1H Taker Buy/Sell CVD % (separate Spot rate-limit bucket, 75s cache)."""
+        sym = symbol.upper()
+        now = time.time()
+        hit = self._spot_flow_cache.get(sym)
+        if hit and (now - hit[0]) < 75.0:
+            return hit[1]
+        try:
+            session = await self.ensure_session()
+            url = f"https://api.binance.com/api/v3/klines?symbol={sym}&interval=15m&limit=4"
+            async with self._sem:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=3.5)) as resp:
+                    if resp.status != 200:
+                        res_none = {"has_spot_flow": False, "spot_buy_pct_1h": 50.0}
+                        self._spot_flow_cache[sym] = (now, res_none)
+                        return res_none
+                    rows = await resp.json()
+                    if not isinstance(rows, list) or not rows:
+                        res_none = {"has_spot_flow": False, "spot_buy_pct_1h": 50.0}
+                        self._spot_flow_cache[sym] = (now, res_none)
+                        return res_none
+                    tot_q = sum(float(r[7] or 0.0) for r in rows if len(r) > 10)
+                    tb_q = sum(float(r[10] or 0.0) for r in rows if len(r) > 10)
+                    buy_pct = (tb_q / tot_q * 100.0) if tot_q > 0 else 50.0
+                    res_ok = {"has_spot_flow": tot_q > 0, "spot_buy_pct_1h": round(buy_pct, 1)}
+                    self._spot_flow_cache[sym] = (now, res_ok)
+                    return res_ok
+        except Exception:
+            return {"has_spot_flow": False, "spot_buy_pct_1h": 50.0}
 
     async def _fetch_spot_24h_safe(self, symbol: str) -> Dict[str, Any]:
         """Fetch live Spot 24h capital volume for the same base asset if listed on Binance Spot."""

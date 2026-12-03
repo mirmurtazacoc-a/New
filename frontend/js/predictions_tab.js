@@ -246,11 +246,14 @@
           ? `90D BT: ${wf90.wins}W-${wf90.losses}L (${wf90.win_rate_pct}% WR)`
           : 'Bayesian Prior Calibrated';
 
+      const isRatcheted = s.ratchet_stage === 'LOCKED_TP1';
       const lcLabels = {
-        ENTER_NOW: '⚡ ENTER NOW (IN ZONE)',
-        ARMED: '🎯 ARMED LIMIT',
+        ENTER_NOW: s.e1_touched ? '⚡ E1 (40%) IN • FILL E2' : '⚡ ENTER NOW (IN ZONE)',
+        ARMED: s.e1_touched ? '⚡ E1 (40%) FILLED • WAIT E2' : '🎯 ARMED LIMIT',
         IN_TRADE: `🔥 IN-TRADE (${s.unrealized_r >= 0 ? '+' : ''}${Number(s.unrealized_r).toFixed(2)}R)`,
-        TP1_LOCKED: `✅ TP1 HIT • SL AT BE (${s.unrealized_r >= 0 ? '+' : ''}${Number(s.unrealized_r).toFixed(2)}R)`,
+        TP1_LOCKED: isRatcheted
+          ? `🔒 RATCHET @ TP1 (${s.unrealized_r >= 0 ? '+' : ''}${Number(s.unrealized_r).toFixed(2)}R)`
+          : `✅ TP1 HIT • SL AT BE (${s.unrealized_r >= 0 ? '+' : ''}${Number(s.unrealized_r).toFixed(2)}R)`,
       };
       const lcText = lcLabels[s.lifecycle] || s.lifecycle;
 
@@ -305,6 +308,23 @@
           ? `<div style="margin-bottom:3px;color:#cbd5e1">💰 <strong>${[capOiTxt, capCycTxt].filter(Boolean).join(' • ')}</strong></div>`
           : '';
 
+      const instParts = [];
+      if (cap.oi_quadrant_badge && cap.oi_quadrant !== 'BALANCED_FLOW') instParts.push(cap.oi_quadrant_badge);
+      if (cap.spot_perp_label && cap.spot_perp_regime && cap.spot_perp_regime !== 'NEUTRAL') instParts.push(cap.spot_perp_label);
+      if (cap.pdh_sweep_badge) instParts.push(cap.pdh_sweep_badge);
+      else if (cap.killzone_badge && (cap.killzone_badge.includes('London') || cap.killzone_badge.includes('NY Open'))) instParts.push(cap.killzone_badge);
+      if (cap.rs_zscore !== undefined && Math.abs(Number(cap.rs_zscore)) >= 0.65) {
+        instParts.push(`RS vs BTC ${Number(cap.rs_zscore) >= 0 ? '+' : ''}${Number(cap.rs_zscore).toFixed(1)}σ`);
+      }
+      if (cap.smart_money_bias === 'WHALES_LONG_VS_CROWD' && cap.whale_long_pct) {
+        instParts.push(`🐋 Whales ${Number(cap.whale_long_pct).toFixed(0)}% L`);
+      } else if (cap.smart_money_bias === 'WHALES_SHORT_VS_CROWD' && cap.whale_long_pct) {
+        instParts.push(`🐋 Whales ${(100 - Number(cap.whale_long_pct)).toFixed(0)}% S`);
+      }
+      const instRowHtml = instParts.length
+        ? `<div style="margin-bottom:3px;color:#93c5fd;font-size:10px">🧭 ${instParts.slice(0, 3).join(' • ')}</div>`
+        : '';
+
       const chk = s.checklist || {};
       const chkBadgeHtml = chk.badge
         ? `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px"><span class="smc-mini-tag badge-bull mono">${chk.badge}</span><span class="muted mono" style="font-size:9.5px">${chk.abs_distance_pct !== undefined ? (chk.abs_distance_pct <= 0.25 ? '⚡ In Entry Zone Now' : `⏳ ${chk.abs_distance_pct}% to Limit`) : ''}</span></div>`
@@ -313,6 +333,9 @@
         ? `<div class="mc-guidance" style="font-size:10px;margin-bottom:5px">${chk.guidance}</div>`
         : '';
       const eStr = Number(s.entry_price).toFixed(p);
+      const lad = s.entry_ladder || null;
+      const e1Str = lad && lad.e1_price ? Number(lad.e1_price).toFixed(p) : null;
+      const showLadder = e1Str && e1Str !== eStr;
       const slStr = Number(s.active_stop_loss || s.stop_loss).toFixed(p);
       const tp1Str = Number(s.tp1).toFixed(p);
       const tp2Str = Number(s.tp2).toFixed(p);
@@ -338,8 +361,9 @@
 
         <div class="pred-price-grid mono">
           <div class="pp-cell">
-            <div class="lvl-top-row"><span class="k">Entry (Live ${Number(s.live_price).toFixed(p)})</span><button type="button" class="copy-mini-btn" data-copy-val="${eStr}" data-copy-label="${s.symbol} Entry" title="Copy Entry">📋</button></div>
+            <div class="lvl-top-row"><span class="k">Entry (Live ${Number(s.live_price).toFixed(p)})</span><button type="button" class="copy-mini-btn" data-copy-val="${eStr}" data-copy-label="${s.symbol} Core Entry" title="Copy Core Entry">📋</button></div>
             <span class="v accent-txt">${eStr}</span>
+            ${showLadder ? `<div class="muted" style="font-size:9px;margin-top:1px">40% E1: <strong>${e1Str}</strong> • 60% E2: <strong>${eStr}</strong></div>` : ''}
           </div>
           <div class="pp-cell">
             <div class="lvl-top-row"><span class="k">Protected SL</span><button type="button" class="copy-mini-btn" data-copy-val="${slStr}" data-copy-label="${s.symbol} SL" title="Copy SL">📋</button></div>
@@ -368,6 +392,7 @@
 
         <div class="pred-mgmt-bar mono">
           ${capRowHtml}
+          ${instRowHtml}
           ${sqRowHtml}
           <div style="display:flex;justify-content:space-between;align-items:center;gap:4px">
             <span>🛡️ <strong>${slGuardTxt}</strong></span>
