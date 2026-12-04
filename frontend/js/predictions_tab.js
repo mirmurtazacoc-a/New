@@ -53,6 +53,54 @@
           trainBtn.textContent = '↻ Train AI';
         }
       });
+
+      const saveSizeBtn = document.getElementById('btn-man-save');
+      saveSizeBtn?.addEventListener('click', async () => {
+        const eq = Number(document.getElementById('man-equity-inp')?.value || 1000);
+        const rk = Number(document.getElementById('man-risk-inp')?.value || 1.0);
+        saveSizeBtn.disabled = true;
+        try {
+          const res = await fetch('/api/manual/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ equity_usd: eq, risk_pct: rk }),
+          });
+          const data = await res.json();
+          this.update(data);
+        } catch (err) {
+          console.error('Save manual sizing failed:', err);
+        } finally {
+          saveSizeBtn.disabled = false;
+        }
+      });
+
+      const whToggle = document.getElementById('btn-man-webhook-toggle');
+      const whDrawer = document.getElementById('man-webhook-drawer');
+      whToggle?.addEventListener('click', () => {
+        whDrawer?.classList.toggle('hidden');
+      });
+
+      const saveWhBtn = document.getElementById('btn-man-save-wh');
+      saveWhBtn?.addEventListener('click', async () => {
+        const dUrl = document.getElementById('man-discord-url')?.value || '';
+        const tgTok = document.getElementById('man-tg-token')?.value || '';
+        const tgChat = document.getElementById('man-tg-chat')?.value || '';
+        const body = { discord_webhook_url: dUrl, telegram_chat_id: tgChat };
+        if (tgTok.trim()) body.telegram_bot_token = tgTok.trim();
+        const res = await fetch('/api/manual/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        this.update(data);
+        whDrawer?.classList.add('hidden');
+      });
+
+      const testWhBtn = document.getElementById('btn-man-test-wh');
+      testWhBtn?.addEventListener('click', async () => {
+        await fetch('/api/manual/test-alert', { method: 'POST' });
+      });
     }
 
     update(data) {
@@ -102,8 +150,85 @@
         setTxt('pred-last-scan', `Updated ${d.toLocaleTimeString()}`);
       }
 
+      this._renderBreadthAndPortfolio(data.market_breadth, data.manual_portfolio);
+      this._renderAttribution(data.attribution);
       this._renderMlTelemetry(data.ml_model);
       this.render();
+    }
+
+    _renderBreadthAndPortfolio(breadth, port) {
+      if (breadth) {
+        const bEl = document.getElementById('pred-breadth-badge');
+        const gEl = document.getElementById('pred-breadth-guide');
+        if (bEl) {
+          bEl.textContent = breadth.badge || '🌐 BREADTH';
+          bEl.className =
+            'smc-mini-tag mono ' +
+            (breadth.regime === 'BULL_TREND_DAY'
+              ? 'badge-bull'
+              : breadth.regime === 'BEAR_TREND_DAY' || breadth.regime === 'LIQUIDATION_CASCADE_DAY'
+              ? 'badge-bear'
+              : 'badge-neutral');
+        }
+        if (gEl) gEl.textContent = breadth.guidance || '';
+      }
+      if (port) {
+        const eqInp = document.getElementById('man-equity-inp');
+        const rkInp = document.getElementById('man-risk-inp');
+        if (eqInp && document.activeElement !== eqInp) eqInp.value = port.equity_usd ?? 1000;
+        if (rkInp && document.activeElement !== rkInp) rkInp.value = port.risk_pct ?? 1.0;
+
+        const myCnt = document.getElementById('pred-my-cnt');
+        if (myCnt) myCnt.textContent = port.tracked_open_count ?? 0;
+
+        const heatVal = document.getElementById('man-heat-val');
+        const heatSub = document.getElementById('man-heat-sub');
+        const heatPill = document.getElementById('man-heat-pill');
+        if (heatVal) heatVal.textContent = `${Number(port.open_heat_pct || 0).toFixed(1)}% ($${Number(port.open_heat_usd || 0).toFixed(0)})`;
+        if (heatSub) {
+          const bePart = port.risk_free_locked_count > 0 ? ` + ${port.risk_free_locked_count} BE-free` : '';
+          heatSub.textContent = `${port.at_risk_count || 0} at risk${bePart}`;
+        }
+        if (heatPill) heatPill.classList.toggle('hot', Boolean(port.warning));
+
+        const warnEl = document.getElementById('man-heat-warning');
+        if (warnEl) {
+          if (port.warning) {
+            warnEl.textContent = port.warning;
+            warnEl.classList.remove('hidden');
+          } else {
+            warnEl.classList.add('hidden');
+          }
+        }
+        const dInp = document.getElementById('man-discord-url');
+        const cInp = document.getElementById('man-tg-chat');
+        if (dInp && document.activeElement !== dInp && port.discord_webhook_url) dInp.value = port.discord_webhook_url;
+        if (cInp && document.activeElement !== cInp && port.telegram_chat_id) cInp.value = port.telegram_chat_id;
+      }
+    }
+
+    _renderAttribution(attr) {
+      const box = document.getElementById('pred-attr-body');
+      if (!box || !attr) return;
+      const archs = (attr.by_archetype || []).slice(0, 3);
+      const sess = (attr.by_session || []).slice(0, 2);
+      const tfs = attr.by_timeframe || [];
+      if (!archs.length && !sess.length) {
+        box.innerHTML = `<div class="muted">Collecting resolved clean-epoch trades...</div>`;
+        return;
+      }
+      const fmtRow = (tag, r) => {
+        const cls = r.net_r > 0 ? 'bull-txt' : r.net_r < 0 ? 'bear-txt' : 'muted';
+        return `<div class="attr-row">
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${tag} <strong>${r.label}</strong></span>
+          <span class="${cls}">${r.win_rate_pct}% (${r.wins}W-${r.losses}L) <strong>${r.net_r >= 0 ? '+' : ''}${r.net_r}R</strong></span>
+        </div>`;
+      };
+      box.innerHTML = [
+        ...archs.map((r) => fmtRow('🏆', r)),
+        ...sess.map((r) => fmtRow('🕒', r)),
+        ...tfs.map((r) => fmtRow('⏱️', r)),
+      ].join('');
     }
 
     _renderMlTelemetry(ml) {
@@ -164,6 +289,7 @@
       const resolved = this.payload.resolved_signals || [];
 
       const filtered = active.filter((s) => {
+        if (this.filter === 'MY_TRADES') return Boolean(s.is_tracked);
         if (this.filter === 'TOP_GRADES') return s.grade === 'A+' || s.grade === 'A';
         if (this.filter === 'ACTIONABLE_NOW')
           return ['ENTER_NOW', 'IN_TRADE', 'TP1_LOCKED'].includes(s.lifecycle);
@@ -174,8 +300,8 @@
 
       if (!filtered.length) {
         grid.innerHTML = `<div class="sidebar-card" style="grid-column: 1 / -1; text-align:center; padding:26px;">
-          <div style="font-size:13px;font-weight:700;color:#f0b90b">Scanning Active Binance Movers for High-Conviction Setups...</div>
-          <div class="muted" style="margin-top:6px">Click "↻ Scan Market Now" or switch filter to "All Ranked" to view incoming A+ / A walk-forward setups.</div>
+          <div style="font-size:13px;font-weight:700;color:#f0b90b">${this.filter === 'MY_TRADES' ? 'No Manually Tracked Trades Yet' : 'Scanning Active Binance Movers for High-Conviction Setups...'}</div>
+          <div class="muted" style="margin-top:6px">${this.filter === 'MY_TRADES' ? 'Click "📌 I Took This" on any signal card you open on Binance to get live TP1 / BE / Ratchet / Cancel alerts.' : 'Click "↻ Scan Market Now" or switch filter to "All Ranked" to view incoming A+ / A walk-forward setups.'}</div>
         </div>`;
       } else {
         grid.innerHTML = filtered.map((s) => this._renderCardHtml(s)).join('');
@@ -184,6 +310,25 @@
             const id = btn.dataset.openSig;
             const sig = active.find((x) => x.id === id);
             if (sig && this.onOpenSetup) this.onOpenSetup(sig);
+          });
+        });
+        grid.querySelectorAll('[data-track-sig]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const id = btn.dataset.trackSig;
+            btn.disabled = true;
+            try {
+              const res = await fetch('/api/manual/track', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ signal_id: id }),
+              });
+              const out = await res.json();
+              this.update(out);
+            } catch (err) {
+              console.error('Track toggle error:', err);
+            } finally {
+              btn.disabled = false;
+            }
           });
         });
       }
@@ -311,8 +456,15 @@
       const instParts = [];
       if (cap.oi_quadrant_badge && cap.oi_quadrant !== 'BALANCED_FLOW') instParts.push(cap.oi_quadrant_badge);
       if (cap.spot_perp_label && cap.spot_perp_regime && cap.spot_perp_regime !== 'NEUTRAL') instParts.push(cap.spot_perp_label);
-      if (cap.pdh_sweep_badge) instParts.push(cap.pdh_sweep_badge);
+      if (cap.weekly_badge) instParts.push(cap.weekly_badge);
+      else if (cap.pdh_sweep_badge) instParts.push(cap.pdh_sweep_badge);
       else if (cap.killzone_badge && (cap.killzone_badge.includes('London') || cap.killzone_badge.includes('NY Open'))) instParts.push(cap.killzone_badge);
+      if (cap.vwap_zscore !== undefined && Math.abs(Number(cap.vwap_zscore)) >= 1.8) {
+        instParts.push(`VWAP ${Number(cap.vwap_zscore) >= 0 ? '+' : ''}${Number(cap.vwap_zscore).toFixed(1)}σ`);
+      }
+      if (cap.funding_vel_1h_pct !== undefined && Math.abs(Number(cap.funding_vel_1h_pct)) >= 0.015) {
+        instParts.push(`1h ΔFund ${Number(cap.funding_vel_1h_pct) >= 0 ? '+' : ''}${Number(cap.funding_vel_1h_pct).toFixed(3)}%`);
+      }
       if (cap.rs_zscore !== undefined && Math.abs(Number(cap.rs_zscore)) >= 0.65) {
         instParts.push(`RS vs BTC ${Number(cap.rs_zscore) >= 0 ? '+' : ''}${Number(cap.rs_zscore).toFixed(1)}σ`);
       }
@@ -339,8 +491,18 @@
       const slStr = Number(s.active_stop_loss || s.stop_loss).toFixed(p);
       const tp1Str = Number(s.tp1).toFixed(p);
       const tp2Str = Number(s.tp2).toFixed(p);
+      const sz = s.sizing || {};
+      const baseCoin = s.symbol.replace('USDT', '');
+      const fullCopyTicket = `${s.symbol} ${s.side} (${s.timeframe}) | Qty: ${sz.total_qty || 0} ${baseCoin} (40% E1: ${sz.e1_qty || 0} @ ${e1Str || eStr}, 60% E2: ${sz.e2_qty || 0} @ ${eStr}) | Mark SL: ${slStr} | TP1 (50%): ${tp1Str} | TP2: ${tp2Str} | Risk $${sz.risk_usd || 10}`;
+      const sizingHtml =
+        sz.total_qty > 0
+          ? `<div class="pred-sizing-strip mono">
+              <span>📐 <strong>${sz.total_qty} ${baseCoin}</strong> (${showLadder ? `E1: ${sz.e1_qty} / E2: ${sz.e2_qty}` : `$${sz.notional_usd}`}) • Risk <strong>$${sz.risk_usd}</strong> (${sz.leverage}x)</span>
+              <button type="button" class="copy-mini-btn" data-copy-val="${fullCopyTicket}" data-copy-label="${s.symbol} Sized Ticket" title="Copy Complete Pre-Sized Binance Order Ticket">📋 Ticket</button>
+            </div>`
+          : '';
 
-      return `<article class="pred-sig-card ${cardBorder}">
+      return `<article class="pred-sig-card ${cardBorder} ${s.is_tracked ? 'is-tracked-card' : ''}">
         <div class="pred-card-top">
           <div class="pred-sym-cluster">
             <span class="grade-badge ${gradeCls}">${s.grade}</span>
@@ -348,7 +510,10 @@
             <span class="side-tag ${s.side === 'LONG' ? 'bull' : 'bear'}">${s.side}</span>
             <span class="tf-badge">${s.timeframe}</span>
           </div>
-          <span class="lc-pill ${s.lifecycle}">${lcText}</span>
+          <div style="display:flex;align-items:center;gap:4px">
+            <button type="button" class="track-sig-btn ${s.is_tracked ? 'tracked' : ''}" data-track-sig="${s.id}" title="Get instant alerts for Fill, TP1->BE, +2R Ratchet & Cancel Limit">${s.is_tracked ? '📌 Tracked' : '+ I Took This'}</button>
+            <span class="lc-pill ${s.lifecycle}">${lcText}</span>
+          </div>
         </div>
 
         <div class="pred-archetype-row">
@@ -358,6 +523,7 @@
 
         ${chkBadgeHtml}
         ${chkGuideHtml}
+        ${sizingHtml}
 
         <div class="pred-price-grid mono">
           <div class="pp-cell">

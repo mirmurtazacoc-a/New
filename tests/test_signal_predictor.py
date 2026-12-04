@@ -409,3 +409,74 @@ def test_v29_ratchet_trailing_e1_frontrun_and_thesis_flip_invalidation() -> None
     )
     assert predictor.signals["ETH_FLIP"]["lifecycle"] == "INVALIDATED"
     assert "CANCEL LIMIT" in predictor.signals["ETH_FLIP"]["cancel_reason"]
+
+
+def test_v30_tracked_trades_presizing_portfolio_heat_and_attribution() -> None:
+    client = BinanceFuturesClient()
+    client.symbols_meta["SOLUSDT"] = {"symbol": "SOLUSDT", "stepSize": 0.1, "quantityPrecision": 1, "pricePrecision": 2}
+    radar = MarketRadar(client)
+    radar.set_valid_symbols({"SOLUSDT"})
+    predictor = MarketSignalPredictor(client, radar, persist=False)
+    predictor.update_manual_settings({"equity_usd": 2000.0, "risk_pct": 1.0, "max_heat_pct": 3.0})
+
+    now_ms = int(time.time() * 1000)
+    predictor.signals["SOL_MAN"] = {
+        "id": "SOL_MAN",
+        "engine_version": "2.9",
+        "symbol": "SOLUSDT",
+        "timeframe": "15m",
+        "tab_target": "swing",
+        "side": "LONG",
+        "archetype": "4H/1D ZONE LIQ SWEEP",
+        "grade": "A+",
+        "win_prob_pct": 73.0,
+        "expected_r": 0.88,
+        "confluence_score": 80,
+        "entry_zone": [99.5, 100.2],
+        "entry_price": 100.0,
+        "entry_ladder": {"e1_label": "40% Zone Edge", "e1_price": 100.2, "e2_label": "60% Core Anchor", "e2_price": 100.0},
+        "stop_loss": 98.0,
+        "active_stop_loss": 98.0,
+        "tp1": 103.0,
+        "tp2": 105.0,
+        "rr_ratio": 2.5,
+        "max_leverage": 4,
+        "trigger": "PDL sweep",
+        "rationale": ["PDL reclaimed"],
+        "price_precision": 2,
+        "created_ms": now_ms,
+        "updated_ms": now_ms,
+        "expires_ms": now_ms + 3600_000,
+        "lifecycle": "IN_TRADE",
+        "live_price": 100.5,
+        "fill_price": 100.0,
+        "filled_ms": now_ms - 10_000,
+        "resolved_ms": None,
+        "unrealized_r": 0.25,
+        "realized_r": None,
+    }
+    dash1 = predictor.set_signal_tracked("SOL_MAN", True)
+    sig_out = dash1["active_signals"][0]
+    # $2,000 equity * 1% = $20 risk / $2.00 stop = 10.0 SOL (E1 40% = 4.0 SOL, E2 60% = 6.0 SOL)
+    assert sig_out["is_tracked"] is True
+    assert math.isclose(sig_out["sizing"]["risk_usd"], 20.0)
+    assert math.isclose(sig_out["sizing"]["total_qty"], 10.0)
+    assert math.isclose(sig_out["sizing"]["e1_qty"], 4.0)
+    assert math.isclose(sig_out["sizing"]["e2_qty"], 6.0)
+    assert math.isclose(dash1["manual_portfolio"]["open_heat_pct"], 1.0)
+
+    # Hit TP1 (103.2) => emits TP1 alert AND drops open downside risk to 0.0% (BE-free)!
+    radar.ingest_ticker_array([{"s": "SOLUSDT", "c": "103.2", "P": "4.2", "q": "120000000"}])
+    predictor.update_live_lifecycles(now_ms=now_ms + 2000)
+    assert len(predictor._pending_manual_alerts) == 1
+    assert "TP1 HIT" in predictor._pending_manual_alerts[0]["title"]
+    dash2 = predictor.get_dashboard_payload()
+    assert math.isclose(dash2["manual_portfolio"]["open_heat_pct"], 0.0)
+    assert dash2["manual_portfolio"]["risk_free_locked_count"] == 1
+
+    # Hit TP2 (105.5) => resolves and populates Strategy & Session Attribution board!
+    radar.ingest_ticker_array([{"s": "SOLUSDT", "c": "105.5", "P": "6.0", "q": "130000000"}])
+    predictor.update_live_lifecycles(now_ms=now_ms + 4000)
+    dash3 = predictor.get_dashboard_payload()
+    assert dash3["attribution"]["by_archetype"][0]["label"] == "4H/1D ZONE LIQ SWEEP"
+    assert dash3["attribution"]["by_archetype"][0]["win_rate_pct"] == 100.0

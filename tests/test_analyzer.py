@@ -420,6 +420,42 @@ def test_v29_oi_quadrants_pdh_pdl_killzones_rs_and_settlement_guard() -> None:
     assert macro["rs_zscore"] >= 0.75
 
 
+def test_v30_pwh_pwl_vwap_2sd_bands_and_orderbook_wall_placement() -> None:
+    from backend.analyzer import adjust_levels_for_orderbook_walls, analyze_weekly_levels, compute_session_vwap_bands
+
+    # 1. Session VWAP ±2σ overextension detection
+    c_vwap = [_make_candle(i, 100.0, 100.4, 99.6, 100.0, v=2000.0, step_sec=900) for i in range(20)]
+    c_vwap.append(_make_candle(20, 101.0, 106.5, 101.0, 106.0, v=600.0, step_sec=900))
+    vb = compute_session_vwap_bands(c_vwap)
+    assert vb["upper_2sd"] > vb["vwap"] > vb["lower_2sd"]
+    assert vb["zscore"] >= 2.0
+    assert vb["regime"] == "EXTREME_ABOVE_2SD"
+
+    # 2. PWL Weekly Low sweep & reclaim
+    c15 = [_make_candle(i, 95.0, 95.5, 94.5, 95.0) for i in range(6)]
+    c15.append(_make_candle(6, 94.6, 95.0, 91.2, 93.1))  # Sweeps PWL=92.0 and closes back above at 93.1!
+    wk = analyze_weekly_levels([], c15, current_price=93.4, pwh_override=104.0, pwl_override=92.0, weekly_open_override=93.0)
+    assert wk["weekly_signal"] == "PWL_SWEEP_RECLAIM_LONG"
+    assert wk["long_pts"] >= 10
+
+    # 3. Order Book Whale Wall placement: tuck SL behind $250K Bid Wall & front-run $300K Ask Wall ahead of TP1
+    adj = adjust_levels_for_orderbook_walls(
+        side="LONG",
+        entry=100.0,
+        sl=99.0,
+        tp1=101.50,
+        tp2=102.60,
+        atr=1.0,
+        tick_size=0.01,
+        bid_walls=[{"price": 98.90, "usd": 250_000.0}],
+        ask_walls=[{"price": 101.42, "usd": 300_000.0}],
+    )
+    assert adj["sl_wall_guarded"] is True
+    assert math.isclose(adj["sl"], 98.88)
+    assert adj["tp1_front_ran"] is True
+    assert math.isclose(adj["tp1"], 101.40)
+
+
 @pytest.mark.asyncio
 async def test_live_binance_rest_connectivity_btc_and_bigtime() -> None:
     client = BinanceFuturesClient()

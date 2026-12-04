@@ -822,6 +822,7 @@
         <div class="overlay-toggles">
           <div class="pred-filter-bar" id="pred-filter-bar">
             <button class="pf-btn active" data-pf="ALL">All Ranked</button>
+            <button class="pf-btn" data-pf="MY_TRADES">📌 My Trades <span id="pred-my-cnt">0</span></button>
             <button class="pf-btn" data-pf="TOP_GRADES">A+ &amp; A Only</button>
             <button class="pf-btn" data-pf="ACTIONABLE_NOW">Enter Now / In-Trade</button>
             <button class="pf-btn" data-pf="15m">15m Swing</button>
@@ -830,6 +831,37 @@
           <button id="btn-pred-rescan" class="mini-action-btn">↻ Scan Market Now</button>
         </div>
       </section>
+
+      <!-- Market Breadth Regime Banner + Manual Trader Pre-Sizing & Portfolio Heat Desk Bar -->
+      <section class="manual-desk-bar mono">
+        <div class="breadth-box">
+          <span id="pred-breadth-badge" class="smc-mini-tag badge-neutral">🌐 SYNCING BREADTH</span>
+          <span id="pred-breadth-guide" class="breadth-guide">Scanning Top-100 USDT Perpetuals for Trend vs. Chop regime...</span>
+        </div>
+        <div class="manual-heat-controls">
+          <label class="mh-field" title="Your Binance Futures Account Equity ($)">
+            <span>Equity $</span>
+            <input type="number" id="man-equity-inp" value="1000" min="10" step="50" class="mono" />
+          </label>
+          <label class="mh-field" title="Risk % per manual trade">
+            <span>Risk %</span>
+            <input type="number" id="man-risk-inp" value="1.0" min="0.1" max="10" step="0.1" class="mono" />
+          </label>
+          <div class="heat-meter-pill" id="man-heat-pill" title="Active downside risk across your pinned 'I Took This' trades (TP1 BE-locked trades = 0% risk!)">
+            🔥 Heat: <strong id="man-heat-val">0.0%</strong> (<span id="man-heat-sub">0 open</span>)
+          </div>
+          <button type="button" id="btn-man-save" class="mini-action-btn" title="Save Equity &amp; Risk % to pre-size all signal cards">Save Size</button>
+          <button type="button" id="btn-man-webhook-toggle" class="icon-pill" title="Configure Discord / Telegram Instant Trade Management Alerts">🔔 Webhooks</button>
+        </div>
+      </section>
+      <div id="man-heat-warning" class="heat-warn-banner hidden mono"></div>
+      <div id="man-webhook-drawer" class="webhook-config-bar hidden mono">
+        <input type="text" id="man-discord-url" placeholder="Discord Webhook URL (https://discord.com/api/webhooks/...)" />
+        <input type="password" id="man-tg-token" placeholder="Telegram Bot Token (optional)" />
+        <input type="text" id="man-tg-chat" placeholder="Telegram Chat ID" style="max-width:140px" />
+        <button type="button" id="btn-man-save-wh" class="mini-action-btn">Save Alerts</button>
+        <button type="button" id="btn-man-test-wh" class="icon-pill">Test Alert</button>
+      </div>
 
       <main class="pred-workspace-grid">
         <!-- LEFT 68%: Ranked High-Probability Predicted Setup Cards -->
@@ -855,6 +887,17 @@
             </div>
             <div id="pred-ml-features" class="ml-tags-row mono"></div>
             <div id="pred-ml-slices" class="ml-slice-note mono muted"> Syncing historical outcomes...</div>
+          </div>
+
+          <!-- Strategy, Session & Timeframe Edge Attribution Board -->
+          <div class="sidebar-card attr-board-card">
+            <div class="card-hdr">
+              <span class="card-title">📊 EDGE ATTRIBUTION (ARCHETYPE &amp; SESSION)</span>
+              <span class="muted mono" style="font-size:9.5px">Verified Net R</span>
+            </div>
+            <div id="pred-attr-body" class="attr-mini-grid mono">
+              <div class="muted" style="font-size:10px">Calculating win-rate attribution...</div>
+            </div>
           </div>
 
           <div class="sidebar-card" style="flex:1;min-height:0;overflow:hidden;">
@@ -1248,14 +1291,14 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script src="/js/charts.js?v=2.9"></script>
-  <script src="/js/risk_calc.js?v=2.9"></script>
-  <script src="/js/scalp_tab.js?v=2.9"></script>
-  <script src="/js/predictions_tab.js?v=2.9"></script>
-  <script src="/js/movers_tab.js?v=2.9"></script>
-  <script src="/js/squeezes_tab.js?v=2.9"></script>
-  <script src="/js/autobot_tab.js?v=2.9"></script>
-  <script src="/js/radar_drawer.js?v=2.9"></script>
-  <script src="/js/app.js?v=2.9"></script>
+  <script src="/js/charts.js?v=3.0"></script>
+  <script src="/js/risk_calc.js?v=3.0"></script>
+  <script src="/js/scalp_tab.js?v=3.0"></script>
+  <script src="/js/predictions_tab.js?v=3.0"></script>
+  <script src="/js/movers_tab.js?v=3.0"></script>
+  <script src="/js/squeezes_tab.js?v=3.0"></script>
+  <script src="/js/autobot_tab.js?v=3.0"></script>
+  <script src="/js/radar_drawer.js?v=3.0"></script>
+  <script src="/js/app.js?v=3.0"></script>
 </body>
 </html>

@@ -96,6 +96,56 @@ def compute_session_vwap(candles: List[Dict[str, Any]]) -> np.ndarray:
     return vwap
 
 
+def compute_session_vwap_bands(candles: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Compute intraday Session VWAP + ±1σ / ±2σ volume-weighted standard deviation bands (00:00 UTC anchor)."""
+    if not candles:
+        return {
+            "vwap": None,
+            "sd": 0.0,
+            "upper_1sd": None,
+            "lower_1sd": None,
+            "upper_2sd": None,
+            "lower_2sd": None,
+            "zscore": 0.0,
+            "regime": "IN_BANDS",
+        }
+    cum_pv = 0.0
+    cum_p2v = 0.0
+    cum_v = 0.0
+    current_day: Optional[int] = None
+    vwap_now = float(candles[-1]["close"])
+    sd_now = 0.0
+    for c in candles:
+        day_bucket = int(c["time"]) // 86400
+        if day_bucket != current_day:
+            current_day = day_bucket
+            cum_pv = 0.0
+            cum_p2v = 0.0
+            cum_v = 0.0
+        typical = (float(c["high"]) + float(c["low"]) + float(c["close"])) / 3.0
+        vol = max(float(c["volume"]), 0.0)
+        cum_pv += typical * vol
+        cum_p2v += (typical * typical) * vol
+        cum_v += vol
+        vwap_now = (cum_pv / cum_v) if cum_v > 0 else float(c["close"])
+        var = max(0.0, (cum_p2v / cum_v) - (vwap_now * vwap_now)) if cum_v > 0 else 0.0
+        sd_now = math.sqrt(var)
+
+    last_px = float(candles[-1]["close"])
+    z = ((last_px - vwap_now) / sd_now) if sd_now > 1e-12 else 0.0
+    regime = "EXTREME_ABOVE_2SD" if z >= 2.0 else ("EXTREME_BELOW_2SD" if z <= -2.0 else "IN_BANDS")
+    return {
+        "vwap": vwap_now,
+        "sd": sd_now,
+        "upper_1sd": vwap_now + sd_now,
+        "lower_1sd": vwap_now - sd_now,
+        "upper_2sd": vwap_now + 2.0 * sd_now,
+        "lower_2sd": vwap_now - 2.0 * sd_now,
+        "zscore": round(z, 2),
+        "regime": regime,
+    }
+
+
 def _series_points(candles: List[Dict[str, Any]], arr: np.ndarray) -> List[Dict[str, float]]:
     pts: List[Dict[str, float]] = []
     for c, val in zip(candles, arr):
@@ -1442,6 +1492,12 @@ def analyze_timeframe(
             elif float(closes[-2]) < prev_20_lo and rvol_prev_closed >= config.VOL_BREAKOUT_MULT:
                 local_breakout = "BEAR_BREAKOUT"
 
+    vwap_bands = (
+        {"vwap": None, "sd": 0.0, "upper_1sd": None, "lower_1sd": None, "upper_2sd": None, "lower_2sd": None, "zscore": 0.0, "regime": "IN_BANDS"}
+        if lightweight
+        else compute_session_vwap_bands(candles)
+    )
+
     return {
         "timeframe": timeframe,
         "candles": candles,
@@ -1473,6 +1529,10 @@ def analyze_timeframe(
             "ma25": None if np.isnan(ma25[-1]) else float(ma25[-1]),
             "ma99": None if np.isnan(ma99[-1]) else float(ma99[-1]),
             "vwap": None if np.isnan(vwap[-1]) else float(vwap[-1]),
+            "vwap_upper_2sd": vwap_bands["upper_2sd"],
+            "vwap_lower_2sd": vwap_bands["lower_2sd"],
+            "vwap_zscore": vwap_bands["zscore"],
+            "vwap_band_regime": vwap_bands["regime"],
             "rsi14": 50.0 if np.isnan(rsi14[-1]) else round(float(rsi14[-1]), 2),
             "atr14": atr_now,
             "atr_pct": round(atr_pct, 3),
@@ -2009,6 +2069,174 @@ def analyze_pdh_pdl_and_killzones(
     }
 
 
+def analyze_weekly_levels(
+    klines_1d: List[Dict[str, Any]],
+    klines_15m: List[Dict[str, Any]],
+    current_price: float,
+    pwh_override: Optional[float] = None,
+    pwl_override: Optional[float] = None,
+    weekly_open_override: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Extract Weekly Open (Monday 00:00 UTC) and Previous Week High/Low (`PWH` / `PWL`),
+    detecting closed-bar weekly liquidity sweeps and weekly structural headwinds.
+    """
+    pwh: Optional[float] = pwh_override
+    pwl: Optional[float] = pwl_override
+    weekly_open: Optional[float] = weekly_open_override
+
+    if (pwh is None or pwl is None) and klines_1d and len(klines_1d) >= 5:
+        by_week: Dict[int, List[Dict[str, Any]]] = {}
+        for d in klines_1d:
+            t_sec = int(d.get("time", 0))
+            # Unix 1970-01-01 was Thursday -> +3 days aligns bucket 0 to Monday 00:00 UTC
+            wk = (t_sec + 3 * 86400) // (7 * 86400)
+            by_week.setdefault(wk, []).append(d)
+        sorted_wks = sorted(by_week.keys())
+        if sorted_wks:
+            cur_wk_bars = by_week[sorted_wks[-1]]
+            if weekly_open is None and cur_wk_bars:
+                weekly_open = float(cur_wk_bars[0]["open"])
+            if len(sorted_wks) >= 2:
+                prev_wk_bars = by_week[sorted_wks[-2]]
+                pwh = max(float(b["high"]) for b in prev_wk_bars)
+                pwl = min(float(b["low"]) for b in prev_wk_bars)
+
+    closed_15m = [c for c in (klines_15m or []) if bool(c.get("is_closed", True))]
+    recent_6 = closed_15m[-6:] if len(closed_15m) >= 6 else closed_15m
+    weekly_signal = "NONE"
+    weekly_badge = ""
+    long_pts = 0
+    short_pts = 0
+
+    if pwl and pwh and current_price > 0 and recent_6:
+        if any(float(c["low"]) < pwl for c in recent_6) and current_price > pwl:
+            weekly_signal = "PWL_SWEEP_RECLAIM_LONG"
+            weekly_badge = "🏛️ PWL Weekly Low Swept & Reclaimed ↑"
+            long_pts += 11
+            short_pts -= 7
+        elif any(float(c["high"]) > pwh for c in recent_6) and current_price < pwh:
+            weekly_signal = "PWH_SWEEP_REJECT_SHORT"
+            weekly_badge = "🏛️ PWH Weekly High Swept & Rejected ↓"
+            short_pts += 11
+            long_pts -= 7
+        elif current_price > pwh * 1.004:
+            weekly_signal = "ABOVE_PWH_BREAKOUT"
+            weekly_badge = "🏛️ Trading Above PWH"
+            long_pts += 4
+        elif current_price < pwl * 0.996:
+            weekly_signal = "BELOW_PWL_BREAKDOWN"
+            weekly_badge = "🏛️ Breakdown Below PWL"
+            short_pts += 4
+
+    if weekly_open and current_price > 0:
+        if current_price >= weekly_open * 1.002:
+            long_pts += 3
+        elif current_price <= weekly_open * 0.998:
+            short_pts += 3
+
+    return {
+        "weekly_open": weekly_open,
+        "pwh": pwh,
+        "pwl": pwl,
+        "weekly_signal": weekly_signal,
+        "weekly_badge": weekly_badge,
+        "long_pts": long_pts,
+        "short_pts": short_pts,
+    }
+
+
+def adjust_levels_for_orderbook_walls(
+    side: str,
+    entry: float,
+    sl: float,
+    tp1: float,
+    tp2: float,
+    atr: float,
+    tick_size: float,
+    bid_walls: Optional[List[Dict[str, Any]]] = None,
+    ask_walls: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Check resting Order Book Bid/Ask Whale Walls against Entry, SL, and TP1:
+      - Front-runs opposing Ask/Bid walls sitting just ahead of TP1 so 50% scale fills reliably.
+      - Tucks SL 2 ticks behind supportive Bid/Ask walls when within safe ATR stop budget.
+    """
+    b_walls = [w for w in (bid_walls or []) if isinstance(w, dict) and float(w.get("price", 0.0) or 0.0) > 0]
+    a_walls = [w for w in (ask_walls or []) if isinstance(w, dict) and float(w.get("price", 0.0) or 0.0) > 0]
+    tick = max(float(tick_size or 0.0), entry * 1e-6)
+    new_sl = float(sl)
+    new_tp1 = float(tp1)
+    sl_wall_guarded = False
+    tp1_front_ran = False
+    wall_note = ""
+
+    if side.upper() == "LONG":
+        risk = max(entry - new_sl, tick)
+        # 1) Tuck SL 2 ticks below a supportive Bid Wall if it sits near our stop zone
+        sup_bids = [
+            w for w in b_walls
+            if (new_sl - 0.25 * atr) <= float(w["price"]) <= (entry - 0.15 * atr)
+        ]
+        if sup_bids:
+            best_b = max(sup_bids, key=lambda x: float(x.get("usd", 0.0) or 0.0))
+            cand_sl = float(best_b["price"]) - 2.0 * tick
+            if (entry - cand_sl) <= max(1.85 * atr, entry * 0.015) and (tp2 - entry) >= 2.0 * (entry - cand_sl):
+                new_sl = min(new_sl, cand_sl)
+                sl_wall_guarded = True
+                wall_note = f"🐋 SL tucked below ${float(best_b.get('usd', 0)):,.0f} Bid Wall @ {best_b['price']}"
+
+        risk = max(entry - new_sl, tick)
+        # 2) Front-run heavy Ask Wall sitting between +0.95R and TP1
+        blocking_asks = [
+            w for w in a_walls
+            if (entry + 0.95 * risk) <= float(w["price"]) <= (new_tp1 * 1.001)
+        ]
+        if blocking_asks:
+            heavy_a = max(blocking_asks, key=lambda x: float(x.get("usd", 0.0) or 0.0))
+            cand_tp1 = float(heavy_a["price"]) - 2.0 * tick
+            if cand_tp1 >= entry + 0.90 * risk:
+                new_tp1 = min(new_tp1, cand_tp1)
+                tp1_front_ran = True
+                if not wall_note:
+                    wall_note = f"🐋 TP1 front-runs ${float(heavy_a.get('usd', 0)):,.0f} Ask Wall @ {heavy_a['price']}"
+    else:
+        risk = max(new_sl - entry, tick)
+        res_asks = [
+            w for w in a_walls
+            if (entry + 0.15 * atr) <= float(w["price"]) <= (new_sl + 0.25 * atr)
+        ]
+        if res_asks:
+            best_a = max(res_asks, key=lambda x: float(x.get("usd", 0.0) or 0.0))
+            cand_sl = float(best_a["price"]) + 2.0 * tick
+            if (cand_sl - entry) <= max(1.85 * atr, entry * 0.015) and (entry - tp2) >= 2.0 * (cand_sl - entry):
+                new_sl = max(new_sl, cand_sl)
+                sl_wall_guarded = True
+                wall_note = f"🐋 SL tucked above ${float(best_a.get('usd', 0)):,.0f} Ask Wall @ {best_a['price']}"
+
+        risk = max(new_sl - entry, tick)
+        blocking_bids = [
+            w for w in b_walls
+            if (new_tp1 * 0.999) <= float(w["price"]) <= (entry - 0.95 * risk)
+        ]
+        if blocking_bids:
+            heavy_b = max(blocking_bids, key=lambda x: float(x.get("usd", 0.0) or 0.0))
+            cand_tp1 = float(heavy_b["price"]) + 2.0 * tick
+            if cand_tp1 <= entry - 0.90 * risk:
+                new_tp1 = max(new_tp1, cand_tp1)
+                tp1_front_ran = True
+                if not wall_note:
+                    wall_note = f"🐋 TP1 front-runs ${float(heavy_b.get('usd', 0)):,.0f} Bid Wall @ {heavy_b['price']}"
+
+    return {
+        "sl": new_sl,
+        "tp1": new_tp1,
+        "sl_wall_guarded": sl_wall_guarded,
+        "tp1_front_ran": tp1_front_ran,
+        "wall_note": wall_note,
+    }
+
+
 def analyze_silent_macro(
     klines_4h: List[Dict[str, Any]],
     klines_1d: List[Dict[str, Any]],
@@ -2138,6 +2366,8 @@ def analyze_silent_macro(
         cycle_90d["wf_90d_long"] = wf_90d_long
         cycle_90d["wf_90d_short"] = wf_90d_short
 
+    wk_lvls = analyze_weekly_levels(klines_1d, [], current_price)
+
     return {
         "bias_1d": bias_1d,
         "trend_4h": trend_4h,
@@ -2151,6 +2381,9 @@ def analyze_silent_macro(
         "rs_regime": rs_regime,
         "pdh": float(klines_1d[-2]["high"]) if (klines_1d and len(klines_1d) >= 2) else None,
         "pdl": float(klines_1d[-2]["low"]) if (klines_1d and len(klines_1d) >= 2) else None,
+        "weekly_open": wk_lvls["weekly_open"],
+        "pwh": wk_lvls["pwh"],
+        "pwl": wk_lvls["pwl"],
         "in_macro_zone": len(inside) > 0,
         "nearest_ceiling": nearest_ceiling,
         "nearest_floor": nearest_floor,
@@ -2392,6 +2625,8 @@ def generate_master_verdict(
     funding_rate_pct: float,
     tick_size: float = 0.01,
     squeeze_intel: Optional[Dict[str, Any]] = None,
+    ob_walls: Optional[Dict[str, Any]] = None,
+    funding_vel_1h_pct: float = 0.0,
 ) -> Dict[str, Any]:
     """Deterministic 0-100 Confluence Scoring & Play A / Play B Execution Card Builder."""
     s15 = tf_15m.get("summary", {})
@@ -2669,6 +2904,40 @@ def generate_master_verdict(
     if pdh_kz["sweep_badge"]:
         reasons.insert(0, pdh_kz["sweep_badge"])
 
+    wk_kz = analyze_weekly_levels(
+        [],
+        candles_15m_raw,
+        price,
+        pwh_override=macro.get("pwh"),
+        pwl_override=macro.get("pwl"),
+        weekly_open_override=macro.get("weekly_open"),
+    )
+    long_pts += int(wk_kz["long_pts"])
+    short_pts += int(wk_kz["short_pts"])
+    if wk_kz["weekly_badge"]:
+        reasons.insert(0, wk_kz["weekly_badge"])
+
+    # Session VWAP ±2σ Overextension Mean-Reversion Guard & Funding Velocity
+    vwap_z = float(s15.get("vwap_zscore", 0.0) or 0.0)
+    vwap_reg = str(s15.get("vwap_band_regime", "IN_BANDS"))
+    if vwap_reg == "EXTREME_ABOVE_2SD" and sq_phase != "FIRING_SHORT_SQUEEZE":
+        long_pts -= 6
+        short_pts += 6
+        reasons.append(f"Stretched +{vwap_z:.1f}σ above Session VWAP (+2σ mean-reversion band)")
+    elif vwap_reg == "EXTREME_BELOW_2SD" and sq_phase != "FIRING_LONG_SQUEEZE":
+        short_pts -= 6
+        long_pts += 6
+        reasons.append(f"Stretched {vwap_z:.1f}σ below Session VWAP (-2σ mean-reversion band)")
+
+    if funding_vel_1h_pct <= -0.015:
+        long_pts += 5
+        short_pts -= 4
+        reasons.append(f"Rapid Short Crowding (1h ΔFunding {funding_vel_1h_pct:+.3f}%)")
+    elif funding_vel_1h_pct >= 0.015:
+        short_pts += 5
+        long_pts -= 4
+        reasons.append(f"Rapid Long Crowding (1h ΔFunding {funding_vel_1h_pct:+.3f}%)")
+
     rs_reg = str(macro.get("rs_regime", "IN_LINE"))
     rs_z = float(macro.get("rs_zscore", 0.0) or 0.0)
     if rs_reg == "ALPHA_LEADER":
@@ -2863,11 +3132,23 @@ def generate_master_verdict(
             a_tp2 = best_mag_a["price"]
             a_target_magnet_lbl = f"{best_mag_a['label']} ({_round_tick(a_tp2)})"
 
-    # Cap TP2 at realistic 3.8R intraday swing horizon so distant 1D shelves don't distort R:R
+    # Cap TP2 at realistic 3.8R intraday swing horizon & refine SL/TP1 against live Order Book Whale Walls!
     a_tp2 = min(a_tp2, a_entry_mid + 3.8 * a_risk)
     a_tp1 = min(a_tp1, a_entry_mid + 0.58 * max(tick_size, a_tp2 - a_entry_mid))
     if a_tp1 <= a_entry_mid + 1.05 * a_risk and not macro_compressed_a:
         a_tp1 = min(a_tp2 - 0.25 * a_risk, a_entry_mid + 1.35 * a_risk)
+
+    b_walls_15 = (ob_walls or {}).get("significant_bid_walls") or ([deriv["largest_bid_wall"]] if deriv.get("largest_bid_wall") else [])
+    a_walls_15 = (ob_walls or {}).get("significant_ask_walls") or ([deriv["largest_ask_wall"]] if deriv.get("largest_ask_wall") else [])
+    wall_adj_a = adjust_levels_for_orderbook_walls("LONG", a_entry_mid, a_sl, a_tp1, a_tp2, atr15, tick_size, b_walls_15, a_walls_15)
+    a_sl = wall_adj_a["sl"]
+    a_tp1 = wall_adj_a["tp1"]
+    a_risk = max(a_entry_mid - a_sl, tick_size)
+    if wall_adj_a["sl_wall_guarded"]:
+        a_sl_protected = True
+        a_sl_guard = wall_adj_a["wall_note"]
+    elif wall_adj_a["tp1_front_ran"] and wall_adj_a["wall_note"]:
+        a_sl_guard = f"{a_sl_guard} • {wall_adj_a['wall_note']}"
 
     a_rr = round((a_tp2 - a_entry_mid) / max(a_risk, 1e-12), 2)
     a_valid = a_rr >= config.MIN_RR_RATIO
@@ -3080,6 +3361,16 @@ def generate_master_verdict(
     b_tp1 = max(b_tp1, b_entry_mid - 0.58 * max(tick_size, b_entry_mid - b_tp2))
     if b_tp1 >= b_entry_mid - 1.05 * b_risk and not macro_compressed_b:
         b_tp1 = max(b_tp2 + 0.25 * b_risk, b_entry_mid - 1.35 * b_risk)
+
+    wall_adj_b = adjust_levels_for_orderbook_walls("SHORT", b_entry_mid, b_sl, b_tp1, b_tp2, atr15, tick_size, b_walls_15, a_walls_15)
+    b_sl = wall_adj_b["sl"]
+    b_tp1 = wall_adj_b["tp1"]
+    b_risk = max(b_sl - b_entry_mid, tick_size)
+    if wall_adj_b["sl_wall_guarded"]:
+        b_sl_protected = True
+        b_sl_guard = wall_adj_b["wall_note"]
+    elif wall_adj_b["tp1_front_ran"] and wall_adj_b["wall_note"]:
+        b_sl_guard = f"{b_sl_guard} • {wall_adj_b['wall_note']}"
 
     b_rr = round((b_entry_mid - b_tp2) / max(b_risk, 1e-12), 2)
     b_valid = b_rr >= config.MIN_RR_RATIO
@@ -3405,6 +3696,10 @@ def generate_master_verdict(
             "whale_long_pct": deriv.get("whale_long_pct"),
             "crowd_long_pct": deriv.get("crowd_long_pct"),
             "pdh_pdl": pdh_kz,
+            "weekly_levels": wk_kz,
+            "vwap_zscore": vwap_z,
+            "vwap_band_regime": vwap_reg,
+            "funding_vel_1h_pct": round(float(funding_vel_1h_pct or 0.0), 4),
             "rs_vs_btc_pct": macro.get("rs_vs_btc_pct", 0.0),
             "rs_zscore": rs_z,
             "rs_regime": rs_reg,

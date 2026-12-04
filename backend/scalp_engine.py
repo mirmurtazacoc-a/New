@@ -589,6 +589,26 @@ def generate_scalp_verdict(
 
     tp2_a = min(tp2_a, pullback_long + max(3.4 * base_unit_a, 2.65 * risk_a))
     tp1_a = min(tp1_a, pullback_long + 0.56 * max(tick_size, tp2_a - pullback_long))
+    from backend.analyzer import adjust_levels_for_orderbook_walls
+
+    w_adj_sc_a = adjust_levels_for_orderbook_walls(
+        "LONG",
+        pullback_long,
+        sl_long,
+        tp1_a,
+        tp2_a,
+        atr3,
+        tick_size,
+        ob_metrics.get("significant_bid_walls"),
+        ob_metrics.get("significant_ask_walls"),
+    )
+    sl_long = w_adj_sc_a["sl"]
+    tp1_a = w_adj_sc_a["tp1"]
+    if w_adj_sc_a["sl_wall_guarded"]:
+        a_sl_protected = True
+        a_sl_guard = w_adj_sc_a["wall_note"]
+    elif w_adj_sc_a["tp1_front_ran"] and w_adj_sc_a["wall_note"]:
+        a_sl_guard = f"{a_sl_guard} • {w_adj_sc_a['wall_note']}"
     fee_calc_a = calculate_fee_adjusted_scalp_size(1000.0, 0.5, pullback_long, sl_long, tp2_a, "MAKER", "TAKER", False, 0.0001)
     a_in_zone = abs(price - pullback_long) <= 0.45 * atr3
     a_dist_atr = abs(price - pullback_long) / max(atr3, 1e-12)
@@ -691,6 +711,24 @@ def generate_scalp_verdict(
 
     tp2_b = max(tick_size, max(tp2_b, pullback_short - max(3.4 * base_unit_b, 2.65 * risk_b)))
     tp1_b = max(tp1_b, pullback_short - 0.56 * max(tick_size, pullback_short - tp2_b))
+    w_adj_sc_b = adjust_levels_for_orderbook_walls(
+        "SHORT",
+        pullback_short,
+        sl_short,
+        tp1_b,
+        tp2_b,
+        atr3,
+        tick_size,
+        ob_metrics.get("significant_bid_walls"),
+        ob_metrics.get("significant_ask_walls"),
+    )
+    sl_short = w_adj_sc_b["sl"]
+    tp1_b = w_adj_sc_b["tp1"]
+    if w_adj_sc_b["sl_wall_guarded"]:
+        b_sl_protected = True
+        b_sl_guard = w_adj_sc_b["wall_note"]
+    elif w_adj_sc_b["tp1_front_ran"] and w_adj_sc_b["wall_note"]:
+        b_sl_guard = f"{b_sl_guard} • {w_adj_sc_b['wall_note']}"
     fee_calc_b = calculate_fee_adjusted_scalp_size(1000.0, 0.5, pullback_short, sl_short, tp2_b, "MAKER", "TAKER", False, 0.0001)
     b_in_zone = abs(price - pullback_short) <= 0.45 * atr3
     b_dist_atr = abs(price - pullback_short) / max(atr3, 1e-12)

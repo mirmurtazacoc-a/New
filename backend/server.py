@@ -188,6 +188,7 @@ class PerpPulseHub:
                 funding_rate_pct=float(prem.get("funding_rate_pct", 0.0)),
                 tick_size=float(meta.get("tickSize", 0.01)),
                 squeeze_intel=sq_intel_loc,
+                funding_vel_1h_pct=float(radar_st.get("funding_vel_1h_pct", 0.0) or 0.0),
             )
             return {
                 "current_price": cur_px,
@@ -861,8 +862,40 @@ def create_app() -> web.Application:
         return web.json_response(hub.predictor.get_dashboard_payload())
 
     async def handle_predictions_scan(request: web.Request) -> web.Response:
-        payload = await hub.predictor.scan_market_once(max_symbols=16)
+        payload = await hub.predictor.scan_market_once(max_symbols=24)
         return web.json_response(payload)
+
+    async def handle_manual_track(request: web.Request) -> web.Response:
+        body = await request.json()
+        sig_id = str(body.get("signal_id", "")).strip()
+        if not sig_id:
+            return web.json_response({"error": "Missing signal_id"}, status=400)
+        tracked = body.get("tracked")
+        payload = hub.predictor.set_signal_tracked(sig_id, None if tracked is None else bool(tracked))
+        await hub._broadcast({"type": "predictions_update", "data": payload})
+        return web.json_response(payload)
+
+    async def handle_manual_settings(request: web.Request) -> web.Response:
+        body = await request.json()
+        payload = hub.predictor.update_manual_settings(body)
+        await hub._broadcast({"type": "predictions_update", "data": payload})
+        return web.json_response(payload)
+
+    async def handle_manual_test_alert(request: web.Request) -> web.Response:
+        test_al = {
+            "id": f"MA_TEST_{int(time.time() * 1000)}",
+            "signal_id": "TEST",
+            "symbol": hub.active_symbol,
+            "side": "LONG",
+            "timeframe": "15m",
+            "title": f"🔔 PerpPulse Manual Alert Test ({hub.active_symbol})",
+            "message": "Audio + Toast + Webhook alerts are active for your tracked manual trades!",
+            "severity": "clear",
+            "timestamp_ms": int(time.time() * 1000),
+        }
+        await hub._broadcast({"type": "manual_trade_alert", "data": test_al})
+        await hub.predictor._send_external_webhook_alert(test_al)
+        return web.json_response({"ok": True, "alert": test_al})
 
     async def handle_ml_status(request: web.Request) -> web.Response:
         return web.json_response(hub.learner.get_status_payload())
@@ -995,6 +1028,9 @@ def create_app() -> web.Application:
     app.router.add_post("/api/scalp/calc", handle_scalp_calc)
     app.router.add_get("/api/predictions", handle_predictions)
     app.router.add_post("/api/predictions/scan", handle_predictions_scan)
+    app.router.add_post("/api/manual/track", handle_manual_track)
+    app.router.add_post("/api/manual/settings", handle_manual_settings)
+    app.router.add_post("/api/manual/test-alert", handle_manual_test_alert)
     app.router.add_get("/api/ml/status", handle_ml_status)
     app.router.add_post("/api/ml/train", handle_ml_train)
     app.router.add_get("/api/autobot", handle_autobot_status)

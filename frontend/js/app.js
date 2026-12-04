@@ -807,6 +807,12 @@
       if (inst?.pdh_pdl?.sweep_badge) {
         pills.push(`<span class="trap-pill info">${inst.pdh_pdl.sweep_badge}</span>`);
       }
+      if (inst?.weekly_levels?.weekly_badge) {
+        pills.push(`<span class="trap-pill info">${inst.weekly_levels.weekly_badge}</span>`);
+      }
+      if (inst?.vwap_band_regime && inst.vwap_band_regime !== 'IN_BANDS') {
+        pills.push(`<span class="trap-pill warning">VWAP ${Number(inst.vwap_zscore || 0) >= 0 ? '+' : ''}${Number(inst.vwap_zscore || 0).toFixed(1)}σ</span>`);
+      }
       const flags = traps?.flags || [];
       for (const f of flags.slice(0, 2)) {
         pills.push(`<span class="trap-pill ${f.severity}" title="${f.detail}">${f.label}</span>`);
@@ -1264,6 +1270,8 @@
             }
           } else if (msg.type === 'radar_alert') {
             this._handleRadarAlert(msg.data);
+          } else if (msg.type === 'manual_trade_alert' && msg.data) {
+            this._handleManualTradeAlert(msg.data);
           }
         } catch (err) {
           console.error('WS message parse error:', err);
@@ -1283,6 +1291,35 @@
           document.getElementById('top-funding-countdown').textContent = formatCountdown(nextMs);
         }
       }, 1000);
+    }
+
+    _handleManualTradeAlert(al) {
+      const wrap = document.getElementById('toast-container');
+      if (wrap) {
+        const div = document.createElement('div');
+        div.className = 'toast-item';
+        const col = al.severity === 'danger' ? '#f6465d' : al.severity === 'clear' ? '#0ecb81' : '#f0b90b';
+        div.style.borderLeft = `3px solid ${col}`;
+        div.innerHTML = `<div style="font-weight:700;color:${col};font-size:10.5px;">${al.title}</div><div style="margin-top:3px;font-size:11px;color:#f8fafc;">${al.message}</div>`;
+        if (al.symbol) {
+          div.addEventListener('click', () => {
+            this.switchSymbol(al.symbol);
+            div.remove();
+          });
+        }
+        wrap.appendChild(div);
+        setTimeout(() => div.remove(), 14000);
+      }
+      if (this.audioEnabled) {
+        this._playTone(al.severity === 'danger' ? 'LONG_SQUEEZE' : 'SHORT_SQUEEZE');
+      }
+      if ('Notification' in window && Notification.permission === 'granted') {
+        const n = new Notification(al.title, { body: al.message });
+        n.onclick = () => {
+          window.focus();
+          if (al.symbol) this.switchSymbol(al.symbol);
+        };
+      }
     }
 
     _handleRadarAlert(alert) {

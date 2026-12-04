@@ -47,6 +47,7 @@ from backend.scalp_engine import (
 logger = logging.getLogger("perppulse.predictor")
 
 PREDICTIONS_FILE = config.DATA_DIR / "predicted_trades.json"
+MANUAL_TRADER_FILE = config.DATA_DIR / "manual_trader_state.json"
 
 
 # ---------------------------------------------------------------------------
@@ -489,11 +490,23 @@ class MarketSignalPredictor:
         self.signals: Dict[str, Dict[str, Any]] = {}
         self.last_scan_ms: int = 0
         self.scan_count: int = 0
+        self._pending_manual_alerts: List[Dict[str, Any]] = []
+        self.manual_state: Dict[str, Any] = {
+            "equity_usd": 1000.0,
+            "risk_pct": 1.0,
+            "max_heat_pct": 4.0,
+            "discord_webhook_url": config.DISCORD_WEBHOOK_URL,
+            "telegram_bot_token": config.TELEGRAM_BOT_TOKEN,
+            "telegram_chat_id": config.TELEGRAM_CHAT_ID,
+            "tracked_signals": {},
+            "recent_alerts": [],
+        }
 
         self._stop_evt = asyncio.Event()
         self._tasks: List[asyncio.Task] = []
         if self.persist:
             self._load_persisted()
+            self._load_manual_state()
 
     @staticmethod
     def _is_adverse_chased_fill(sig: Dict[str, Any]) -> bool:
@@ -547,6 +560,180 @@ class MarketSignalPredictor:
         except Exception as exc:
             logger.debug("Could not save predicted_trades.json: %s", exc)
 
+    def _load_manual_state(self) -> None:
+        try:
+            if MANUAL_TRADER_FILE.exists():
+                raw = json.loads(MANUAL_TRADER_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self.manual_state["equity_usd"] = max(10.0, float(raw.get("equity_usd", 1000.0) or 1000.0))
+                    self.manual_state["risk_pct"] = max(0.1, min(10.0, float(raw.get("risk_pct", 1.0) or 1.0)))
+                    self.manual_state["max_heat_pct"] = max(1.0, min(20.0, float(raw.get("max_heat_pct", 4.0) or 4.0)))
+                    if raw.get("discord_webhook_url"):
+                        self.manual_state["discord_webhook_url"] = str(raw["discord_webhook_url"]).strip()
+                    if raw.get("telegram_bot_token"):
+                        self.manual_state["telegram_bot_token"] = str(raw["telegram_bot_token"]).strip()
+                    if raw.get("telegram_chat_id"):
+                        self.manual_state["telegram_chat_id"] = str(raw["telegram_chat_id"]).strip()
+                    if isinstance(raw.get("tracked_signals"), dict):
+                        self.manual_state["tracked_signals"] = raw["tracked_signals"]
+                    if isinstance(raw.get("recent_alerts"), list):
+                        self.manual_state["recent_alerts"] = raw["recent_alerts"][:20]
+        except Exception as exc:
+            logger.debug("Could not load manual_trader_state.json: %s", exc)
+
+    def _save_manual_state(self) -> None:
+        if not self.persist:
+            return
+        try:
+            config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+            MANUAL_TRADER_FILE.write_text(json.dumps(self.manual_state, indent=2), encoding="utf-8")
+        except Exception as exc:
+            logger.debug("Could not save manual_trader_state.json: %s", exc)
+
+    def update_manual_settings(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        if "equity_usd" in body and body["equity_usd"] is not None:
+            self.manual_state["equity_usd"] = max(10.0, float(body["equity_usd"]))
+        if "risk_pct" in body and body["risk_pct"] is not None:
+            self.manual_state["risk_pct"] = max(0.1, min(10.0, float(body["risk_pct"])))
+        if "max_heat_pct" in body and body["max_heat_pct"] is not None:
+            self.manual_state["max_heat_pct"] = max(1.0, min(20.0, float(body["max_heat_pct"])))
+        if "discord_webhook_url" in body:
+            self.manual_state["discord_webhook_url"] = str(body.get("discord_webhook_url") or "").strip()
+        if "telegram_bot_token" in body:
+            self.manual_state["telegram_bot_token"] = str(body.get("telegram_bot_token") or "").strip()
+        if "telegram_chat_id" in body:
+            self.manual_state["telegram_chat_id"] = str(body.get("telegram_chat_id") or "").strip()
+        self._save_manual_state()
+        return self.get_dashboard_payload()
+
+    def set_signal_tracked(self, signal_id: str, tracked: Optional[bool] = None) -> Dict[str, Any]:
+        tracked_map = self.manual_state.setdefault("tracked_signals", {})
+        is_cur = signal_id in tracked_map
+        target = (not is_cur) if tracked is None else bool(tracked)
+        sig = self.signals.get(signal_id)
+        if target:
+            state_key = f"{sig.get('lifecycle', 'ARMED')}|{sig.get('e1_touched', False)}|{sig.get('ratchet_stage', '')}" if sig else "ARMED"
+            tracked_map[signal_id] = {
+                "tracked_ms": int(time.time() * 1000),
+                "symbol": sig.get("symbol", "") if sig else "",
+                "side": sig.get("side", "") if sig else "",
+                "timeframe": sig.get("timeframe", "") if sig else "",
+                "last_state_key": state_key,
+            }
+        else:
+            tracked_map.pop(signal_id, None)
+        self._save_manual_state()
+        return self.get_dashboard_payload()
+
+    def _queue_tracked_alert_if_changed(self, sig: Dict[str, Any]) -> None:
+        sid = sig.get("id", "")
+        tracked_map = self.manual_state.get("tracked_signals") or {}
+        if sid not in tracked_map:
+            return
+        t_rec = tracked_map[sid]
+        cur_key = f"{sig.get('lifecycle', '')}|{bool(sig.get('e1_touched', False))}|{sig.get('ratchet_stage', '')}"
+        if t_rec.get("last_state_key") == cur_key:
+            return
+        prev_key = str(t_rec.get("last_state_key", ""))
+        t_rec["last_state_key"] = cur_key
+
+        p = int(sig.get("price_precision", 4))
+        sym = sig.get("symbol", "")
+        side = sig.get("side", "LONG")
+        lc = sig.get("lifecycle", "")
+        fill_px = round(float(sig.get("fill_price") or sig.get("entry_price") or 0.0), p)
+        sl_px = round(float(sig.get("active_stop_loss") or sig.get("stop_loss") or 0.0), p)
+        tp1_px = round(float(sig.get("tp1") or 0.0), p)
+        tp2_px = round(float(sig.get("tp2") or 0.0), p)
+
+        title = ""
+        message = ""
+        severity = "info"
+        if sig.get("ratchet_stage") == "LOCKED_TP1" and "LOCKED_TP1" not in prev_key:
+            title = f"🔒 RATCHET SL TO TP1 — {sym} ({side})"
+            message = f"{sym} passed +2.05R! Move your remaining 50% runner Stop-Loss to TP1 ({tp1_px}) to lock +1.4R+."
+            severity = "clear"
+        elif lc == "TP1_LOCKED" and not prev_key.startswith("TP1_LOCKED"):
+            title = f"💰 TP1 HIT — {sym} ({side})"
+            message = f"Take 50% profit @ {tp1_px} & move your Binance Stop-Loss → Breakeven ({fill_px}) NOW!"
+            severity = "clear"
+        elif lc == "IN_TRADE" and not prev_key.startswith("IN_TRADE"):
+            title = f"✅ LIMIT FILLED — {sym} {side}"
+            message = f"Filled @ {fill_px}. Confirm Mark SL @ {sl_px}, TP1 (50%) @ {tp1_px}, TP2 @ {tp2_px}."
+            severity = "info"
+        elif sig.get("e1_touched") and "|True|" not in prev_key and lc in ("ARMED", "ENTER_NOW"):
+            e1_v = (sig.get("entry_ladder") or {}).get("e1_price", fill_px)
+            title = f"⚡ E1 (40%) TOUCHED — {sym} {side}"
+            message = f"40% Zone-Edge limit ({e1_v}) filled! Keep 60% Core limit @ {round(float(sig['entry_price']), p)} & SL @ {sl_px}."
+            severity = "info"
+        elif lc == "TP2_WON":
+            title = f"🏆 TP2 FULL TARGET HIT — {sym} ({sig.get('realized_r', 2.0):+.2f}R)"
+            message = f"{sym} {side} reached full TP2 ({tp2_px})! Cancel any leftover orders."
+            severity = "clear"
+        elif lc == "TP1_BE_WIN":
+            title = f"✅ RUNNER CLOSED IN PROFIT — {sym} ({sig.get('realized_r', 0.7):+.2f}R)"
+            message = f"{sym} {side} closed runner at protected stop ({sl_px}) with net profit banked."
+            severity = "clear"
+        elif lc == "STOPPED":
+            title = f"🛑 STOP-LOSS HIT — {sym} (-1.0R)"
+            message = f"{sym} {side} hit invalidation SL ({sl_px}). 60m anti-revenge cooldown active."
+            severity = "danger"
+        elif lc == "INVALIDATED":
+            title = f"⚠️ CANCEL LIMIT ORDER NOW — {sym}"
+            message = sig.get("cancel_reason") or f"{sym} {side} invalidated before fill — cancel your resting limit on Binance!"
+            severity = "danger"
+
+        if title:
+            alert_obj = {
+                "id": f"MA_{sid}_{int(time.time() * 1000)}",
+                "signal_id": sid,
+                "symbol": sym,
+                "side": side,
+                "timeframe": sig.get("timeframe", "15m"),
+                "title": title,
+                "message": message,
+                "severity": severity,
+                "timestamp_ms": int(time.time() * 1000),
+            }
+            recent = self.manual_state.setdefault("recent_alerts", [])
+            recent.insert(0, alert_obj)
+            del recent[20:]
+            self._pending_manual_alerts.append(alert_obj)
+            self._save_manual_state()
+
+    async def dispatch_pending_manual_alerts(self) -> None:
+        if not self._pending_manual_alerts:
+            return
+        batch = list(self._pending_manual_alerts)
+        self._pending_manual_alerts.clear()
+        for al in batch:
+            if self.on_signal_event:
+                try:
+                    await self.on_signal_event({"type": "manual_trade_alert", "data": al})
+                except Exception:
+                    pass
+            await self._send_external_webhook_alert(al)
+
+    async def _send_external_webhook_alert(self, alert_obj: Dict[str, Any]) -> None:
+        discord_url = str(self.manual_state.get("discord_webhook_url") or "").strip()
+        tg_token = str(self.manual_state.get("telegram_bot_token") or "").strip()
+        tg_chat = str(self.manual_state.get("telegram_chat_id") or "").strip()
+        if not discord_url and not (tg_token and tg_chat):
+            return
+        text_msg = f"**{alert_obj['title']}**\n{alert_obj['message']}"
+        try:
+            session = await self.client.ensure_session()
+            if discord_url.startswith("https://"):
+                async with session.post(discord_url, json={"content": text_msg}, timeout=4) as _:
+                    pass
+            if tg_token and tg_chat:
+                tg_url = f"https://api.telegram.org/bot{tg_token}/sendMessage"
+                plain_msg = f"{alert_obj['title']}\n{alert_obj['message']}"
+                async with session.post(tg_url, json={"chat_id": tg_chat, "text": plain_msg}, timeout=4) as _:
+                    pass
+        except Exception as exc:
+            logger.debug("External webhook alert skipped: %s", exc)
+
     async def start(self) -> None:
         self._stop_evt.clear()
         self._tasks = [
@@ -587,6 +774,8 @@ class MarketSignalPredictor:
             if self._stop_evt.is_set():
                 break
             changed = self.update_live_lifecycles()
+            if self._pending_manual_alerts:
+                await self.dispatch_pending_manual_alerts()
             if changed and self.on_signal_event:
                 await self.on_signal_event({"type": "predictions_update", "data": self.get_dashboard_payload()})
 
@@ -652,6 +841,8 @@ class MarketSignalPredictor:
             await asyncio.sleep(0.12)
 
         self.update_live_lifecycles()
+        if self._pending_manual_alerts:
+            await self.dispatch_pending_manual_alerts()
         self.last_scan_ms = int(time.time() * 1000)
         self.scan_count += 1
         self._save_persisted()
@@ -716,9 +907,39 @@ class MarketSignalPredictor:
         mark_px = float(radar_st.get("mark_price") or live_px)
         index_px = float(radar_st.get("index_price") or live_px)
         funding_pct = float(radar_st.get("funding_rate_pct", 0.0) or 0.0)
+        funding_vel_1h = float(radar_st.get("funding_vel_1h_pct", 0.0) or 0.0)
         fund_int_hrs = int(radar_st.get("funding_interval_hours", self.client.get_symbol_funding_interval(symbol)) or 8)
         next_fund_ms = int(radar_st.get("next_funding_ms", 0) or 0)
         deriv = await self.client.get_derivatives_positioning(symbol)
+
+        # Fetch Top-20 Order Book snapshot (cached 25s) BEFORE verdict generation so both 15m & 5m check Whale Walls!
+        ob_raw: Dict[str, Any] = {}
+        ob_live = evaluate_orderbook_and_spread(live_px, live_px * 1.0001, [], [])
+        ob_cache = getattr(self, "_ob_ttl_cache", None)
+        if ob_cache is None:
+            ob_cache = {}
+            self._ob_ttl_cache = ob_cache
+        now_ob = time.time()
+        if symbol in ob_cache and (now_ob - ob_cache[symbol][0]) < 25.0:
+            ob_raw = ob_cache[symbol][1]
+        elif not self.client.is_weight_high():
+            try:
+                ob_raw = await self.client.get_orderbook_snapshot(symbol, limit=20)
+                if ob_raw:
+                    ob_cache[symbol] = (now_ob, ob_raw)
+            except Exception:
+                ob_raw = {}
+        if ob_raw and (ob_raw.get("bids") or ob_raw.get("asks")):
+            ob_live = evaluate_orderbook_and_spread(
+                best_bid=float(ob_raw.get("best_bid", 0.0)),
+                best_ask=float(ob_raw.get("best_ask", 0.0)),
+                bids=ob_raw.get("bids", []),
+                asks=ob_raw.get("asks", []),
+            )
+            ob_live["significant_bid_walls"] = ob_raw.get("significant_bid_walls", [])
+            ob_live["significant_ask_walls"] = ob_raw.get("significant_ask_walls", [])
+            ob_live["largest_bid_wall"] = ob_raw.get("largest_bid_wall")
+            ob_live["largest_ask_wall"] = ob_raw.get("largest_ask_wall")
 
         def _compute_15m_eval() -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
             tf15_loc = analyze_timeframe(k15, "15m")
@@ -767,27 +988,14 @@ class MarketSignalPredictor:
                 funding_rate_pct=funding_pct,
                 tick_size=tick_size,
                 squeeze_intel=sq_intel_loc,
+                ob_walls=ob_raw,
+                funding_vel_1h_pct=funding_vel_1h,
             )
             return tf15_loc, macro_loc, traps_loc, sq_intel_loc, verdict15_loc
 
         tf15, macro, traps, sq_intel, verdict15 = await asyncio.to_thread(_compute_15m_eval)
         if symbol in self.radar.market_state:
             self.radar.market_state[symbol]["squeeze_intel"] = sq_intel
-
-        # Fetch real Top-10 Order Book snapshot for live OBI & spread guard on both 15m and 5m predictions
-        ob_live = evaluate_orderbook_and_spread(live_px, live_px * 1.0001, [], [])
-        if not self.client.is_weight_high():
-            try:
-                ob_raw = await self.client.get_orderbook_snapshot(symbol, limit=10)
-                if ob_raw and (ob_raw.get("bids") or ob_raw.get("asks")):
-                    ob_live = evaluate_orderbook_and_spread(
-                        best_bid=float(ob_raw.get("best_bid", 0.0)),
-                        best_ask=float(ob_raw.get("best_ask", 0.0)),
-                        bids=ob_raw.get("bids", []),
-                        asks=ob_raw.get("asks", []),
-                    )
-            except Exception:
-                pass
 
         self._maybe_register_signal_from_verdict(
             symbol=symbol,
@@ -934,6 +1142,7 @@ class MarketSignalPredictor:
                 existing["lifecycle"] = "INVALIDATED"
                 existing["cancel_reason"] = "⚠️ CANCEL LIMIT — 15m Structure/Squeeze Flipped"
                 existing["resolved_ms"] = now_chk
+                self._queue_tracked_alert_if_changed(existing)
                 return
             ex_entry = float(existing["entry_price"])
             existing["distance_to_entry_pct"] = round(((ex_entry - live_price) / max(live_price, 1e-12)) * 100.0, 2)
@@ -1086,6 +1295,13 @@ class MarketSignalPredictor:
             "crowd_long_pct": dv_15.get("crowd_long_pct"),
             "pdh": pdh_15.get("pdh"),
             "pdl": pdh_15.get("pdl"),
+            "pwh": (macro or {}).get("pwh"),
+            "pwl": (macro or {}).get("pwl"),
+            "weekly_open": (macro or {}).get("weekly_open"),
+            "weekly_badge": ((inst_15.get("weekly_levels") or {}).get("weekly_badge", "")),
+            "vwap_zscore": inst_15.get("vwap_zscore", 0.0),
+            "vwap_band_regime": inst_15.get("vwap_band_regime", "IN_BANDS"),
+            "funding_vel_1h_pct": round(float(st_15.get("funding_vel_1h_pct", 0.0) or 0.0), 4),
             "killzone_badge": pdh_15.get("killzone_badge", ""),
             "pdh_sweep_badge": pdh_15.get("sweep_badge", ""),
             "rs_vs_btc_pct": (macro or {}).get("rs_vs_btc_pct", 0.0),
@@ -1274,6 +1490,7 @@ class MarketSignalPredictor:
                 existing["lifecycle"] = "INVALIDATED"
                 existing["cancel_reason"] = "⚠️ CANCEL LIMIT — 5m Micro-Structure Flipped"
                 existing["resolved_ms"] = now_5m_chk
+                self._queue_tracked_alert_if_changed(existing)
                 return
             ex5_entry = float(existing["entry_price"])
             existing["distance_to_entry_pct"] = round(((ex5_entry - live_price) / max(live_price, 1e-12)) * 100.0, 2)
@@ -1459,6 +1676,11 @@ class MarketSignalPredictor:
             "crowd_long_pct": dv_5m.get("crowd_long_pct"),
             "pdh": pdh_5m.get("pdh"),
             "pdl": pdh_5m.get("pdl"),
+            "pwh": (macro or {}).get("pwh"),
+            "pwl": (macro or {}).get("pwl"),
+            "weekly_open": (macro or {}).get("weekly_open"),
+            "vwap_zscore": s5.get("vwap_zscore", 0.0),
+            "funding_vel_1h_pct": round(float(st_5m.get("funding_vel_1h_pct", 0.0) or 0.0), 4),
             "killzone_badge": pdh_5m.get("killzone_badge", ""),
             "pdh_sweep_badge": pdh_5m.get("sweep_badge", ""),
             "rs_vs_btc_pct": (macro or {}).get("rs_vs_btc_pct", 0.0),
@@ -1803,12 +2025,134 @@ class MarketSignalPredictor:
                 sig["fee_r"] = fee_r
                 sig["resolved_ms"] = now_ms
 
-        # Continuous Self-Learning Hook: immediately ingest any newly resolved trade & recalibrate model!
+        # Continuous Self-Learning Hook & Tracked Manual Trade Alert Hook
+        self._queue_tracked_alert_if_changed(sig)
         if sig["lifecycle"] in ("TP2_WON", "TP1_BE_WIN", "STOPPED") and lc not in ("TP2_WON", "TP1_BE_WIN", "STOPPED"):
             try:
                 self.learner.record_predicted_trade(sig, auto_retrain=True)
             except Exception as exc:
                 logger.debug("Learner record_predicted_trade warning: %s", exc)
+
+    def _compute_ticket_sizing(self, sig: Dict[str, Any]) -> Dict[str, Any]:
+        equity = float(self.manual_state.get("equity_usd", 1000.0) or 1000.0)
+        risk_pct = float(self.manual_state.get("risk_pct", 1.0) or 1.0)
+        risk_usd = equity * (risk_pct / 100.0)
+        entry = float(sig.get("entry_price") or 0.0)
+        sl = float(sig.get("stop_loss") or 0.0)
+        stop_dist = abs(entry - sl)
+        if entry <= 0 or stop_dist <= 0:
+            return {"risk_usd": round(risk_usd, 2), "total_qty": 0.0, "e1_qty": 0.0, "e2_qty": 0.0, "notional_usd": 0.0}
+        meta = self.client.symbols_meta.get(sig.get("symbol", ""), {})
+        step = float(meta.get("stepSize", 0.001) or 0.001)
+        q_prec = int(meta.get("quantityPrecision", 3))
+        lev = max(1, int(sig.get("max_leverage", 3) or 3))
+
+        raw_qty = min(risk_usd / stop_dist, (equity * 0.95 * lev) / entry)
+        if step > 0:
+            tot_qty = round(math.floor(raw_qty / step) * step, q_prec)
+            e1_q = round(math.floor((tot_qty * 0.40) / step) * step, q_prec)
+            e2_q = round(max(0.0, tot_qty - e1_q), q_prec)
+        else:
+            tot_qty = round(raw_qty, 3)
+            e1_q = round(tot_qty * 0.40, 3)
+            e2_q = round(tot_qty - e1_q, 3)
+        notional = round(tot_qty * entry, 2)
+        return {
+            "risk_usd": round(risk_usd, 2),
+            "total_qty": tot_qty,
+            "e1_qty": e1_q,
+            "e2_qty": e2_q,
+            "notional_usd": notional,
+            "margin_usd": round(notional / lev, 2),
+            "leverage": lev,
+        }
+
+    def _compute_portfolio_heat(self, active_sigs: List[Dict[str, Any]]) -> Dict[str, Any]:
+        tracked_map = self.manual_state.get("tracked_signals") or {}
+        risk_pct = float(self.manual_state.get("risk_pct", 1.0) or 1.0)
+        max_heat = float(self.manual_state.get("max_heat_pct", 4.0) or 4.0)
+        equity = float(self.manual_state.get("equity_usd", 1000.0) or 1000.0)
+
+        tracked_open = [s for s in active_sigs if s["id"] in tracked_map]
+        # TP1_LOCKED trades have SL at Breakeven or +1.4R Ratchet -> 0.0% downside risk!
+        at_risk = [s for s in tracked_open if s["lifecycle"] in ("ARMED", "ENTER_NOW", "IN_TRADE")]
+        long_risk_cnt = sum(1 for s in at_risk if s["side"] == "LONG")
+        short_risk_cnt = sum(1 for s in at_risk if s["side"] == "SHORT")
+        open_heat_pct = round(len(at_risk) * risk_pct, 2)
+        open_heat_usd = round(equity * (open_heat_pct / 100.0), 2)
+
+        warning = ""
+        if open_heat_pct > max_heat:
+            warning = f"⚠️ Portfolio Heat {open_heat_pct:.1f}% exceeds {max_heat:.1f}% cap — wait for TP1 BE lock before adding!"
+        elif max(long_risk_cnt, short_risk_cnt) >= 3:
+            dom_s = "SHORT" if short_risk_cnt >= 3 else "LONG"
+            warning = f"⚠️ {max(long_risk_cnt, short_risk_cnt)} correlated {dom_s} trades at risk — beware BTC beta snapback!"
+
+        return {
+            "equity_usd": equity,
+            "risk_pct": risk_pct,
+            "max_heat_pct": max_heat,
+            "tracked_open_count": len(tracked_open),
+            "at_risk_count": len(at_risk),
+            "risk_free_locked_count": len(tracked_open) - len(at_risk),
+            "open_heat_pct": open_heat_pct,
+            "open_heat_usd": open_heat_usd,
+            "long_at_risk": long_risk_cnt,
+            "short_at_risk": short_risk_cnt,
+            "warning": warning,
+            "has_webhook": bool(
+                self.manual_state.get("discord_webhook_url")
+                or (self.manual_state.get("telegram_bot_token") and self.manual_state.get("telegram_chat_id"))
+            ),
+            "discord_webhook_url": self.manual_state.get("discord_webhook_url", ""),
+            "telegram_bot_token_set": bool(self.manual_state.get("telegram_bot_token")),
+            "telegram_chat_id": self.manual_state.get("telegram_chat_id", ""),
+            "recent_alerts": (self.manual_state.get("recent_alerts") or [])[:8],
+        }
+
+    @staticmethod
+    def _compute_edge_attribution(resolved_pool: List[Dict[str, Any]]) -> Dict[str, Any]:
+        def _bucket_session(ms: int) -> str:
+            if ms <= 0:
+                return "Intraday"
+            hr = ((ms // 1000) % 86400) / 3600.0
+            if 7.0 <= hr < 10.5:
+                return "🇬🇧 London Open"
+            if 12.5 <= hr < 16.5:
+                return "🇺🇸 NY Open"
+            if 0.0 <= hr < 7.0:
+                return "🇯🇵 Asia Range"
+            return "🌐 Intraday / Close"
+
+        def _agg(items: List[Dict[str, Any]], key_fn: Callable[[Dict[str, Any]], str]) -> List[Dict[str, Any]]:
+            groups: Dict[str, List[float]] = {}
+            for s in items:
+                k = key_fn(s)
+                r = float(s.get("realized_r_net") if s.get("realized_r_net") is not None else (s.get("realized_r") or 0.0))
+                groups.setdefault(k, []).append(r)
+            out = []
+            for k, rs in groups.items():
+                n = len(rs)
+                w = sum(1 for x in rs if x > 0)
+                out.append(
+                    {
+                        "label": k,
+                        "trades": n,
+                        "wins": w,
+                        "losses": n - w,
+                        "win_rate_pct": round((w / n) * 100.0, 1),
+                        "net_r": round(sum(rs), 2),
+                    }
+                )
+            out.sort(key=lambda d: (d["net_r"], d["win_rate_pct"]), reverse=True)
+            return out
+
+        return {
+            "by_archetype": _agg(resolved_pool, lambda s: str(s.get("archetype", "Pullback")))[:6],
+            "by_session": _agg(resolved_pool, lambda s: _bucket_session(int(s.get("filled_ms") or s.get("created_ms") or 0))),
+            "by_timeframe": _agg(resolved_pool, lambda s: f"{s.get('timeframe', '15m')} {'Swing' if s.get('timeframe') == '15m' else 'Scalp'}"),
+            "by_side": _agg(resolved_pool, lambda s: str(s.get("side", "LONG"))),
+        }
 
     def get_dashboard_payload(self) -> Dict[str, Any]:
         all_sigs = list(self.signals.values())
@@ -1818,11 +2162,19 @@ class MarketSignalPredictor:
             s for s in all_sigs if s["lifecycle"] in ("TP2_WON", "TP1_BE_WIN", "STOPPED")
         ]
 
-        # Rank active: A+ > A > B, IN_TRADE/ENTER_NOW first, then win_prob_pct desc
+        tracked_map = self.manual_state.get("tracked_signals") or {}
+        for s in active:
+            s["is_tracked"] = s["id"] in tracked_map
+            s["sizing"] = self._compute_ticket_sizing(s)
+        for s in resolved_trades[:30]:
+            s["is_tracked"] = s["id"] in tracked_map
+
+        # Rank active: Tracked first -> A+ > A > B -> IN_TRADE/ENTER_NOW -> win_prob_pct desc
         grade_rank = {"A+": 3, "A": 2, "B": 1, "C": 0}
         lc_rank = {"IN_TRADE": 4, "TP1_LOCKED": 4, "ENTER_NOW": 3, "ARMED": 2}
         active.sort(
             key=lambda s: (
+                1 if s.get("is_tracked") else 0,
                 grade_rank.get(s.get("grade", "C"), 0),
                 lc_rank.get(s.get("lifecycle", ""), 0),
                 float(s.get("win_prob_pct", 0.0)),
@@ -1864,6 +2216,9 @@ class MarketSignalPredictor:
                 "open_unrealized_r": unreal_r,
             },
             "ml_model": self.learner.get_status_payload(),
+            "market_breadth": self.radar.compute_market_breadth(),
+            "manual_portfolio": self._compute_portfolio_heat(active),
+            "attribution": self._compute_edge_attribution(kpi_pool),
             "active_signals": active,
             "resolved_signals": (clean_resolved + [s for s in resolved_trades if s not in clean_resolved])[:30],
         }

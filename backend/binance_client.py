@@ -706,25 +706,48 @@ class BinanceFuturesClient:
         except Exception:
             return {"has_spot": False, "spot_volume_24h_usd": 0.0}
 
-    async def get_orderbook_snapshot(self, symbol: str, limit: int = 10) -> Dict[str, Any]:
-        """Fetch initial Top-10 depth + bookTicker for Tab 2 Scalping initialization."""
+    async def get_orderbook_snapshot(self, symbol: str, limit: int = 20) -> Dict[str, Any]:
+        """Fetch Top-20 depth + bookTicker (same 2 API weight as limit=10) + resting Whale Bid/Ask Walls."""
         sym = symbol.upper()
+        eff_lim = max(10, min(50, int(limit)))
         bt_task = self._get("/fapi/v1/ticker/bookTicker", params={"symbol": sym}, allow_when_heavy=True)
-        dp_task = self._get("/fapi/v1/depth", params={"symbol": sym, "limit": limit}, allow_when_heavy=True)
+        dp_task = self._get("/fapi/v1/depth", params={"symbol": sym, "limit": eff_lim}, allow_when_heavy=True)
         bt, dp = await asyncio.gather(bt_task, dp_task, return_exceptions=True)
 
         best_bid = float(bt.get("bidPrice", 0.0) or 0.0) if isinstance(bt, dict) else 0.0
         best_ask = float(bt.get("askPrice", 0.0) or 0.0) if isinstance(bt, dict) else 0.0
-        bids: List[Tuple[float, float]] = []
-        asks: List[Tuple[float, float]] = []
+        bids_all: List[Tuple[float, float]] = []
+        asks_all: List[Tuple[float, float]] = []
         if isinstance(dp, dict):
-            bids = [(float(p), float(q)) for p, q in dp.get("bids", [])[:limit]]
-            asks = [(float(p), float(q)) for p, q in dp.get("asks", [])[:limit]]
+            bids_all = [(float(p), float(q)) for p, q in dp.get("bids", [])[:eff_lim]]
+            asks_all = [(float(p), float(q)) for p, q in dp.get("asks", [])[:eff_lim]]
+
+        bid_notionals = [(p, p * q) for p, q in bids_all if p > 0 and q > 0]
+        ask_notionals = [(p, p * q) for p, q in asks_all if p > 0 and q > 0]
+        all_u = sorted([u for _, u in (bid_notionals + ask_notionals)])
+        med_u = all_u[len(all_u) // 2] if all_u else 0.0
+        wall_thr = max(15_000.0, med_u * 2.8)
+        sig_bid_walls = [{"price": p, "usd": round(u, 2)} for p, u in bid_notionals if u >= wall_thr]
+        sig_ask_walls = [{"price": p, "usd": round(u, 2)} for p, u in ask_notionals if u >= wall_thr]
+        max_bid_wall = max(sig_bid_walls, key=lambda x: x["usd"]) if sig_bid_walls else (
+            {"price": bid_notionals[0][0], "usd": round(bid_notionals[0][1], 2)} if bid_notionals else None
+        )
+        max_ask_wall = max(sig_ask_walls, key=lambda x: x["usd"]) if sig_ask_walls else (
+            {"price": ask_notionals[0][0], "usd": round(ask_notionals[0][1], 2)} if ask_notionals else None
+        )
+
         return {
             "best_bid": best_bid,
             "best_ask": best_ask,
-            "bids": bids,
-            "asks": asks,
+            "bids": bids_all[:10],
+            "asks": asks_all[:10],
+            "bids_full": bids_all,
+            "asks_full": asks_all,
+            "median_level_usd": round(med_u, 2),
+            "significant_bid_walls": sig_bid_walls,
+            "significant_ask_walls": sig_ask_walls,
+            "largest_bid_wall": max_bid_wall,
+            "largest_ask_wall": max_ask_wall,
         }
 
 

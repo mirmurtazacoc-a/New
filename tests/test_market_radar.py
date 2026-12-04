@@ -287,6 +287,39 @@ def test_six_state_squeeze_coiling_and_exhaustion_lifecycle() -> None:
     assert exh_bot["stage"] == "EXHAUSTED"
 
 
+def test_v30_market_breadth_regime_and_funding_velocity() -> None:
+    client = BinanceFuturesClient()
+    radar = MarketRadar(client)
+    valid = {f"C{i}USDT" for i in range(20)}
+    radar.set_valid_symbols(valid)
+
+    # 18 of 20 coins above VWAP & green => BULL_TREND_DAY
+    batch = [
+        {
+            "s": f"C{i}USDT",
+            "c": "105.0" if i < 18 else "96.0",
+            "w": "100.0",
+            "P": "6.5" if i < 18 else "-2.0",
+            "q": "25000000",
+        }
+        for i in range(20)
+    ]
+    radar.ingest_ticker_array(batch)
+    b = radar.compute_market_breadth()
+    assert b["regime"] == "BULL_TREND_DAY"
+    assert b["above_vwap_pct"] >= 85.0
+
+    # Funding velocity: -0.005% -> -0.032% over 1 hour => RAPID_SHORT_CROWDING
+    t0_ms = 1_796_000_000_000
+    radar.ingest_mark_price_array([{"s": "C0USDT", "p": "105.0", "i": "105.1", "r": "-0.00005", "T": t0_ms + 3600_000}], now_ms=t0_ms)
+    radar.ingest_mark_price_array(
+        [{"s": "C0USDT", "p": "105.2", "i": "105.3", "r": "-0.00032", "T": t0_ms + 7200_000}],
+        now_ms=t0_ms + 3700_000,
+    )
+    assert radar.market_state["C0USDT"]["funding_trend"] == "RAPID_SHORT_CROWDING"
+    assert radar.market_state["C0USDT"]["funding_vel_1h_pct"] <= -0.025
+
+
 @pytest.mark.asyncio
 async def test_live_market_radar_routed_stream_handshake() -> None:
     """Verify live /market/stream receives real frames from !ticker@arr and !markPrice@arr@1s."""

@@ -263,23 +263,32 @@ def evaluate_squeeze_lifecycle(
     # ------------------------------------------------------------------
     # D. GETTING READY FOR SHORT SQUEEZE (Coiling Underwater Shorts -> Prepare LONG)
     # ------------------------------------------------------------------
-    coiling_short_fuel = funding_pct <= -0.022 or basis_pct <= -0.25 or (funding_pct <= -0.012 and oi_delta_1h >= 1.2)
+    f_vel_1h = float(state.get("funding_vel_1h_pct", 0.0) or 0.0)
+    f_trend = str(state.get("funding_trend", "STABLE"))
+    coiling_short_fuel = (
+        funding_pct <= -0.022
+        or basis_pct <= -0.25
+        or (funding_pct <= -0.012 and oi_delta_1h >= 1.2)
+        or (f_trend == "RAPID_SHORT_CROWDING" and funding_pct <= -0.008)
+    )
     holding_floor = chg_15m >= -0.35 and off_high_pct > -8.0 and (above_vwap or off_low_pct >= 1.5 or chg_15m >= 0.05)
     if coiling_short_fuel and holding_floor and not any(c["phase"] == "FIRING_SHORT_SQUEEZE" for c in candidates):
         sc = 58
         sc += min(18, int(abs(funding_pct) * 140.0))
+        sc += 7 if f_trend == "RAPID_SHORT_CROWDING" else 0
         sc += 6 if basis_pct <= -0.25 else 0
         sc += 6 if oi_delta_1h >= 1.0 else 0
         sc += 5 if above_vwap else 0
+        vel_note = f", Δ1h {f_vel_1h:+.3f}%" if abs(f_vel_1h) >= 0.01 else ""
         candidates.append(
             {
                 "phase": "GETTING_READY_LONG",
                 "action_side": "LONG",
                 "stage": "GETTING_READY",
                 "squeeze_type": "SHORT_SQUEEZE",
-                "score": min(93, sc),
+                "score": min(95, sc),
                 "badge": "⏳ SQZ COILING → READY LONG",
-                "reason": f"Shorts crowded ({funding_pct:+.3f}% fund, basis {basis_pct:+.2f}%) holding firm ({chg_15m:+.2f}% 15m)",
+                "reason": f"Shorts crowding ({funding_pct:+.3f}% fund{vel_note}, basis {basis_pct:+.2f}%) holding firm ({chg_15m:+.2f}% 15m)",
             }
         )
 
@@ -332,11 +341,17 @@ def evaluate_squeeze_lifecycle(
     # ------------------------------------------------------------------
     # F. GETTING READY FOR LONG SQUEEZE (Crowded Leveraged Longs Stalling -> Prepare SHORT)
     # ------------------------------------------------------------------
-    crowded_long_fuel = funding_pct >= 0.022 or basis_pct >= 0.28 or (funding_pct >= 0.014 and oi_delta_1h >= 1.8)
+    crowded_long_fuel = (
+        funding_pct >= 0.022
+        or basis_pct >= 0.28
+        or (funding_pct >= 0.014 and oi_delta_1h >= 1.8)
+        or (f_trend == "RAPID_LONG_CROWDING" and funding_pct >= 0.012)
+    )
     stalling_top = chg_15m <= 0.20 and (not above_vwap or off_high_pct <= -1.8 or chg_15m <= -0.15)
     if crowded_long_fuel and stalling_top and not any(c["phase"] in ("FIRING_LONG_SQUEEZE", "EXHAUSTED_UP_SHORT_NEXT") for c in candidates):
         sc = 58
         sc += min(18, int(max(0.0, funding_pct) * 180.0))
+        sc += 7 if f_trend == "RAPID_LONG_CROWDING" else 0
         sc += 6 if basis_pct >= 0.25 else 0
         sc += 6 if oi_delta_1h >= 1.5 else 0
         sc += 5 if not above_vwap else 0
@@ -465,6 +480,7 @@ class MarketRadar:
         self.market_state: Dict[str, Dict[str, Any]] = {}
         self.liq_windows: Dict[str, LiquidationWindow] = {}
         self.price_ring_15m: Dict[str, Deque[Tuple[float, float, float]]] = {}
+        self.funding_ring_3h: Dict[str, Deque[Tuple[float, float]]] = {}
 
         # Tier 2 Deep-Scan Pool (max 30 coins)
         self.pinned_symbols: List[str] = list(config.DEFAULT_PINNED_WATCHLIST)
@@ -693,12 +709,36 @@ class MarketRadar:
             st["mark_price"] = mark
             st["index_price"] = index
             st["basis_pct"] = round(((mark - index) / index * 100.0) if index > 0 else 0.0, 4)
-            st["funding_rate_pct"] = round(funding_raw * 100.0, 4)
+            f_pct_now = round(funding_raw * 100.0, 4)
+            st["funding_rate_pct"] = f_pct_now
             st["next_funding_ms"] = int(it.get("T", st["next_funding_ms"]) or 0)
             st["funding_interval_hours"] = self.client.get_symbol_funding_interval(sym)
             if st["last_price"] <= 0 and mark > 0:
                 st["last_price"] = mark
-            now_s = time.time()
+            now_s = (float(now_ms) / 1000.0) if now_ms is not None else time.time()
+
+            # Track 1H & 3H Funding Rate Velocity (detects rapid short/long crowding BEFORE extremes!)
+            fring = self.funding_ring_3h.get(sym)
+            if fring is None:
+                fring = deque(maxlen=190)
+                self.funding_ring_3h[sym] = fring
+            if not fring or (now_s - fring[-1][0]) >= 60.0:
+                fring.append((now_s, f_pct_now))
+            while fring and (now_s - fring[0][0]) > 11_100.0:
+                fring.popleft()
+            if len(fring) >= 2:
+                t1h, f1h = next(((ts, fv) for ts, fv in reversed(fring) if (now_s - ts) >= 3000.0), fring[0])
+                vel_1h = round(f_pct_now - f1h, 4) if (now_s - t1h) >= 600.0 else 0.0
+                vel_3h = round(f_pct_now - fring[0][1], 4) if (now_s - fring[0][0]) >= 3600.0 else vel_1h
+                st["funding_vel_1h_pct"] = vel_1h
+                st["funding_vel_3h_pct"] = vel_3h
+                if vel_1h <= -0.015 or vel_3h <= -0.025:
+                    st["funding_trend"] = "RAPID_SHORT_CROWDING"
+                elif vel_1h >= 0.015 or vel_3h >= 0.025:
+                    st["funding_trend"] = "RAPID_LONG_CROWDING"
+                else:
+                    st["funding_trend"] = "STABLE"
+
             st["updated_ts"] = now_s
             # Throttle tag/squeeze recomputation on 1s markPrice ticks to 2.5s in live mode (always immediate in unit tests)
             if now_ms is not None or (now_s - float(st.get("_last_tag_ts", 0.0))) >= 2.5:
@@ -1196,6 +1236,87 @@ class MarketRadar:
     # ------------------------------------------------------------------
     # UI Serialization for Bottom Scanner Drawer
     # ------------------------------------------------------------------
+    def compute_market_breadth(self) -> Dict[str, Any]:
+        """
+        Compute live Whole-Market Breadth & Regime across the Top 100 liquid USDT Perpetuals:
+          - % Above 24h VWAP
+          - % 24h Advancers & 15m Impulse Advancers
+          - Median Funding Rate & Total 15m Forced Liquidations ($)
+          - Classifies Day Type: BULL_TREND_DAY, BEAR_TREND_DAY, CHOP_RANGE_DAY, LIQUIDATION_CASCADE_DAY, BALANCED_ROTATION
+        """
+        liquid_pool = sorted(
+            [s for s in self.market_state.values() if float(s.get("last_price", 0.0) or 0.0) > 0],
+            key=lambda s: float(s.get("quote_volume_24h", 0.0) or 0.0),
+            reverse=True,
+        )[:100]
+        n = len(liquid_pool)
+        if n < 5:
+            return {
+                "sample_coins": n,
+                "above_vwap_pct": 50.0,
+                "advancers_24h_pct": 50.0,
+                "advancers_15m_pct": 50.0,
+                "median_funding_pct": 0.0,
+                "total_liq_15m_usd": 0.0,
+                "regime": "WARMING_UP",
+                "badge": "🌐 BREADTH WARMING UP",
+                "guidance": "Syncing whole-market 522-coin breadth...",
+            }
+
+        above_vwap = sum(
+            1
+            for s in liquid_pool
+            if float(s.get("vwap_24h", 0.0) or 0.0) > 0 and float(s["last_price"]) >= float(s["vwap_24h"])
+        )
+        vwap_denom = max(1, sum(1 for s in liquid_pool if float(s.get("vwap_24h", 0.0) or 0.0) > 0))
+        above_vwap_pct = round((above_vwap / vwap_denom) * 100.0, 1) if vwap_denom >= 5 else round(
+            (sum(1 for s in liquid_pool if float(s.get("change_24h_pct", 0.0) or 0.0) > 0) / n) * 100.0, 1
+        )
+        adv_24h_pct = round((sum(1 for s in liquid_pool if float(s.get("change_24h_pct", 0.0) or 0.0) > 0) / n) * 100.0, 1)
+        adv_15m_pct = round((sum(1 for s in liquid_pool if float(s.get("change_15m_pct", 0.0) or 0.0) > 0) / n) * 100.0, 1)
+        funds = sorted(float(s.get("funding_rate_pct", 0.0) or 0.0) for s in liquid_pool)
+        med_fund = round(funds[len(funds) // 2], 4)
+        tot_s_liq = sum(float(s.get("short_liq_15m_usd", 0.0) or 0.0) for s in self.market_state.values())
+        tot_l_liq = sum(float(s.get("long_liq_15m_usd", 0.0) or 0.0) for s in self.market_state.values())
+        tot_liq_15m = round(tot_s_liq + tot_l_liq, 0)
+        avg_abs_24h = sum(abs(float(s.get("change_24h_pct", 0.0) or 0.0)) for s in liquid_pool) / n
+
+        if tot_liq_15m >= 3_500_000.0:
+            dom_liq = "Long Flush" if tot_l_liq >= tot_s_liq else "Short Squeeze"
+            regime = "LIQUIDATION_CASCADE_DAY"
+            badge = f"⚡ CASCADE DAY ({dom_liq} ${tot_liq_15m / 1e6:.1f}M/15m)"
+            guidance = f"High forced liquidations (${tot_liq_15m / 1e6:.1f}M/15m): Trade post-sweep reclaims with reduced leverage; never chase mid-candle."
+        elif above_vwap_pct >= 66.0 and adv_24h_pct >= 64.0:
+            regime = "BULL_TREND_DAY"
+            badge = f"🟢 BULL TREND DAY ({above_vwap_pct:.0f}% > VWAP)"
+            guidance = f"Broad Risk-On Trend ({adv_24h_pct:.0f}% green): Favor LONG trend pullbacks (E1/E2) & Alpha Leaders; only short confirmed exhausted blow-offs."
+        elif above_vwap_pct <= 34.0 and adv_24h_pct <= 36.0:
+            regime = "BEAR_TREND_DAY"
+            badge = f"🔴 BEAR TREND DAY ({100 - above_vwap_pct:.0f}% < VWAP)"
+            guidance = f"Broad Risk-Off Trend ({100 - adv_24h_pct:.0f}% red): Favor SHORT lower-high bounces & Weak Laggards; only long deep 90D/PDL/PWL sweeps."
+        elif 40.0 <= above_vwap_pct <= 60.0 and avg_abs_24h <= 4.2:
+            regime = "CHOP_RANGE_DAY"
+            badge = f"⚖️ CHOP / RANGE DAY ({above_vwap_pct:.0f}% > VWAP)"
+            guidance = "Rotational Chop Day: Skip mid-range breakouts! Trade strictly PDH/PDL/PWH/PWL liquidity sweeps & resting E1/E2 limits."
+        else:
+            regime = "BALANCED_ROTATION"
+            badge = f"🧭 TWO-WAY ROTATION ({above_vwap_pct:.0f}% > VWAP)"
+            guidance = "Two-sided sector rotation: Focus on idiosyncratic Relative Strength leaders (Long) & Weakest Laggards (Short)."
+
+        return {
+            "sample_coins": n,
+            "above_vwap_pct": above_vwap_pct,
+            "advancers_24h_pct": adv_24h_pct,
+            "advancers_15m_pct": adv_15m_pct,
+            "median_funding_pct": med_fund,
+            "total_liq_15m_usd": tot_liq_15m,
+            "short_liq_15m_usd": round(tot_s_liq, 0),
+            "long_liq_15m_usd": round(tot_l_liq, 0),
+            "regime": regime,
+            "badge": badge,
+            "guidance": guidance,
+        }
+
     def get_drawer_snapshot(self) -> Dict[str, Any]:
         """Return structured rows for the Frontend Scanner Drawer tabs across ALL 522 USDT perpetuals."""
         now_sec = time.time()
@@ -1298,6 +1419,7 @@ class MarketRadar:
             "frame_counts": dict(self.frame_counts),
             "tier1_url": self.tier1_connected_url,
             "tier2_url": self.tier2_connected_url,
+            "market_breadth": self.compute_market_breadth(),
             "squeeze_board": squeeze_board,
             "rows": rows,
         }
