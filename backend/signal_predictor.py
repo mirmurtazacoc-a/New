@@ -1014,25 +1014,19 @@ class MarketSignalPredictor:
             trap_codes=traps.get("flag_codes", []),
         )
 
-        # Evaluate 5m Tactical Scalp with true 3m + 5m dual-timeframe confirmation on priority/directional candidates
+        # Evaluate 5m Tactical Scalp using clean 5m ATR & structure (v3.1: avoids 3m-ATR stop tightening & saves 28 REST calls/scan)
         has_15m_edge = abs(int(verdict15.get("long_score", 50)) - int(verdict15.get("short_score", 50))) >= 10
         has_open_5m = self._has_open_signal(symbol, "5m") is not None
         if (priority_5m or has_15m_edge or has_open_5m) and not self.client.is_weight_high():
             k5m = await self._get_cached_klines(symbol, "5m", limit=180, ttl_sec=45.0)
-            k3m = (
-                await self._get_cached_klines(symbol, "3m", limit=90, ttl_sec=45.0)
-                if (priority_5m and self.client.used_weight_1m < 1300)
-                else []
-            )
             if len(k5m) >= 55:
                 def _compute_5m_eval() -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
                     tf5_loc = analyze_scalp_timeframe(k5m, "5m")
-                    tf3_loc = analyze_scalp_timeframe(k3m, "3m") if len(k3m) >= 35 else tf5_loc
-                    _, cvd_meta_loc = compute_cvd_from_klines(k3m if len(k3m) >= 35 else k5m)
+                    _, cvd_meta_loc = compute_cvd_from_klines(k5m)
                     guard_loc = analyze_silent_scalp_guardrails(k15, k1h, k4h, live_px)
                     verdict5_loc = generate_scalp_verdict(
                         symbol=symbol,
-                        tf_3m=tf3_loc,
+                        tf_3m=tf5_loc,
                         tf_5m=tf5_loc,
                         cvd_meta=cvd_meta_loc,
                         guardrails=guard_loc,
@@ -1355,8 +1349,12 @@ class MarketSignalPredictor:
         else:
             return
 
-        # Anti-Correlation Directional Cap: max 7 of 10 slots per timeframe on the same side (evict weaker correlated ARMED setup)
-        same_side_15 = [s for s in open_tf_sigs if s.get("side") == side]
+        # Anti-Correlation Directional Cap: max 7 at-risk slots per timeframe on the same side
+        # (v3.1: TP1_LOCKED trades are BE-protected / risk-free and do not consume directional risk slots)
+        same_side_15 = [
+            s for s in open_tf_sigs
+            if s.get("side") == side and s.get("lifecycle") != "TP1_LOCKED"
+        ]
         if not existing and len(same_side_15) >= 7:
             armed_same = [s for s in same_side_15 if s["lifecycle"] in ("ENTER_NOW", "ARMED")]
             if not armed_same:
@@ -1388,7 +1386,7 @@ class MarketSignalPredictor:
 
         record = {
             "id": sig_id,
-            "engine_version": "2.9",
+            "engine_version": "3.1",
             "symbol": symbol,
             "timeframe": timeframe,
             "tab_target": tab_target,
@@ -1604,28 +1602,32 @@ class MarketSignalPredictor:
         elif side == "SHORT" and sq_phase_5m in ("FIRING_LONG_SQUEEZE", "GETTING_READY_SHORT"):
             liq_logit += 0.14
 
-        # Boost 5m logit when Spot-vs-Perp CVD, Whale Positioning & RS vs BTC align!
+        # Adjust 5m logit for Spot-vs-Perp CVD, Whale Positioning & symmetric RS vs BTC (v3.1: penalize shorting leaders / longing laggards)
         sp_5m = str(dv_5m_pre.get("spot_perp_regime", "NEUTRAL"))
         sm_5m = str(dv_5m_pre.get("smart_money_bias", "BALANCED"))
         rs_5m = str((macro or {}).get("rs_regime", "IN_LINE"))
         if side == "LONG":
             if sp_5m in ("SPOT_ACCUMULATION_BULL", "SPOT_LED_BREAKOUT"):
-                liq_logit += 0.10
+                liq_logit += 0.06
             elif sp_5m == "PERP_FOMO_BULL_TRAP":
                 liq_logit -= 0.14
             if sm_5m == "WHALES_LONG_VS_CROWD":
-                liq_logit += 0.08
+                liq_logit += 0.05
             if rs_5m == "ALPHA_LEADER":
-                liq_logit += 0.08
+                liq_logit += 0.05
+            elif rs_5m == "WEAK_LAGGARD":
+                liq_logit -= 0.22
         else:
             if sp_5m in ("PERP_FOMO_BULL_TRAP", "SPOT_LED_DUMP"):
-                liq_logit += 0.10
+                liq_logit += 0.06
             elif sp_5m == "SPOT_ACCUMULATION_BULL":
                 liq_logit -= 0.12
             if sm_5m == "WHALES_SHORT_VS_CROWD":
-                liq_logit += 0.08
+                liq_logit += 0.05
             if rs_5m == "WEAK_LAGGARD":
-                liq_logit += 0.08
+                liq_logit += 0.05
+            elif rs_5m == "ALPHA_LEADER":
+                liq_logit -= 0.22
 
         archetype_5m = classify_setup_archetype(side, st5_struct, s5, funding_pct, in_htf_zone, squeeze_phase=sq_phase_5m)
         if archetype_5m == "TREND FVG RETEST" and float(wf.get("posterior_win_prob", 0.54)) < 0.55:
@@ -1719,12 +1721,15 @@ class MarketSignalPredictor:
         if archetype_5m in ("🚀 SHORT SQUEEZE FIRING", "🩸 LONG FLUSH SQUEEZE") and dist_atr > 0.55:
             return
 
-        # Anti-Correlation Directional Cap on 5m: max 7 of 10 slots on same side
+        # Anti-Correlation Directional Cap on 5m: max 7 at-risk slots on same side (TP1_LOCKED is risk-free)
         open_5m = [
             s for s in self.signals.values()
             if s.get("timeframe") == "5m" and s["lifecycle"] in ("ENTER_NOW", "ARMED", "IN_TRADE", "TP1_LOCKED")
         ]
-        same_side_5m = [s for s in open_5m if s.get("side") == side]
+        same_side_5m = [
+            s for s in open_5m
+            if s.get("side") == side and s.get("lifecycle") != "TP1_LOCKED"
+        ]
         if not existing and len(same_side_5m) >= 7:
             armed_5m_same = [s for s in same_side_5m if s["lifecycle"] in ("ENTER_NOW", "ARMED")]
             if not armed_5m_same:
@@ -1773,7 +1778,7 @@ class MarketSignalPredictor:
         }
         record = {
             "id": sig_id,
-            "engine_version": "2.9",
+            "engine_version": "3.1",
             "symbol": symbol,
             "timeframe": "5m",
             "tab_target": "scalp",

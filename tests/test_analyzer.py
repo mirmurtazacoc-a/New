@@ -398,7 +398,7 @@ def test_v29_oi_quadrants_pdh_pdl_killzones_rs_and_settlement_guard() -> None:
     kz = analyze_pdh_pdl_and_killzones([], c15, current_price=99.8, now_ms=london_ms, pdh_override=105.0, pdl_override=99.0)
     assert kz["killzone"] == "LONDON_OPEN"
     assert kz["sweep_signal"] == "PDL_SWEEP_RECLAIM_LONG"
-    assert kz["long_pts"] >= 8
+    assert kz["long_pts"] >= 6
 
     # 1H/4H interval high-APR funding payout trap (<18m to funding)
     now_ms = 1_760_000_000_000
@@ -436,7 +436,7 @@ def test_v30_pwh_pwl_vwap_2sd_bands_and_orderbook_wall_placement() -> None:
     c15.append(_make_candle(6, 94.6, 95.0, 91.2, 93.1))  # Sweeps PWL=92.0 and closes back above at 93.1!
     wk = analyze_weekly_levels([], c15, current_price=93.4, pwh_override=104.0, pwl_override=92.0, weekly_open_override=93.0)
     assert wk["weekly_signal"] == "PWL_SWEEP_RECLAIM_LONG"
-    assert wk["long_pts"] >= 10
+    assert wk["long_pts"] >= 8
 
     # 3. Order Book Whale Wall placement: tuck SL behind $250K Bid Wall & front-run $300K Ask Wall ahead of TP1
     adj = adjust_levels_for_orderbook_walls(

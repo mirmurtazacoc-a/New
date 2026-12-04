@@ -112,6 +112,7 @@ def compute_session_vwap_bands(candles: List[Dict[str, Any]]) -> Dict[str, Any]:
     cum_pv = 0.0
     cum_p2v = 0.0
     cum_v = 0.0
+    day_bars = 0
     current_day: Optional[int] = None
     vwap_now = float(candles[-1]["close"])
     sd_now = 0.0
@@ -122,6 +123,8 @@ def compute_session_vwap_bands(candles: List[Dict[str, Any]]) -> Dict[str, Any]:
             cum_pv = 0.0
             cum_p2v = 0.0
             cum_v = 0.0
+            day_bars = 0
+        day_bars += 1
         typical = (float(c["high"]) + float(c["low"]) + float(c["close"])) / 3.0
         vol = max(float(c["volume"]), 0.0)
         cum_pv += typical * vol
@@ -132,8 +135,12 @@ def compute_session_vwap_bands(candles: List[Dict[str, Any]]) -> Dict[str, Any]:
         sd_now = math.sqrt(var)
 
     last_px = float(candles[-1]["close"])
-    z = ((last_px - vwap_now) / sd_now) if sd_now > 1e-12 else 0.0
-    regime = "EXTREME_ABOVE_2SD" if z >= 2.0 else ("EXTREME_BELOW_2SD" if z <= -2.0 else "IN_BANDS")
+    if day_bars < 8 or sd_now <= 1e-12:
+        z = 0.0
+        regime = "IN_BANDS"
+    else:
+        z = (last_px - vwap_now) / sd_now
+        regime = "EXTREME_ABOVE_2SD" if z >= 2.0 else ("EXTREME_BELOW_2SD" if z <= -2.0 else "IN_BANDS")
     return {
         "vwap": vwap_now,
         "sd": sd_now,
@@ -2023,36 +2030,38 @@ def analyze_pdh_pdl_and_killzones(
     short_pts = 0
 
     if pdl and pdh and current_price > 0 and recent_4:
-        if any(float(c["low"]) < pdl for c in recent_4) and current_price > pdl:
+        last_closed_px = float(recent_4[-1]["close"])
+        if any(float(c["low"]) < pdl for c in recent_4) and last_closed_px > pdl and current_price > pdl:
             sweep_signal = "PDL_SWEEP_RECLAIM_LONG"
             sweep_badge = "⚡ PDL Swept & Reclaimed ↑"
-            long_pts += 10
-            short_pts -= 6
-        elif any(float(c["high"]) > pdh for c in recent_4) and current_price < pdh:
+            long_pts += 6
+            short_pts -= 4
+        elif any(float(c["high"]) > pdh for c in recent_4) and last_closed_px < pdh and current_price < pdh:
             sweep_signal = "PDH_SWEEP_REJECT_SHORT"
             sweep_badge = "⚡ PDH Swept & Rejected ↓"
-            short_pts += 10
-            long_pts -= 6
-        elif current_price > pdh * 1.003:
+            short_pts += 6
+            long_pts -= 4
+        elif last_closed_px > pdh * 1.003:
             sweep_signal = "ABOVE_PDH_ACCEPTANCE"
             sweep_badge = "📈 Accepted Above PDH"
-            long_pts += 4
-        elif current_price < pdl * 0.997:
+            long_pts += 3
+        elif last_closed_px < pdl * 0.997:
             sweep_signal = "BELOW_PDL_ACCEPTANCE"
             sweep_badge = "📉 Breakdown Below PDL"
-            short_pts += 4
+            short_pts += 3
 
     if sweep_signal == "NONE" and asia_high and asia_low and utc_hour >= 7.0 and recent_4:
-        if any(float(c["low"]) < asia_low for c in recent_4) and current_price > asia_low:
+        last_closed_px = float(recent_4[-1]["close"])
+        if any(float(c["low"]) < asia_low for c in recent_4) and last_closed_px > asia_low and current_price > asia_low:
             sweep_signal = "ASIA_LOW_SWEEP_LONG"
             sweep_badge = f"⚡ Asia Low Swept ({kz_badge})"
-            long_pts += 8
-            short_pts -= 4
-        elif any(float(c["high"]) > asia_high for c in recent_4) and current_price < asia_high:
+            long_pts += 5
+            short_pts -= 3
+        elif any(float(c["high"]) > asia_high for c in recent_4) and last_closed_px < asia_high and current_price < asia_high:
             sweep_signal = "ASIA_HIGH_SWEEP_SHORT"
             sweep_badge = f"⚡ Asia High Swept ({kz_badge})"
-            short_pts += 8
-            long_pts -= 4
+            short_pts += 5
+            long_pts -= 3
 
     return {
         "pdh": pdh,
@@ -2110,30 +2119,31 @@ def analyze_weekly_levels(
     short_pts = 0
 
     if pwl and pwh and current_price > 0 and recent_6:
-        if any(float(c["low"]) < pwl for c in recent_6) and current_price > pwl:
+        last_closed_w = float(recent_6[-1]["close"])
+        if any(float(c["low"]) < pwl for c in recent_6) and last_closed_w > pwl and current_price > pwl:
             weekly_signal = "PWL_SWEEP_RECLAIM_LONG"
             weekly_badge = "🏛️ PWL Weekly Low Swept & Reclaimed ↑"
-            long_pts += 11
-            short_pts -= 7
-        elif any(float(c["high"]) > pwh for c in recent_6) and current_price < pwh:
+            long_pts += 7
+            short_pts -= 4
+        elif any(float(c["high"]) > pwh for c in recent_6) and last_closed_w < pwh and current_price < pwh:
             weekly_signal = "PWH_SWEEP_REJECT_SHORT"
             weekly_badge = "🏛️ PWH Weekly High Swept & Rejected ↓"
-            short_pts += 11
-            long_pts -= 7
-        elif current_price > pwh * 1.004:
+            short_pts += 7
+            long_pts -= 4
+        elif last_closed_w > pwh * 1.004:
             weekly_signal = "ABOVE_PWH_BREAKOUT"
             weekly_badge = "🏛️ Trading Above PWH"
-            long_pts += 4
-        elif current_price < pwl * 0.996:
+            long_pts += 3
+        elif last_closed_w < pwl * 0.996:
             weekly_signal = "BELOW_PWL_BREAKDOWN"
             weekly_badge = "🏛️ Breakdown Below PWL"
-            short_pts += 4
+            short_pts += 3
 
     if weekly_open and current_price > 0:
         if current_price >= weekly_open * 1.002:
-            long_pts += 3
+            long_pts += 2
         elif current_price <= weekly_open * 0.998:
-            short_pts += 3
+            short_pts += 2
 
     return {
         "weekly_open": weekly_open,
@@ -2162,8 +2172,14 @@ def adjust_levels_for_orderbook_walls(
       - Front-runs opposing Ask/Bid walls sitting just ahead of TP1 so 50% scale fills reliably.
       - Tucks SL 2 ticks behind supportive Bid/Ask walls when within safe ATR stop budget.
     """
-    b_walls = [w for w in (bid_walls or []) if isinstance(w, dict) and float(w.get("price", 0.0) or 0.0) > 0]
-    a_walls = [w for w in (ask_walls or []) if isinstance(w, dict) and float(w.get("price", 0.0) or 0.0) > 0]
+    b_walls = [
+        w for w in (bid_walls or [])
+        if isinstance(w, dict) and float(w.get("price", 0.0) or 0.0) > 0 and float(w.get("usd", 0.0) or 0.0) >= 50_000.0
+    ]
+    a_walls = [
+        w for w in (ask_walls or [])
+        if isinstance(w, dict) and float(w.get("price", 0.0) or 0.0) > 0 and float(w.get("usd", 0.0) or 0.0) >= 50_000.0
+    ]
     tick = max(float(tick_size or 0.0), entry * 1e-6)
     new_sl = float(sl)
     new_tp1 = float(tp1)
@@ -2182,9 +2198,13 @@ def adjust_levels_for_orderbook_walls(
             best_b = max(sup_bids, key=lambda x: float(x.get("usd", 0.0) or 0.0))
             cand_sl = float(best_b["price"]) - 2.0 * tick
             if (entry - cand_sl) <= max(1.85 * atr, entry * 0.015) and (tp2 - entry) >= 2.0 * (entry - cand_sl):
-                new_sl = min(new_sl, cand_sl)
-                sl_wall_guarded = True
-                wall_note = f"🐋 SL tucked below ${float(best_b.get('usd', 0)):,.0f} Bid Wall @ {best_b['price']}"
+                if cand_sl < new_sl:
+                    new_sl = cand_sl
+                    sl_wall_guarded = True
+                    wall_note = f"🐋 SL tucked below ${float(best_b.get('usd', 0)):,.0f} Bid Wall @ {best_b['price']}"
+                elif float(best_b["price"]) > new_sl:
+                    sl_wall_guarded = True
+                    wall_note = f"🐋 SL guarded behind ${float(best_b.get('usd', 0)):,.0f} Bid Wall @ {best_b['price']}"
 
         risk = max(entry - new_sl, tick)
         # 2) Front-run heavy Ask Wall sitting between +0.95R and TP1
@@ -2195,8 +2215,8 @@ def adjust_levels_for_orderbook_walls(
         if blocking_asks:
             heavy_a = max(blocking_asks, key=lambda x: float(x.get("usd", 0.0) or 0.0))
             cand_tp1 = float(heavy_a["price"]) - 2.0 * tick
-            if cand_tp1 >= entry + 0.90 * risk:
-                new_tp1 = min(new_tp1, cand_tp1)
+            if cand_tp1 >= entry + 0.90 * risk and cand_tp1 < new_tp1:
+                new_tp1 = cand_tp1
                 tp1_front_ran = True
                 if not wall_note:
                     wall_note = f"🐋 TP1 front-runs ${float(heavy_a.get('usd', 0)):,.0f} Ask Wall @ {heavy_a['price']}"
@@ -2210,9 +2230,13 @@ def adjust_levels_for_orderbook_walls(
             best_a = max(res_asks, key=lambda x: float(x.get("usd", 0.0) or 0.0))
             cand_sl = float(best_a["price"]) + 2.0 * tick
             if (cand_sl - entry) <= max(1.85 * atr, entry * 0.015) and (entry - tp2) >= 2.0 * (cand_sl - entry):
-                new_sl = max(new_sl, cand_sl)
-                sl_wall_guarded = True
-                wall_note = f"🐋 SL tucked above ${float(best_a.get('usd', 0)):,.0f} Ask Wall @ {best_a['price']}"
+                if cand_sl > new_sl:
+                    new_sl = cand_sl
+                    sl_wall_guarded = True
+                    wall_note = f"🐋 SL tucked above ${float(best_a.get('usd', 0)):,.0f} Ask Wall @ {best_a['price']}"
+                elif float(best_a["price"]) < new_sl:
+                    sl_wall_guarded = True
+                    wall_note = f"🐋 SL guarded behind ${float(best_a.get('usd', 0)):,.0f} Ask Wall @ {best_a['price']}"
 
         risk = max(new_sl - entry, tick)
         blocking_bids = [
@@ -2222,8 +2246,8 @@ def adjust_levels_for_orderbook_walls(
         if blocking_bids:
             heavy_b = max(blocking_bids, key=lambda x: float(x.get("usd", 0.0) or 0.0))
             cand_tp1 = float(heavy_b["price"]) + 2.0 * tick
-            if cand_tp1 <= entry - 0.90 * risk:
-                new_tp1 = max(new_tp1, cand_tp1)
+            if cand_tp1 <= entry - 0.90 * risk and cand_tp1 > new_tp1:
+                new_tp1 = cand_tp1
                 tp1_front_ran = True
                 if not wall_note:
                     wall_note = f"🐋 TP1 front-runs ${float(heavy_b.get('usd', 0)):,.0f} Bid Wall @ {heavy_b['price']}"
@@ -2332,9 +2356,9 @@ def analyze_silent_macro(
             rs_vs_btc_pct = round(c_6h - beta_clamped * b_6h, 2)
             resid_std_6h = max(float(np.std(cret - beta_clamped * bret)) * math.sqrt(k_win) * 100.0, 0.35)
             rs_zscore = round(max(-3.5, min(3.5, rs_vs_btc_pct / resid_std_6h)), 2)
-            if rs_zscore >= 0.75:
+            if rs_zscore >= 1.0:
                 rs_regime = "ALPHA_LEADER"
-            elif rs_zscore <= -0.75:
+            elif rs_zscore <= -1.0:
                 rs_regime = "WEAK_LAGGARD"
 
             coin_move = (ca[-1] - ca[0]) / max(ca[0], 1e-12) * 100.0
@@ -2808,37 +2832,46 @@ def generate_master_verdict(
         else:
             short_pts -= 15
             reasons.append("4H Overextended below MA25 — do not chase shorts")
+    both_down_struct = (s15.get("trend") == "DOWNTREND" and s1h.get("trend") == "DOWNTREND")
+    both_up_struct = (s15.get("trend") == "UPTREND" and s1h.get("trend") == "UPTREND")
     if "SHORT_SQUEEZE_RISK" in trap_codes:
-        short_pts -= 14
-        long_pts += 6
+        short_pts -= 12
+        if not both_down_struct:
+            long_pts += 4
         reasons.append("Negative funding squeeze fuel")
 
-    # 5b) Multi-Phase Squeeze & Exhaustion Lifecycle Alignment
+    # 5b) Multi-Phase Squeeze & Exhaustion Lifecycle Alignment (anti-knife-catch gated)
     sq = squeeze_intel or {"phase": "NEUTRAL", "action_side": "WAIT", "stage": "NONE", "score": 0, "badge": "NEUTRAL", "reason": ""}
     sq_phase = str(sq.get("phase", "NEUTRAL"))
     if sq_phase == "FIRING_SHORT_SQUEEZE":
-        long_pts += 11
+        if not both_down_struct:
+            long_pts += 8
         short_pts -= 10
         reasons.insert(0, f"{sq.get('badge')}: {sq.get('reason')}")
     elif sq_phase == "GETTING_READY_LONG":
-        long_pts += 8
+        if not both_down_struct:
+            long_pts += 6
         short_pts -= 5
         reasons.insert(0, f"{sq.get('badge')}: {sq.get('reason')}")
     elif sq_phase == "EXHAUSTED_DOWN_LONG_NEXT":
-        long_pts += 10
-        short_pts -= 14
+        if not both_down_struct:
+            long_pts += 8
+        short_pts -= 12
         reasons.insert(0, f"{sq.get('badge')}: {sq.get('reason')}")
     elif sq_phase == "FIRING_LONG_SQUEEZE":
-        short_pts += 11
+        if not both_up_struct:
+            short_pts += 8
         long_pts -= 10
         reasons.insert(0, f"{sq.get('badge')}: {sq.get('reason')}")
     elif sq_phase == "GETTING_READY_SHORT":
-        short_pts += 8
+        if not both_up_struct:
+            short_pts += 6
         long_pts -= 5
         reasons.insert(0, f"{sq.get('badge')}: {sq.get('reason')}")
     elif sq_phase == "EXHAUSTED_UP_SHORT_NEXT":
-        short_pts += 10
-        long_pts -= 14
+        if not both_up_struct:
+            short_pts += 8
+        long_pts -= 12
         reasons.insert(0, f"{sq.get('badge')}: {sq.get('reason')}")
 
     # 5c) 90-Day (3-Month) Cycle Bottom Reversal & Real-Time Capital Flow Alignment
@@ -2868,28 +2901,38 @@ def generate_master_verdict(
         reasons.append("Near 90D (3-Month) Cycle Peak — fade late FOMO longs")
 
     # Capital Investment, 4-Quadrant ΔP×ΔOI, Spot-vs-Perp CVD, PDH/PDL Killzones & RS vs BTC
-    chg_1h_bar = float(s1h.get("bar_change_pct", 0.0) or 0.0)
-    oi_quad = classify_price_oi_quadrant(chg_1h_bar, oi_delta_1h)
-    long_pts += int(oi_quad["long_pts"])
-    short_pts += int(oi_quad["short_pts"])
+    # v3.1: accumulate all macro/flow overlays into a capped [-14, +14] budget to prevent 98-pt score saturation
+    overlay_long = 0
+    overlay_short = 0
+
+    if len(candles_15m_raw) >= 5 and float(candles_15m_raw[-5].get("close", 0.0) or 0.0) > 0:
+        chg_1h_rolling = (
+            (float(candles_15m_raw[-1]["close"]) - float(candles_15m_raw[-5]["close"]))
+            / float(candles_15m_raw[-5]["close"])
+        ) * 100.0
+    else:
+        chg_1h_rolling = float(s1h.get("bar_change_pct", 0.0) or 0.0)
+    oi_quad = classify_price_oi_quadrant(chg_1h_rolling, oi_delta_1h)
+    overlay_long += int(oi_quad["long_pts"])
+    overlay_short += int(oi_quad["short_pts"])
     if oi_quad["quadrant"] != "BALANCED_FLOW":
         reasons.append(f"{oi_quad['badge']}: {oi_quad['summary']}")
 
     sp_regime = str(deriv.get("spot_perp_regime", "NEUTRAL"))
     sp_label = str(deriv.get("spot_perp_label", ""))
     if sp_regime == "SPOT_ACCUMULATION_BULL":
-        long_pts += 8
-        short_pts -= 6
+        overlay_long += 5
+        overlay_short -= 4
         reasons.insert(0, sp_label)
     elif sp_regime == "PERP_FOMO_BULL_TRAP":
-        short_pts += 8
-        long_pts -= 8
+        overlay_short += 5
+        overlay_long -= 5
         reasons.insert(0, sp_label)
     elif sp_regime == "SPOT_LED_BREAKOUT":
-        long_pts += 6
+        overlay_long += 4
         reasons.append(sp_label)
     elif sp_regime == "SPOT_LED_DUMP":
-        short_pts += 6
+        overlay_short += 4
         reasons.append(sp_label)
 
     pdh_kz = analyze_pdh_pdl_and_killzones(
@@ -2899,8 +2942,8 @@ def generate_master_verdict(
         pdh_override=macro.get("pdh"),
         pdl_override=macro.get("pdl"),
     )
-    long_pts += int(pdh_kz["long_pts"])
-    short_pts += int(pdh_kz["short_pts"])
+    overlay_long += int(pdh_kz["long_pts"])
+    overlay_short += int(pdh_kz["short_pts"])
     if pdh_kz["sweep_badge"]:
         reasons.insert(0, pdh_kz["sweep_badge"])
 
@@ -2912,60 +2955,66 @@ def generate_master_verdict(
         pwl_override=macro.get("pwl"),
         weekly_open_override=macro.get("weekly_open"),
     )
-    long_pts += int(wk_kz["long_pts"])
-    short_pts += int(wk_kz["short_pts"])
+    overlay_long += int(wk_kz["long_pts"])
+    overlay_short += int(wk_kz["short_pts"])
     if wk_kz["weekly_badge"]:
         reasons.insert(0, wk_kz["weekly_badge"])
 
-    # Session VWAP ±2σ Overextension Mean-Reversion Guard & Funding Velocity
+    # Session VWAP ±2σ Overextension Guard (penalize chasing; do not knife-catch into active trend)
     vwap_z = float(s15.get("vwap_zscore", 0.0) or 0.0)
     vwap_reg = str(s15.get("vwap_band_regime", "IN_BANDS"))
     if vwap_reg == "EXTREME_ABOVE_2SD" and sq_phase != "FIRING_SHORT_SQUEEZE":
-        long_pts -= 6
-        short_pts += 6
+        overlay_long -= 5
+        if s15.get("trend") != "UPTREND":
+            overlay_short += 4
         reasons.append(f"Stretched +{vwap_z:.1f}σ above Session VWAP (+2σ mean-reversion band)")
     elif vwap_reg == "EXTREME_BELOW_2SD" and sq_phase != "FIRING_LONG_SQUEEZE":
-        short_pts -= 6
-        long_pts += 6
+        overlay_short -= 5
+        if s15.get("trend") != "DOWNTREND":
+            overlay_long += 4
         reasons.append(f"Stretched {vwap_z:.1f}σ below Session VWAP (-2σ mean-reversion band)")
 
+    # Funding velocity is already scored in evaluate_squeeze_lifecycle(); emit context badge only (no triple-count)
     if funding_vel_1h_pct <= -0.015:
-        long_pts += 5
-        short_pts -= 4
         reasons.append(f"Rapid Short Crowding (1h ΔFunding {funding_vel_1h_pct:+.3f}%)")
     elif funding_vel_1h_pct >= 0.015:
-        short_pts += 5
-        long_pts -= 4
         reasons.append(f"Rapid Long Crowding (1h ΔFunding {funding_vel_1h_pct:+.3f}%)")
 
     rs_reg = str(macro.get("rs_regime", "IN_LINE"))
     rs_z = float(macro.get("rs_zscore", 0.0) or 0.0)
     if rs_reg == "ALPHA_LEADER":
-        long_pts += 6
-        short_pts -= 4
+        overlay_long += 4
         reasons.append(f"Relative Strength Leader vs BTC ({rs_z:+.2f}σ alpha)")
     elif rs_reg == "WEAK_LAGGARD":
-        short_pts += 6
-        long_pts -= 4
+        overlay_short += 4
         reasons.append(f"Relative Weakness Laggard vs BTC ({rs_z:+.2f}σ)")
 
     if oi_d24 >= 3.0 and (s15.get("trend") == "UPTREND" or cyc_phase in ("REVERSING_UP_FROM_LOW", "MULTI_MONTH_BASE_BREAKOUT")):
-        long_pts += 5
+        overlay_long += 3
         reasons.append(f"24h Capital Inflow +{oi_d24:.1f}% OI backing buyers")
     elif oi_d24 >= 3.0 and s15.get("trend") == "DOWNTREND":
-        short_pts += 5
+        overlay_short += 3
     if sm_bias == "WHALES_LONG_VS_CROWD":
-        long_pts += 6
-        short_pts -= 3
+        overlay_long += 4
+        overlay_short -= 2
         reasons.append(f"Whales Accumulating vs Retail ({deriv.get('whale_long_pct', 50):.0f}% Whale Long)")
     elif sm_bias == "WHALES_SHORT_VS_CROWD":
-        short_pts += 6
-        long_pts -= 3
+        overlay_short += 4
+        overlay_long -= 2
         reasons.append(f"Whales Hedging Short vs Retail ({deriv.get('crowd_long_pct', 50):.0f}% Crowd Long)")
     elif sm_bias == "WHALES_NET_LONG":
-        long_pts += 4
+        overlay_long += 2
     elif sm_bias == "WHALES_NET_SHORT":
-        short_pts += 4
+        overlay_short += 2
+
+    long_pts += max(-14, min(14, overlay_long))
+    short_pts += max(-14, min(14, overlay_short))
+
+    # Hard RS Headwind Penalty: empirically, shorting ALPHA_LEADER (0W-11L) and longing WEAK_LAGGARD bleed heavily
+    if rs_reg == "ALPHA_LEADER":
+        short_pts -= 12
+    elif rs_reg == "WEAK_LAGGARD":
+        long_pts -= 12
 
     long_pts = int(max(5, min(98, long_pts)))
     short_pts = int(max(5, min(98, short_pts)))
@@ -3443,8 +3492,16 @@ def generate_master_verdict(
     wf_short = walk_forward_backtest(candles_15m, side="SHORT", horizon_bars=20)
     rvol15 = float(s15.get("effective_rvol", s15.get("rvol", 1.0)) or 1.0)
 
-    sq_a_adj = (0.14 if sq_phase in ("FIRING_SHORT_SQUEEZE", "GETTING_READY_LONG", "EXHAUSTED_DOWN_LONG_NEXT") else (-0.18 if sq_phase in ("EXHAUSTED_UP_SHORT_NEXT", "FIRING_LONG_SQUEEZE") else 0.0))
-    sq_b_adj = (0.14 if sq_phase in ("FIRING_LONG_SQUEEZE", "GETTING_READY_SHORT", "EXHAUSTED_UP_SHORT_NEXT") else (-0.18 if sq_phase in ("EXHAUSTED_DOWN_LONG_NEXT", "FIRING_SHORT_SQUEEZE") else 0.0))
+    sq_a_adj = (
+        (0.10 if not both_down_struct else 0.0)
+        if sq_phase in ("FIRING_SHORT_SQUEEZE", "GETTING_READY_LONG", "EXHAUSTED_DOWN_LONG_NEXT")
+        else (-0.18 if sq_phase in ("EXHAUSTED_UP_SHORT_NEXT", "FIRING_LONG_SQUEEZE") else 0.0)
+    )
+    sq_b_adj = (
+        (0.10 if not both_up_struct else 0.0)
+        if sq_phase in ("FIRING_LONG_SQUEEZE", "GETTING_READY_SHORT", "EXHAUSTED_UP_SHORT_NEXT")
+        else (-0.18 if sq_phase in ("EXHAUSTED_DOWN_LONG_NEXT", "FIRING_SHORT_SQUEEZE") else 0.0)
+    )
     cyc_a_adj = (
         0.14 if cyc_phase == "REVERSING_UP_FROM_LOW"
         else (0.10 if cyc_phase == "MULTI_MONTH_BASE_BREAKOUT" else (-0.16 if cyc_phase == "CYCLE_TOP_EXHAUSTION" else 0.0))

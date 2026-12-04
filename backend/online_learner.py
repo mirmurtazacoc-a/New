@@ -554,14 +554,22 @@ class OnlineTradingModelLearner:
         sid = str(sig.get("id", ""))
         if not sid or sig.get("realized_r") is None:
             return None
+        # v3.1 Hygiene Guard: Skip v2.9/v3.0 saturation-era trades so they never re-poison calibration on restart
+        if str(sig.get("engine_version", "")) in ("2.9", "3.0"):
+            return None
         # Hygiene Guard: Exclude historical chased fills worse than resting limit `entry_price`
+        # (v3.1: allow legitimate E1_40PCT_FRONTRUN fills at/inside the E1 ladder price so E1 winners aren't dropped!)
         if sig.get("fill_price") is not None and sig.get("entry_price"):
             side_chk = str(sig.get("side", "LONG")).upper()
             fill_v = float(sig["fill_price"])
             entry_v = float(sig["entry_price"])
+            ladder = sig.get("entry_ladder") if isinstance(sig.get("entry_ladder"), dict) else {}
+            e1_v = float(ladder.get("e1_price") or entry_v)
+            allowed_long_max = max(entry_v, e1_v) * 1.0005
+            allowed_short_min = min(entry_v, e1_v) * 0.9995
             if entry_v > 0 and (
-                (side_chk == "LONG" and fill_v > entry_v * 1.0005)
-                or (side_chk == "SHORT" and fill_v < entry_v * 0.9995)
+                (side_chk == "LONG" and fill_v > allowed_long_max)
+                or (side_chk == "SHORT" and fill_v < allowed_short_min)
             ):
                 self.schema_diagnostics["dropped_adverse_fill_signals"] = (
                     int(self.schema_diagnostics.get("dropped_adverse_fill_signals", 0)) + 1

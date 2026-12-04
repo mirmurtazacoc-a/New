@@ -430,15 +430,21 @@ def generate_scalp_verdict(
     elif guardrails["bias_1h"] == "BEARISH":
         short_pts += 10
 
-    # 3m / 5m EMA(9/21) + Session VWAP alignment (avoid double-counting if single-TF 5m scan passes tf5 for both)
+    # 3m / 5m EMA(9/21) + Session VWAP alignment (avoid double-counting & allow healthy 5m pullbacks on 3m)
     is_single_tf = (tf_3m is tf_5m) or (tf_3m.get("timeframe") == tf_5m.get("timeframe"))
-    ema_stack_pts = 9 if is_single_tf else 14
+    ema_stack_pts = 9 if is_single_tf else 11
     if s3.get("ema_alignment") == "BULL" and s5.get("ema_alignment") == "BULL":
         long_pts += ema_stack_pts
         notes.append("5m EMA(9 > 21) bullish stack" if is_single_tf else "3m & 5m EMA(9 > 21) bullish momentum stack")
     elif s3.get("ema_alignment") == "BEAR" and s5.get("ema_alignment") == "BEAR":
         short_pts += ema_stack_pts
         notes.append("5m EMA(9 < 21) bearish stack" if is_single_tf else "3m & 5m EMA(9 < 21) bearish momentum stack")
+    elif not is_single_tf and s5.get("ema_alignment") == "BULL":
+        long_pts += 6
+        notes.append("5m EMA(9 > 21) bullish stack (3m pullback retest)")
+    elif not is_single_tf and s5.get("ema_alignment") == "BEAR":
+        short_pts += 6
+        notes.append("5m EMA(9 < 21) bearish stack (3m bounce retest)")
 
     vwap3 = s3.get("vwap")
     if vwap3:
@@ -530,25 +536,27 @@ def generate_scalp_verdict(
     near_l_liq = liq_3m.get("nearest_long_liq") or liq_5m.get("nearest_long_liq")
 
     # Build Scalp Play A (Long) & Scalp Play B (Short) with Decoupled Stop-Hunt Guard & Realistic Magnet Targets
+    # v3.1: Anchor stops to max(atr5, 1.15*atr3) so 5m scalps never get wicked out by tight 3m-ATR noise stops
+    stop_atr = max(atr5, 1.15 * atr3, tick_size)
     e9 = float(s3.get("ema9") or price)
     e21 = float(s3.get("ema21") or price)
-    pullback_long = min(price, (e9 * 0.6 + e21 * 0.4)) - 0.08 * atr3
-    base_unit_a = max(1.05 * atr3, tick_size)
-    sl_long = pullback_long - 1.08 * atr3
+    pullback_long = min(price, (e9 * 0.6 + e21 * 0.4)) - 0.08 * stop_atr
+    base_unit_a = max(1.05 * stop_atr, tick_size)
+    sl_long = pullback_long - 1.08 * stop_atr
     a_sl_protected = False
     a_sl_guard = "Micro 1.08x ATR Invalidation"
     for lp in long_pools:
         lp_low = float(lp["band_low"])
         if lp_low > pullback_long:
             continue
-        if (sl_long - 0.25 * atr3) <= lp_low <= pullback_long:
-            cand_sl = lp_low - 0.20 * atr3
-            if (pullback_long - cand_sl) <= 1.38 * atr3:
+        if (sl_long - 0.25 * stop_atr) <= lp_low <= pullback_long:
+            cand_sl = lp_low - 0.20 * stop_atr
+            if (pullback_long - cand_sl) <= 1.38 * stop_atr:
                 sl_long = min(sl_long, cand_sl)
                 a_sl_protected = True
                 a_sl_guard = f"Protected 0.20x ATR below {lp['leverage_tag']} SSL ({_rt(lp['price'])})"
                 break
-        elif sl_long < lp_low - 0.08 * atr3:
+        elif sl_long < lp_low - 0.08 * stop_atr:
             a_sl_protected = True
             a_sl_guard = f"Clear below {lp['leverage_tag']} SSL"
             break
@@ -597,21 +605,22 @@ def generate_scalp_verdict(
         sl_long,
         tp1_a,
         tp2_a,
-        atr3,
+        stop_atr,
         tick_size,
         ob_metrics.get("significant_bid_walls"),
         ob_metrics.get("significant_ask_walls"),
     )
     sl_long = w_adj_sc_a["sl"]
     tp1_a = w_adj_sc_a["tp1"]
+    risk_a = max(pullback_long - sl_long, tick_size)
     if w_adj_sc_a["sl_wall_guarded"]:
         a_sl_protected = True
         a_sl_guard = w_adj_sc_a["wall_note"]
     elif w_adj_sc_a["tp1_front_ran"] and w_adj_sc_a["wall_note"]:
         a_sl_guard = f"{a_sl_guard} • {w_adj_sc_a['wall_note']}"
     fee_calc_a = calculate_fee_adjusted_scalp_size(1000.0, 0.5, pullback_long, sl_long, tp2_a, "MAKER", "TAKER", False, 0.0001)
-    a_in_zone = abs(price - pullback_long) <= 0.45 * atr3
-    a_dist_atr = abs(price - pullback_long) / max(atr3, 1e-12)
+    a_in_zone = abs(price - pullback_long) <= 0.45 * stop_atr
+    a_dist_atr = abs(price - pullback_long) / max(stop_atr, 1e-12)
 
     play_a = {
         "id": "SCALP_A",
@@ -620,11 +629,11 @@ def generate_scalp_verdict(
         "status": ("ENTER NOW" if a_in_zone else "ARMED LIMIT")
         if (fee_calc_a["net_rr"] >= 1.45 and not ob_metrics.get("spread_warning"))
         else f"FILTERED (Net R:R {fee_calc_a['net_rr']:.2f})",
-        "trigger": f"3m limit bid on EMA(9/21) retest ({_rt(pullback_long)}) + positive CVD delta",
+        "trigger": f"5m limit bid on EMA(9/21) retest ({_rt(pullback_long)}) + positive CVD delta",
         "entry_price": _rt(pullback_long),
         "entry_ladder": {
             "e1_label": "40% Zone Edge",
-            "e1_price": _rt(min(price, pullback_long + 0.14 * atr3)),
+            "e1_price": _rt(max(pullback_long, min(price, pullback_long + 0.14 * stop_atr))),
             "e2_label": "60% Core Anchor",
             "e2_price": _rt(pullback_long),
         },
@@ -655,23 +664,23 @@ def generate_scalp_verdict(
         },
     }
 
-    pullback_short = max(price, (e9 * 0.6 + e21 * 0.4)) + 0.08 * atr3
-    base_unit_b = max(1.05 * atr3, tick_size)
-    sl_short = pullback_short + 1.08 * atr3
+    pullback_short = max(price, (e9 * 0.6 + e21 * 0.4)) + 0.08 * stop_atr
+    base_unit_b = max(1.05 * stop_atr, tick_size)
+    sl_short = pullback_short + 1.08 * stop_atr
     b_sl_protected = False
     b_sl_guard = "Micro 1.08x ATR Invalidation"
     for sp in short_pools:
         sp_high = float(sp["band_high"])
         if sp_high < pullback_short:
             continue
-        if pullback_short <= sp_high <= (sl_short + 0.25 * atr3):
-            cand_b_sl = sp_high + 0.20 * atr3
-            if (cand_b_sl - pullback_short) <= 1.38 * atr3:
+        if pullback_short <= sp_high <= (sl_short + 0.25 * stop_atr):
+            cand_b_sl = sp_high + 0.20 * stop_atr
+            if (cand_b_sl - pullback_short) <= 1.38 * stop_atr:
                 sl_short = max(sl_short, cand_b_sl)
                 b_sl_protected = True
                 b_sl_guard = f"Protected 0.20x ATR above {sp['leverage_tag']} BSL ({_rt(sp['price'])})"
                 break
-        elif sl_short > sp_high + 0.08 * atr3:
+        elif sl_short > sp_high + 0.08 * stop_atr:
             b_sl_protected = True
             b_sl_guard = f"Clear above {sp['leverage_tag']} BSL"
             break
@@ -717,21 +726,22 @@ def generate_scalp_verdict(
         sl_short,
         tp1_b,
         tp2_b,
-        atr3,
+        stop_atr,
         tick_size,
         ob_metrics.get("significant_bid_walls"),
         ob_metrics.get("significant_ask_walls"),
     )
     sl_short = w_adj_sc_b["sl"]
     tp1_b = w_adj_sc_b["tp1"]
+    risk_b = max(sl_short - pullback_short, tick_size)
     if w_adj_sc_b["sl_wall_guarded"]:
         b_sl_protected = True
         b_sl_guard = w_adj_sc_b["wall_note"]
     elif w_adj_sc_b["tp1_front_ran"] and w_adj_sc_b["wall_note"]:
         b_sl_guard = f"{b_sl_guard} • {w_adj_sc_b['wall_note']}"
     fee_calc_b = calculate_fee_adjusted_scalp_size(1000.0, 0.5, pullback_short, sl_short, tp2_b, "MAKER", "TAKER", False, 0.0001)
-    b_in_zone = abs(price - pullback_short) <= 0.45 * atr3
-    b_dist_atr = abs(price - pullback_short) / max(atr3, 1e-12)
+    b_in_zone = abs(price - pullback_short) <= 0.45 * stop_atr
+    b_dist_atr = abs(price - pullback_short) / max(stop_atr, 1e-12)
 
     play_b = {
         "id": "SCALP_B",
@@ -740,11 +750,11 @@ def generate_scalp_verdict(
         "status": ("ENTER NOW" if b_in_zone else "ARMED LIMIT")
         if (fee_calc_b["net_rr"] >= 1.45 and not ob_metrics.get("spread_warning"))
         else f"FILTERED (Net R:R {fee_calc_b['net_rr']:.2f})",
-        "trigger": f"3m limit ask at EMA(9/21) bounce ({_rt(pullback_short)}) + negative CVD delta",
+        "trigger": f"5m limit ask at EMA(9/21) bounce ({_rt(pullback_short)}) + negative CVD delta",
         "entry_price": _rt(pullback_short),
         "entry_ladder": {
             "e1_label": "40% Zone Edge",
-            "e1_price": _rt(max(price, pullback_short - 0.14 * atr3)),
+            "e1_price": _rt(min(pullback_short, max(price, pullback_short - 0.14 * stop_atr))),
             "e2_label": "60% Core Anchor",
             "e2_price": _rt(pullback_short),
         },
