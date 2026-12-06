@@ -137,13 +137,13 @@ def analyze_scalp_timeframe(candles: List[Dict[str, Any]], timeframe: str) -> Di
     smc_candles = candles[:-1] if (len(candles) >= 12 and not bool(candles[-1].get("is_closed", True))) else candles
     sh, sl = detect_pivots(smc_candles, left=2, right=2)
     atr_now = float(atr14[-1]) if not np.isnan(atr14[-1]) else float(closes[-1]) * 0.0025
-    sr_zones = cluster_sr_zones(candles, timeframe=timeframe, atr_val=atr_now, max_zones=4)
+    sr_zones = cluster_sr_zones(smc_candles, timeframe=timeframe, atr_val=atr_now, max_zones=4)
     sweeps = detect_liquidity_sweeps(smc_candles, sh, sl, vol_sma20[: len(smc_candles)], lookback_bars=45)
     bos_events, micro_trend = detect_bos_choch(smc_candles, sh, sl)
     fvgs = detect_fvgs(smc_candles, max_zones=5)
-    order_blocks = detect_order_blocks(candles, atr_val=atr_now, bos_events=bos_events, max_blocks=4)
+    order_blocks = detect_order_blocks(smc_candles, atr_val=atr_now, bos_events=bos_events, max_blocks=4)
     volume_profile = compute_volume_profile(candles, num_bins=22, lookback_bars=100)
-    liquidity_map = analyze_liquidity_map(candles, float(closes[-1]), atr_now, timeframe=timeframe)
+    liquidity_map = analyze_liquidity_map(smc_candles, float(closes[-1]), atr_now, timeframe=timeframe)
 
     last_close = float(closes[-1])
     e9 = None if np.isnan(ema9[-1]) else float(ema9[-1])
@@ -410,11 +410,14 @@ def generate_scalp_verdict(
     atr3 = float(s3.get("atr14", price * 0.0025) or price * 0.0025)
     atr5 = float(s5.get("atr14", atr3 * 1.35) or atr3 * 1.35)
 
+    from decimal import Decimal
+
     def _rt(v: float) -> float:
         if tick_size <= 0 or price <= 0:
             return round(v, 6)
-        prec = max(0, int(round(-math.log10(tick_size)))) if tick_size < 1 else 0
-        return round(round(v / tick_size) * tick_size, prec + 1)
+        exp = Decimal(str(tick_size)).normalize().as_tuple().exponent
+        prec = max(0, -exp) if isinstance(exp, int) else 6
+        return round(round(v / tick_size) * tick_size, prec)
 
     long_pts = 25
     short_pts = 25
@@ -802,7 +805,7 @@ def generate_scalp_verdict(
         counter_score=short_pts,
         rr_ratio=float(fee_calc_a["net_rr"]),
         entry_distance_atr=a_dist_atr,
-        atr_pct=max(0.20, atr3_pct),
+        atr_pct=atr3_pct,
         rvol=rvol3,
         wf_stats=wf_a,
         trap_codes=sc_traps,
@@ -819,7 +822,7 @@ def generate_scalp_verdict(
         counter_score=long_pts,
         rr_ratio=float(fee_calc_b["net_rr"]),
         entry_distance_atr=b_dist_atr,
-        atr_pct=max(0.20, atr3_pct),
+        atr_pct=atr3_pct,
         rvol=rvol3,
         wf_stats=wf_b,
         trap_codes=sc_traps,

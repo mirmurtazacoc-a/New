@@ -237,34 +237,36 @@
         this._syncing = false;
       });
 
-      p5.chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      p5.chart.timeScale().subscribeVisibleTimeRangeChange((range) => {
         if (this._syncing || !range || (this.activeTf !== '5m' || this.splitMode)) return;
         this._syncing = true;
         try {
-          pCvd.chart.timeScale().setVisibleLogicalRange(range);
+          pCvd.chart.timeScale().setVisibleRange(range);
         } catch (_) {}
         this._syncing = false;
       });
 
-      pCvd.chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      pCvd.chart.timeScale().subscribeVisibleTimeRangeChange((range) => {
         if (this._syncing || !range) return;
         this._syncing = true;
         try {
           const target = this.activeTf === '5m' && !this.splitMode ? p5 : p3;
-          target.chart.timeScale().setVisibleLogicalRange(range);
+          target.chart.timeScale().setVisibleRange(range);
         } catch (_) {}
         this._syncing = false;
       });
 
-      // Crosshair sync across 3m, CVD, and 5m
+      // Crosshair sync across 3m, CVD, and 5m using real bar close/value (not price 0)
       p3.chart.subscribeCrosshairMove((param) => {
         if (this._syncing) return;
         this._syncing = true;
         try {
           if (param && param.time) {
-            pCvd.chart.setCrosshairPosition(0, param.time, pCvd.series);
+            const cvdBar = (this.cvdPanel?.data || []).find((b) => b.time === param.time);
+            if (cvdBar) pCvd.chart.setCrosshairPosition(cvdBar.value, param.time, pCvd.series);
             const t5 = Math.floor(param.time / 300) * 300;
-            p5.chart.setCrosshairPosition(0, t5, p5.candleSeries);
+            const c5Bar = (p5.tfData?.candles || []).find((b) => b.time === t5);
+            if (c5Bar) p5.chart.setCrosshairPosition(c5Bar.close, t5, p5.candleSeries);
           } else {
             pCvd.chart.clearCrosshairPosition();
             p5.chart.clearCrosshairPosition();
@@ -598,7 +600,11 @@
     _populatePricePanel(panel, tfPkg, precision, minMove, fitContent) {
       if (!panel || !tfPkg) return;
       panel.tfData = tfPkg;
-      panel.candleSeries.applyOptions({ priceFormat: { type: 'price', precision, minMove } });
+      const pFmt = { priceFormat: { type: 'price', precision, minMove } };
+      panel.candleSeries.applyOptions(pFmt);
+      panel.ema9Series.applyOptions(pFmt);
+      panel.ema21Series.applyOptions(pFmt);
+      panel.vwapSeries.applyOptions(pFmt);
 
       const candles = tfPkg.candles || [];
       panel.candleSeries.setData(
@@ -629,19 +635,24 @@
       if (!this.initialized) return;
       const panel = this.panels[interval];
       if (!panel || !panel.tfData) return;
-      panel.candleSeries.update({
-        time: candle.time,
-        open: candle.open,
-        high: candle.high,
-        low: candle.low,
-        close: candle.close,
-      });
-      panel.volumeSeries.update({
-        time: candle.time,
-        value: candle.volume,
-        color: candle.close >= candle.open ? 'rgba(14, 203, 129, 0.35)' : 'rgba(246, 70, 93, 0.35)',
-      });
-      const arr = panel.tfData.candles;
+      const arr = panel.tfData.candles || [];
+      if (arr.length && candle.time < arr[arr.length - 1].time) return;
+      try {
+        panel.candleSeries.update({
+          time: candle.time,
+          open: candle.open,
+          high: candle.high,
+          low: candle.low,
+          close: candle.close,
+        });
+        panel.volumeSeries.update({
+          time: candle.time,
+          value: candle.volume,
+          color: candle.close >= candle.open ? 'rgba(14, 203, 129, 0.35)' : 'rgba(246, 70, 93, 0.35)',
+        });
+      } catch (_) {
+        return;
+      }
       if (arr.length && arr[arr.length - 1].time === candle.time) {
         arr[arr.length - 1] = candle;
       } else {
@@ -693,9 +704,18 @@
       }
 
       if (micro.current_bar_time && this.cvdPanel?.series && micro.cvd_live !== undefined) {
-        try {
-          this.cvdPanel.series.update({ time: micro.current_bar_time, value: micro.cvd_live });
-        } catch (_) {}
+        const cvdArr = this.cvdPanel.data || [];
+        const lastCvdT = cvdArr.length ? cvdArr[cvdArr.length - 1].time : 0;
+        if (micro.current_bar_time >= lastCvdT) {
+          try {
+            this.cvdPanel.series.update({ time: micro.current_bar_time, value: micro.cvd_live });
+            if (cvdArr.length && lastCvdT === micro.current_bar_time) {
+              cvdArr[cvdArr.length - 1].value = micro.cvd_live;
+            } else {
+              cvdArr.push({ time: micro.current_bar_time, value: micro.cvd_live });
+            }
+          } catch (_) {}
+        }
       }
 
       const pill = document.getElementById('sc-stream-pill');
@@ -748,11 +768,13 @@
         const wfPart = wf.sample_trades > 0 ? ` • BT ${wf.wins}W-${wf.losses}L` : '';
         probEl.textContent = `Grade ${pr.grade} • ${pr.win_prob_pct}% Win • E[R] ${pr.expected_r >= 0 ? '+' : ''}${pr.expected_r}R${wfPart}`;
       }
+      const prec = this.snapshot?.meta?.pricePrecision ?? 4;
+      const fmtP = (val) => (Number.isFinite(Number(val)) ? Number(val).toFixed(prec) : '—');
       document.getElementById('sc-play-trigger').textContent = play.trigger;
-      document.getElementById('sc-play-entry').textContent = play.entry_price;
-      document.getElementById('sc-play-sl').textContent = play.stop_loss;
-      document.getElementById('sc-play-tp1').textContent = play.tp1;
-      document.getElementById('sc-play-tp2').textContent = play.tp2;
+      document.getElementById('sc-play-entry').textContent = fmtP(play.entry_price);
+      document.getElementById('sc-play-sl').textContent = fmtP(play.stop_loss);
+      document.getElementById('sc-play-tp1').textContent = fmtP(play.tp1);
+      document.getElementById('sc-play-tp2').textContent = fmtP(play.tp2);
       document.getElementById('sc-play-grr').textContent = `1:${play.gross_rr}`;
       document.getElementById('sc-play-nrr').textContent = `1:${play.net_rr}`;
 
@@ -767,11 +789,13 @@
       const scMgmtEl = document.getElementById('sc-mgmt-plan');
 
       if (scShortEl) {
-        scShortEl.textContent = sLiq ? `${sLiq.price} (+${Number(sLiq.distance_pct).toFixed(2)}% • ${sLiq.heat}🔥)` : 'Open ↑';
+        const sDist = Number(sLiq?.distance_pct || 0);
+        scShortEl.textContent = sLiq ? `${fmtP(sLiq.price)} (${sDist >= 0 ? '+' : ''}${sDist.toFixed(2)}% • ${sLiq.heat}🔥)` : 'Open ↑';
         scShortEl.title = sLiq ? sLiq.label : '';
       }
       if (scLongEl) {
-        scLongEl.textContent = lLiq ? `${lLiq.price} (${Number(lLiq.distance_pct).toFixed(2)}% • ${lLiq.heat}🔥)` : 'Clear ↓';
+        const lDist = Number(lLiq?.distance_pct || 0);
+        scLongEl.textContent = lLiq ? `${fmtP(lLiq.price)} (${lDist >= 0 ? '+' : ''}${lDist.toFixed(2)}% • ${lLiq.heat}🔥)` : 'Clear ↓';
         scLongEl.title = lLiq ? lLiq.label : '';
       }
       if (scDrawEl) {
@@ -862,6 +886,11 @@
       document.getElementById('sc-res-netrr').textContent = netRrText;
     }
 
+    setPinnedSignal(sig) {
+      this.pinnedSignal = sig || null;
+      this._refreshMarkersAndPlayLines();
+    }
+
     _refreshMarkersAndPlayLines() {
       if (!this.snapshot) return;
       for (const panel of Object.values(this.panels)) {
@@ -887,14 +916,28 @@
         panel.priceLines = [];
 
         if (this.toggles.plays && this.snapshot.verdict) {
-          const play = this.selectedPlay === 'A' ? this.snapshot.verdict.play_a : this.snapshot.verdict.play_b;
+          const pinned = this.pinnedSignal && this.pinnedSignal.symbol === this.snapshot.symbol ? this.pinnedSignal : null;
+          const play = pinned || (this.selectedPlay === 'A' ? this.snapshot.verdict.play_a : this.snapshot.verdict.play_b);
           if (play) {
-            const defs = [
-              { price: play.entry_price, color: '#00d2ff', title: `SCALP ${this.selectedPlay} IN`, style: LightweightCharts.LineStyle.Solid },
-              { price: play.stop_loss, color: '#f6465d', title: `TIGHT SL`, style: LightweightCharts.LineStyle.Dashed },
-              { price: play.tp1, color: '#0ecb81', title: `TP1`, style: LightweightCharts.LineStyle.Dotted },
-              { price: play.tp2, color: '#00e676', title: `TP2`, style: LightweightCharts.LineStyle.Dashed },
-            ];
+            const e1Px = Number(play.entry_ladder?.e1_price || 0);
+            const e2Px = Number(play.entry_price || 0);
+            const slPx = Number(play.active_stop_loss || play.stop_loss || 0);
+            const slLbl =
+              pinned && play.ratchet_stage === 'LOCKED_TP1'
+                ? '🔒 RATCHET SL'
+                : pinned && play.lifecycle === 'TP1_LOCKED'
+                ? '🔒 BE SL'
+                : 'TIGHT SL';
+            const defs = [];
+            if (e1Px > 0 && Math.abs(e1Px - e2Px) > 1e-12) {
+              defs.push({ price: e1Px, color: '#38bdf8', title: 'E1 (40%)', style: LightweightCharts.LineStyle.Dotted });
+            }
+            defs.push(
+              { price: e2Px, color: '#00d2ff', title: e1Px > 0 && Math.abs(e1Px - e2Px) > 1e-12 ? 'E2 (60%)' : `SCALP ${this.selectedPlay} IN`, style: LightweightCharts.LineStyle.Solid },
+              { price: slPx, color: '#f6465d', title: slLbl, style: LightweightCharts.LineStyle.Dashed },
+              { price: Number(play.tp1 || 0), color: '#0ecb81', title: 'TP1', style: LightweightCharts.LineStyle.Dotted },
+              { price: Number(play.tp2 || 0), color: '#00e676', title: 'TP2', style: LightweightCharts.LineStyle.Dashed }
+            );
             for (const l of defs) {
               if (l.price > 0) {
                 panel.priceLines.push(
@@ -932,8 +975,10 @@
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, width, height);
 
-      const plotW = Math.max(0, width - 64);
-      const plotH = Math.max(0, height - 24);
+      const axisRightW = Math.max(64, Number(panel.chart.priceScale('right')?.width?.() || 64));
+      const axisBotH = Math.max(24, Number(panel.chart.timeScale()?.height?.() || 24));
+      const plotW = Math.max(0, width - axisRightW);
+      const plotH = Math.max(0, height - axisBotH);
       ctx.beginPath();
       ctx.rect(0, 0, plotW, plotH);
       ctx.clip();

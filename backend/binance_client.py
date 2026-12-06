@@ -97,12 +97,17 @@ class BinanceFuturesClient:
         self._sem = asyncio.Semaphore(config.MAX_CONCURRENT_REST)
         self.used_weight_1m: int = 0
         self.last_weight_ts: float = 0.0
+        self._rate_limit_until: float = 0.0
+        self._spot_rate_limit_until: float = 0.0
+        self._futures_data_ts: List[float] = []
 
         # Cached metadata
         self.symbols_meta: Dict[str, Dict[str, Any]] = {}
         self._exchange_info_ts: float = 0.0
         self.funding_intervals: Dict[str, int] = {}
         self._funding_info_ts: float = 0.0
+        self._spot_symbols: Optional[set] = None
+        self._spot_symbols_ts: float = 0.0
 
         # Silent 4H / 1D & derivatives short-lived caches
         self._macro_cache: Dict[str, Tuple[float, List[Dict[str, Any]], List[Dict[str, Any]]]] = {}
@@ -122,7 +127,10 @@ class BinanceFuturesClient:
             await self._session.close()
 
     def is_weight_high(self) -> bool:
-        if time.time() - self.last_weight_ts > 60:
+        now = time.time()
+        if now < self._rate_limit_until:
+            return True
+        if now - self.last_weight_ts > 60:
             return False
         return self.used_weight_1m >= config.MAX_WEIGHT_PER_MIN
 
@@ -132,6 +140,17 @@ class BinanceFuturesClient:
         params: Optional[Dict[str, Any]] = None,
         allow_when_heavy: bool = False,
     ) -> Any:
+        now = time.time()
+        if now < self._rate_limit_until:
+            rem = self._rate_limit_until - now
+            raise aiohttp.ClientError(f"Binance REST circuit breaker active ({rem:.1f}s remaining) on {path}")
+
+        if path.startswith("/futures/data/"):
+            cutoff = now - 300.0
+            self._futures_data_ts = [t for t in self._futures_data_ts if t >= cutoff]
+            if len(self._futures_data_ts) >= 420 and not allow_when_heavy:
+                raise aiohttp.ClientError(f"Throttled /futures/data quota ({len(self._futures_data_ts)}/5m) on {path}")
+
         if not allow_when_heavy and self.is_weight_high():
             logger.warning("Throttling non-critical REST call %s (used weight=%d)", path, self.used_weight_1m)
             await asyncio.sleep(1.5)
@@ -141,23 +160,38 @@ class BinanceFuturesClient:
 
         async with self._sem:
             for attempt in range(3):
+                now_loop = time.time()
+                if now_loop < self._rate_limit_until:
+                    rem = self._rate_limit_until - now_loop
+                    raise aiohttp.ClientError(f"Binance REST circuit breaker active ({rem:.1f}s remaining) on {path}")
                 try:
+                    if path.startswith("/futures/data/"):
+                        self._futures_data_ts.append(now_loop)
                     async with session.get(url, params=params) as resp:
                         weight_hdr = resp.headers.get("X-MBX-USED-WEIGHT-1M")
                         if weight_hdr and weight_hdr.isdigit():
                             self.used_weight_1m = int(weight_hdr)
                             self.last_weight_ts = time.time()
 
-                        if resp.status in (429, 418):
-                            retry_after = float(resp.headers.get("Retry-After", "2"))
-                            logger.warning("Binance HTTP %d on %s; backing off %.1fs", resp.status, path, retry_after)
-                            await asyncio.sleep(min(retry_after, 10.0))
+                        if resp.status == 418:
+                            retry_after = float(resp.headers.get("Retry-After", "120"))
+                            self._rate_limit_until = max(self._rate_limit_until, time.time() + max(retry_after, 60.0) + 2.0)
+                            logger.warning("Binance HTTP 418 IP ban on %s; global circuit breaker set for %.1fs", path, retry_after)
+                            raise aiohttp.ClientError(f"Binance HTTP 418 IP ban on {path} (cooldown {retry_after:.0f}s)")
+
+                        if resp.status == 429:
+                            retry_after = float(resp.headers.get("Retry-After", "5"))
+                            self._rate_limit_until = max(self._rate_limit_until, time.time() + max(retry_after, 2.0) + 1.0)
+                            logger.warning("Binance HTTP 429 on %s; global backoff %.1fs", path, retry_after)
+                            if retry_after > 15.0 or attempt == 2:
+                                raise aiohttp.ClientError(f"Binance HTTP 429 on {path} (backoff {retry_after:.0f}s)")
+                            await asyncio.sleep(retry_after + 0.5)
                             continue
 
                         resp.raise_for_status()
                         return await resp.json()
                 except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                    if attempt == 2:
+                    if time.time() < self._rate_limit_until or attempt == 2:
                         raise
                     await asyncio.sleep(0.6 * (attempt + 1))
                     logger.debug("Retrying %s after %s", path, exc)
@@ -437,8 +471,12 @@ class BinanceFuturesClient:
                 p24_v, p24_c = pairs_1d[-2]
                 oi_delta_24h_pct = ((cur_c - p24_c) / p24_c) * 100.0
                 oi_delta_24h_usd = (cur_c - p24_c) * implied_px if implied_px > 0 else (cur_val - p24_v)
-            if len(pairs_1d) >= 7 and cur_c > 0:
-                p7_v, p7_c = pairs_1d[-7]
+            if len(pairs_1d) >= 8 and cur_c > 0:
+                p7_v, p7_c = pairs_1d[-8]
+                oi_delta_7d_pct = ((cur_c - p7_c) / p7_c) * 100.0
+                oi_delta_7d_usd = (cur_c - p7_c) * implied_px if implied_px > 0 else (cur_val - p7_v)
+            elif len(pairs_1d) == 7 and cur_c > 0:
+                p7_v, p7_c = pairs_1d[0]
                 oi_delta_7d_pct = ((cur_c - p7_c) / p7_c) * 100.0
                 oi_delta_7d_usd = (cur_c - p7_c) * implied_px if implied_px > 0 else (cur_val - p7_v)
             if len(pairs_1d) >= 3 and cur_c > 0:
@@ -468,19 +506,26 @@ class BinanceFuturesClient:
             if (b_1h + s_1h) > 0:
                 perp_buy_pct_1h = (b_1h / (b_1h + s_1h)) * 100.0
 
-        # Lightweight cached Whale vs Crowd L/S & Spot 1H CVD Flow (active in ALL background scans!)
-        ls_info, spot_flow = await asyncio.gather(
-            self._get_cached_ls_ratios(sym),
-            self._fetch_spot_1h_flow_safe(sym),
-        )
+        # Lightweight cached Whale vs Crowd L/S & Spot 1H CVD Flow (skip duplicate L/S fetch when include_deep_capital=True!)
+        if include_deep_capital:
+            ls_info = {"has_ls_data": False, "whale_long_pct": 50.0, "whale_short_pct": 50.0, "whale_ls_ratio": 1.0, "crowd_long_pct": 50.0, "crowd_short_pct": 50.0, "crowd_ls_ratio": 1.0}
+            spot_flow = await self._fetch_spot_1h_flow_safe(sym)
+        else:
+            ls_info, spot_flow = await asyncio.gather(
+                self._get_cached_ls_ratios(sym),
+                self._fetch_spot_1h_flow_safe(sym),
+            )
+        has_ls_data = bool(ls_info.get("has_ls_data", False))
         whale_l_pct = float(ls_info.get("whale_long_pct", 50.0))
         whale_s_pct = float(ls_info.get("whale_short_pct", 50.0))
         whale_ratio = float(ls_info.get("whale_ls_ratio", 1.0))
         crowd_l_pct = float(ls_info.get("crowd_long_pct", 50.0))
         crowd_s_pct = float(ls_info.get("crowd_short_pct", 50.0))
         crowd_ratio = float(ls_info.get("crowd_ls_ratio", 1.0))
-        whale_vs_crowd_edge = round(whale_l_pct - crowd_l_pct, 1)
-        if whale_vs_crowd_edge >= 6.0:
+        whale_vs_crowd_edge = round(whale_l_pct - crowd_l_pct, 1) if has_ls_data else 0.0
+        if not has_ls_data:
+            smart_money_bias = "BALANCED"
+        elif whale_vs_crowd_edge >= 6.0:
             smart_money_bias = "WHALES_LONG_VS_CROWD"
         elif whale_vs_crowd_edge <= -6.0:
             smart_money_bias = "WHALES_SHORT_VS_CROWD"
@@ -547,19 +592,30 @@ class BinanceFuturesClient:
         }
 
         if include_deep_capital and len(results) >= 9:
-            # Top Trader (Whale) Position Ratio (refresh directly if deep request returned fresh rows)
-            if isinstance(results[5], list) and results[5]:
+            w_ok = isinstance(results[5], list) and bool(results[5])
+            c_ok = isinstance(results[6], list) and bool(results[6])
+            if w_ok and c_ok:
                 w_last = results[5][-1]
                 whale_l_pct = float(w_last.get("longAccount", 0.5) or 0.5) * 100.0
                 whale_s_pct = float(w_last.get("shortAccount", 0.5) or 0.5) * 100.0
                 whale_ratio = float(w_last.get("longShortRatio", 1.0) or 1.0)
-
-            # Global Retail Account Ratio
-            if isinstance(results[6], list) and results[6]:
                 c_last = results[6][-1]
                 crowd_l_pct = float(c_last.get("longAccount", 0.5) or 0.5) * 100.0
                 crowd_s_pct = float(c_last.get("shortAccount", 0.5) or 0.5) * 100.0
                 crowd_ratio = float(c_last.get("longShortRatio", 1.0) or 1.0)
+                has_ls_data = True
+                self._ls_ratio_cache[sym] = (
+                    now,
+                    {
+                        "has_ls_data": True,
+                        "whale_long_pct": whale_l_pct,
+                        "whale_short_pct": whale_s_pct,
+                        "whale_ls_ratio": whale_ratio,
+                        "crowd_long_pct": crowd_l_pct,
+                        "crowd_short_pct": crowd_s_pct,
+                        "crowd_ls_ratio": crowd_ratio,
+                    },
+                )
 
             # Top-20 Live Order Book Depth & Biggest Whale Walls
             bid_depth_20_usd = 0.0
@@ -584,8 +640,10 @@ class BinanceFuturesClient:
             book_bid_pct = (bid_depth_20_usd / tot_book * 100.0) if tot_book > 0 else 50.0
 
             spot_info = results[8] if isinstance(results[8], dict) else {"has_spot": False, "spot_volume_24h_usd": 0.0}
-            whale_vs_crowd_edge = round(whale_l_pct - crowd_l_pct, 1)
-            if whale_vs_crowd_edge >= 6.0:
+            whale_vs_crowd_edge = round(whale_l_pct - crowd_l_pct, 1) if has_ls_data else 0.0
+            if not has_ls_data:
+                smart_money_bias = "BALANCED"
+            elif whale_vs_crowd_edge >= 6.0:
                 smart_money_bias = "WHALES_LONG_VS_CROWD"
             elif whale_vs_crowd_edge <= -6.0:
                 smart_money_bias = "WHALES_SHORT_VS_CROWD"
@@ -619,14 +677,15 @@ class BinanceFuturesClient:
         self._deriv_cache[sym] = (now, snapshot)
         return snapshot
 
-    async def _get_cached_ls_ratios(self, symbol: str) -> Dict[str, float]:
-        """Fetch Top-Trader (Whale) vs Global Retail Account L/S ratios (5m TTL matching 15m exchange cadence)."""
+    async def _get_cached_ls_ratios(self, symbol: str) -> Dict[str, Any]:
+        """Fetch Top-Trader (Whale) vs Global Retail Account L/S ratios (only caches when BOTH endpoints succeed)."""
         sym = symbol.upper()
         now = time.time()
         hit = self._ls_ratio_cache.get(sym)
         if hit and (now - hit[0]) < 300.0:
             return hit[1]
-        out = {
+        out: Dict[str, Any] = {
+            "has_ls_data": False,
             "whale_long_pct": 50.0,
             "whale_short_pct": 50.0,
             "whale_ls_ratio": 1.0,
@@ -642,44 +701,90 @@ class BinanceFuturesClient:
                 self._get("/futures/data/globalLongShortAccountRatio", params={"symbol": sym, "period": "15m", "limit": 2}),
                 return_exceptions=True,
             )
-            if isinstance(w_res, list) and w_res:
+            if isinstance(w_res, list) and w_res and isinstance(c_res, list) and c_res:
                 wl = w_res[-1]
+                cl = c_res[-1]
+                out["has_ls_data"] = True
                 out["whale_long_pct"] = float(wl.get("longAccount", 0.5) or 0.5) * 100.0
                 out["whale_short_pct"] = float(wl.get("shortAccount", 0.5) or 0.5) * 100.0
                 out["whale_ls_ratio"] = float(wl.get("longShortRatio", 1.0) or 1.0)
-            if isinstance(c_res, list) and c_res:
-                cl = c_res[-1]
                 out["crowd_long_pct"] = float(cl.get("longAccount", 0.5) or 0.5) * 100.0
                 out["crowd_short_pct"] = float(cl.get("shortAccount", 0.5) or 0.5) * 100.0
                 out["crowd_ls_ratio"] = float(cl.get("longShortRatio", 1.0) or 1.0)
-            self._ls_ratio_cache[sym] = (now, out)
+                self._ls_ratio_cache[sym] = (now, out)
         except Exception:
             pass
         return out
 
+    async def _resolve_spot_symbol(self, futures_symbol: str) -> Optional[str]:
+        """Resolve Futures symbol (including 1000PEPEUSDT -> PEPEUSDT) against cached Binance Spot exchangeInfo."""
+        sym = futures_symbol.upper()
+        now = time.time()
+        if self._spot_symbols is None or (now - self._spot_symbols_ts) > 21600.0:
+            if now >= self._spot_rate_limit_until:
+                try:
+                    session = await self.ensure_session()
+                    async with self._sem:
+                        async with session.get(
+                            "https://api.binance.com/api/v3/exchangeInfo?permissions=SPOT",
+                            timeout=aiohttp.ClientTimeout(total=8.0),
+                        ) as resp:
+                            if resp.status == 200:
+                                data = await resp.json()
+                                self._spot_symbols = {
+                                    str(s.get("symbol", "")).upper()
+                                    for s in data.get("symbols", [])
+                                    if s.get("status") == "TRADING"
+                                }
+                                self._spot_symbols_ts = now
+                except Exception:
+                    pass
+        if self._spot_symbols:
+            if sym in self._spot_symbols:
+                return sym
+            if sym.startswith("1000") and sym[4:] in self._spot_symbols:
+                return sym[4:]
+            return None
+        return sym[4:] if (sym.startswith("1000") and sym not in ("1000SATSUSDT",)) else sym
+
     async def _fetch_spot_1h_flow_safe(self, symbol: str) -> Dict[str, Any]:
-        """Fetch Binance Spot 1H Taker Buy/Sell CVD % (separate Spot rate-limit bucket, 75s cache)."""
+        """Fetch Binance Spot 1H Taker Buy/Sell CVD % on 4 CLOSED 15m bars (aligned with Perp takerlongshortRatio)."""
         sym = symbol.upper()
         now = time.time()
         hit = self._spot_flow_cache.get(sym)
         if hit and (now - hit[0]) < 75.0:
             return hit[1]
+        if now < self._spot_rate_limit_until:
+            return {"has_spot_flow": False, "spot_buy_pct_1h": 50.0}
+        spot_sym = await self._resolve_spot_symbol(sym)
+        if not spot_sym:
+            res_none = {"has_spot_flow": False, "spot_buy_pct_1h": 50.0}
+            self._spot_flow_cache[sym] = (now, res_none)
+            return res_none
         try:
             session = await self.ensure_session()
-            url = f"https://api.binance.com/api/v3/klines?symbol={sym}&interval=15m&limit=4"
+            url = f"https://api.binance.com/api/v3/klines?symbol={spot_sym}&interval=15m&limit=5"
             async with self._sem:
                 async with session.get(url, timeout=aiohttp.ClientTimeout(total=3.5)) as resp:
-                    if resp.status != 200:
+                    if resp.status in (429, 418):
+                        ra = float(resp.headers.get("Retry-After", "30"))
+                        self._spot_rate_limit_until = max(self._spot_rate_limit_until, time.time() + max(ra, 10.0))
+                        return {"has_spot_flow": False, "spot_buy_pct_1h": 50.0}
+                    if resp.status == 400:
                         res_none = {"has_spot_flow": False, "spot_buy_pct_1h": 50.0}
                         self._spot_flow_cache[sym] = (now, res_none)
                         return res_none
+                    if resp.status != 200:
+                        return {"has_spot_flow": False, "spot_buy_pct_1h": 50.0}
                     rows = await resp.json()
                     if not isinstance(rows, list) or not rows:
-                        res_none = {"has_spot_flow": False, "spot_buy_pct_1h": 50.0}
-                        self._spot_flow_cache[sym] = (now, res_none)
-                        return res_none
-                    tot_q = sum(float(r[7] or 0.0) for r in rows if len(r) > 10)
-                    tb_q = sum(float(r[10] or 0.0) for r in rows if len(r) > 10)
+                        return {"has_spot_flow": False, "spot_buy_pct_1h": 50.0}
+                    now_ms = int(time.time() * 1000)
+                    closed_rows = [r for r in rows if len(r) > 10 and now_ms > int(r[6])][-4:]
+                    if not closed_rows:
+                        closed_rows = [r for r in rows if len(r) > 10][-4:]
+                    tot_q = sum(float(r[7] or 0.0) for r in closed_rows)
+                    tb_q = sum(float(r[10] or 0.0) for r in closed_rows)
                     buy_pct = (tb_q / tot_q * 100.0) if tot_q > 0 else 50.0
                     res_ok = {"has_spot_flow": tot_q > 0, "spot_buy_pct_1h": round(buy_pct, 1)}
                     self._spot_flow_cache[sym] = (now, res_ok)
@@ -689,9 +794,14 @@ class BinanceFuturesClient:
 
     async def _fetch_spot_24h_safe(self, symbol: str) -> Dict[str, Any]:
         """Fetch live Spot 24h capital volume for the same base asset if listed on Binance Spot."""
+        if time.time() < self._spot_rate_limit_until:
+            return {"has_spot": False, "spot_volume_24h_usd": 0.0}
+        spot_sym = await self._resolve_spot_symbol(symbol)
+        if not spot_sym:
+            return {"has_spot": False, "spot_volume_24h_usd": 0.0}
         try:
             session = await self.ensure_session()
-            url = f"https://api.binance.com/api/v3/ticker/24hr?symbol={symbol.upper()}"
+            url = f"https://api.binance.com/api/v3/ticker/24hr?symbol={spot_sym}"
             async with self._sem:
                 async with session.get(url, timeout=aiohttp.ClientTimeout(total=4)) as resp:
                     if resp.status != 200:
@@ -706,41 +816,57 @@ class BinanceFuturesClient:
         except Exception:
             return {"has_spot": False, "spot_volume_24h_usd": 0.0}
 
-    async def get_orderbook_snapshot(self, symbol: str, limit: int = 20) -> Dict[str, Any]:
-        """Fetch Top-20 depth + bookTicker (same 2 API weight as limit=10) + resting Whale Bid/Ask Walls."""
+    async def get_orderbook_snapshot(self, symbol: str, limit: int = 50) -> Dict[str, Any]:
+        """Fetch Top-50 depth (same 2 API weight as limit=10/20) + 5bps-bucketed resting Whale Bid/Ask Walls."""
         sym = symbol.upper()
-        eff_lim = max(10, min(50, int(limit)))
-        bt_task = self._get("/fapi/v1/ticker/bookTicker", params={"symbol": sym}, allow_when_heavy=True)
-        dp_task = self._get("/fapi/v1/depth", params={"symbol": sym, "limit": eff_lim}, allow_when_heavy=True)
-        bt, dp = await asyncio.gather(bt_task, dp_task, return_exceptions=True)
+        req_lim = int(limit)
+        eff_lim = max(5, min(50, req_lim))
+        dp = await self._get("/fapi/v1/depth", params={"symbol": sym, "limit": eff_lim}, allow_when_heavy=True)
 
-        best_bid = float(bt.get("bidPrice", 0.0) or 0.0) if isinstance(bt, dict) else 0.0
-        best_ask = float(bt.get("askPrice", 0.0) or 0.0) if isinstance(bt, dict) else 0.0
         bids_all: List[Tuple[float, float]] = []
         asks_all: List[Tuple[float, float]] = []
         if isinstance(dp, dict):
             bids_all = [(float(p), float(q)) for p, q in dp.get("bids", [])[:eff_lim]]
             asks_all = [(float(p), float(q)) for p, q in dp.get("asks", [])[:eff_lim]]
 
-        bid_notionals = [(p, p * q) for p, q in bids_all if p > 0 and q > 0]
-        ask_notionals = [(p, p * q) for p, q in asks_all if p > 0 and q > 0]
+        best_bid = bids_all[0][0] if bids_all else 0.0
+        best_ask = asks_all[0][0] if asks_all else 0.0
+        mid_px = (best_bid + best_ask) / 2.0 if (best_bid > 0 and best_ask > 0) else (best_bid or best_ask)
+        bin_step = max(mid_px * 0.0005, 1e-12) if mid_px > 0 else 1.0  # 5 bps bins
+
+        def _bucket_levels(levels: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+            buckets: Dict[int, Tuple[float, float]] = {}
+            for p, q in levels:
+                if p <= 0 or q <= 0:
+                    continue
+                u = p * q
+                b_idx = int(round(p / bin_step))
+                prev_pw, prev_u = buckets.get(b_idx, (0.0, 0.0))
+                buckets[b_idx] = (prev_pw + p * u, prev_u + u)
+            return [(pw / u, u) for pw, u in buckets.values() if u > 0]
+
+        bid_notionals = _bucket_levels(bids_all)
+        ask_notionals = _bucket_levels(asks_all)
         all_u = sorted([u for _, u in (bid_notionals + ask_notionals)])
         med_u = all_u[len(all_u) // 2] if all_u else 0.0
-        wall_thr = max(15_000.0, med_u * 2.8)
-        sig_bid_walls = [{"price": p, "usd": round(u, 2)} for p, u in bid_notionals if u >= wall_thr]
-        sig_ask_walls = [{"price": p, "usd": round(u, 2)} for p, u in ask_notionals if u >= wall_thr]
+        wall_thr = max(50_000.0, med_u * 2.8)
+        sig_bid_walls = [{"price": round(p, 8), "usd": round(u, 2)} for p, u in bid_notionals if u >= wall_thr]
+        sig_ask_walls = [{"price": round(p, 8), "usd": round(u, 2)} for p, u in ask_notionals if u >= wall_thr]
+        max_bid_pair = max(bid_notionals, key=lambda x: x[1]) if bid_notionals else None
+        max_ask_pair = max(ask_notionals, key=lambda x: x[1]) if ask_notionals else None
         max_bid_wall = max(sig_bid_walls, key=lambda x: x["usd"]) if sig_bid_walls else (
-            {"price": bid_notionals[0][0], "usd": round(bid_notionals[0][1], 2)} if bid_notionals else None
+            {"price": round(max_bid_pair[0], 8), "usd": round(max_bid_pair[1], 2)} if max_bid_pair else None
         )
         max_ask_wall = max(sig_ask_walls, key=lambda x: x["usd"]) if sig_ask_walls else (
-            {"price": ask_notionals[0][0], "usd": round(ask_notionals[0][1], 2)} if ask_notionals else None
+            {"price": round(max_ask_pair[0], 8), "usd": round(max_ask_pair[1], 2)} if max_ask_pair else None
         )
+        obi_slice = min(req_lim, 10)
 
         return {
             "best_bid": best_bid,
             "best_ask": best_ask,
-            "bids": bids_all[:10],
-            "asks": asks_all[:10],
+            "bids": bids_all[:obi_slice],
+            "asks": asks_all[:obi_slice],
             "bids_full": bids_all,
             "asks_full": asks_all,
             "median_level_usd": round(med_u, 2),

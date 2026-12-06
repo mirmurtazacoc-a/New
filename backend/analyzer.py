@@ -322,7 +322,8 @@ def detect_rsi_divergence(
 
     if len(swing_lows) >= 2:
         p1, p2 = swing_lows[-2], swing_lows[-1]
-        if int(p2["index"]) >= min_idx:
+        span_l = int(p2["index"]) - int(p1["index"])
+        if int(p2["index"]) >= min_idx and 3 <= span_l <= 45:
             r1, r2 = rsi_arr[p1["index"]], rsi_arr[p2["index"]]
             if not np.isnan(r1) and not np.isnan(r2):
                 if p2["price"] < p1["price"] and r2 > r1 + 1.5 and r1 < 42:
@@ -339,7 +340,8 @@ def detect_rsi_divergence(
                     )
     if len(swing_highs) >= 2:
         p1, p2 = swing_highs[-2], swing_highs[-1]
-        if int(p2["index"]) >= min_idx:
+        span_h = int(p2["index"]) - int(p1["index"])
+        if int(p2["index"]) >= min_idx and 3 <= span_h <= 45:
             r1, r2 = rsi_arr[p1["index"]], rsi_arr[p2["index"]]
             if not np.isnan(r1) and not np.isnan(r2):
                 if p2["price"] > p1["price"] and r2 < r1 - 1.5 and r1 > 58:
@@ -1334,16 +1336,17 @@ def analyze_liquidity_map(
     major_short = max(near_horizon_short, key=lambda p: p["heat"]) if near_horizon_short else None
     major_long = max(near_horizon_long, key=lambda p: p["heat"]) if near_horizon_long else None
 
-    # 4. Compute Directional Liquidity Gravity / Magnet Pull
-    up_pull = 0.0
-    for p in short_top[:3]:
-        d_atr = max(0.25, abs(p["price"] - current_price) / max(atr, 1e-12))
-        up_pull += float(p["heat"]) / (1.0 + 0.55 * d_atr)
-
-    down_pull = 0.0
-    for p in long_top[:3]:
-        d_atr = max(0.25, abs(current_price - p["price"]) / max(atr, 1e-12))
-        down_pull += float(p["heat"]) / (1.0 + 0.55 * d_atr)
+    # 4. Compute Directional Liquidity Gravity / Magnet Pull (count-normalized so clean breakouts aren't penalized!)
+    up_terms = [
+        float(p["heat"]) / (1.0 + 0.55 * max(0.25, abs(p["price"] - current_price) / max(atr, 1e-12)))
+        for p in short_top[:3]
+    ]
+    down_terms = [
+        float(p["heat"]) / (1.0 + 0.55 * max(0.25, abs(current_price - p["price"]) / max(atr, 1e-12)))
+        for p in long_top[:3]
+    ]
+    up_pull = (0.65 * max(up_terms) + 0.35 * (sum(up_terms) / len(up_terms))) * 2.0 if up_terms else 0.0
+    down_pull = (0.65 * max(down_terms) + 0.35 * (sum(down_terms) / len(down_terms))) * 2.0 if down_terms else 0.0
 
     # Check if one side was just swept in the last 10 bars (classic Whale Sweep -> Opposite Magnet Fuel)
     vol_sma20 = compute_sma(vols, 20)
@@ -1438,11 +1441,11 @@ def analyze_timeframe(
         ma25 = compute_sma(closes, 25)
         ma99 = compute_sma(closes, 99)
         vwap = compute_session_vwap(candles)
-        sr_zones = cluster_sr_zones(candles, timeframe=timeframe, atr_val=atr_now, max_zones=5)
-        order_blocks = detect_order_blocks(candles, atr_val=atr_now, bos_events=bos_events, max_blocks=5)
+        sr_zones = cluster_sr_zones(smc_candles, timeframe=timeframe, atr_val=atr_now, max_zones=5)
+        order_blocks = detect_order_blocks(smc_candles, atr_val=atr_now, bos_events=bos_events, max_blocks=5)
         volume_profile = compute_volume_profile(candles, num_bins=24, lookback_bars=96)
-        rsi_div = detect_rsi_divergence(candles, rsi14, sh, sl)
-        liquidity_map = analyze_liquidity_map(candles, float(closes[-1]), atr_now, timeframe=timeframe)
+        rsi_div = detect_rsi_divergence(smc_candles, rsi14[: len(smc_candles)], sh, sl)
+        liquidity_map = analyze_liquidity_map(smc_candles, float(closes[-1]), atr_now, timeframe=timeframe)
 
     last_close = float(closes[-1])
     prev_close = float(closes[-2]) if len(closes) >= 2 else last_close
@@ -2347,7 +2350,7 @@ def analyze_silent_macro(
         bret = np.diff(ba) / np.maximum(ba[:-1], 1e-12)
         if np.std(cret) > 1e-9 and np.std(bret) > 1e-9:
             btc_corr = float(np.corrcoef(cret, bret)[0, 1])
-            beta = float(np.cov(cret, bret)[0, 1] / max(float(np.var(bret)), 1e-12))
+            beta = float(np.cov(cret, bret, ddof=0)[0, 1] / max(float(np.var(bret)), 1e-12))
             beta_clamped = max(0.2, min(2.5, beta))
             # 6H beta-adjusted idiosyncratic alpha vs BTC
             k_win = min(6, len(ca) - 1)
@@ -2783,27 +2786,35 @@ def generate_master_verdict(
 
     # 4b) Institutional Whale Short / Long Liquidity Map & Magnet Draw (up to 12 pts)
     oi_delta_1h = float(deriv.get("oi_delta_1h_pct", 0.0) or 0.0)
+    s_liq_15m = float((squeeze_intel or {}).get("short_liq_15m_usd", deriv.get("short_liq_15m_usd", 0.0)) or 0.0)
+    l_liq_15m = float((squeeze_intel or {}).get("long_liq_15m_usd", deriv.get("long_liq_15m_usd", 0.0)) or 0.0)
     candles_15m_raw = tf_15m.get("candles", [])
     candles_1h_raw = tf_1h.get("candles", [])
+    smc_15m_raw = candles_15m_raw[:-1] if (len(candles_15m_raw) >= 12 and not bool(candles_15m_raw[-1].get("is_closed", True))) else candles_15m_raw
+    smc_1h_raw = candles_1h_raw[:-1] if (len(candles_1h_raw) >= 12 and not bool(candles_1h_raw[-1].get("is_closed", True))) else candles_1h_raw
     liq_15m = analyze_liquidity_map(
-        candles_15m_raw,
+        smc_15m_raw,
         current_price=price,
         atr_val=atr15,
         timeframe="15m",
         funding_rate_pct=funding_rate_pct,
         oi_delta_1h_pct=oi_delta_1h,
+        short_liq_15m_usd=s_liq_15m,
+        long_liq_15m_usd=l_liq_15m,
     )
     if isinstance(st15, dict):
         st15["liquidity_map"] = liq_15m
 
     atr1h = float(s1h.get("atr14", atr15 * 2.0) or atr15 * 2.0)
     liq_1h = analyze_liquidity_map(
-        candles_1h_raw,
+        smc_1h_raw,
         current_price=price,
         atr_val=atr1h,
         timeframe="1h",
         funding_rate_pct=funding_rate_pct,
         oi_delta_1h_pct=oi_delta_1h,
+        short_liq_15m_usd=s_liq_15m,
+        long_liq_15m_usd=l_liq_15m,
     )
     if isinstance(tf_1h.get("structure"), dict) and candles_1h_raw:
         tf_1h["structure"]["liquidity_map"] = liq_1h
@@ -3027,12 +3038,15 @@ def generate_master_verdict(
     nearest_short_liq = liq_15m.get("nearest_short_liq")
     nearest_long_liq = liq_15m.get("nearest_long_liq")
 
+    from decimal import Decimal
+
     def _round_tick(val: float) -> float:
         if tick_size <= 0 or price <= 0:
             return round(val, 6)
-        prec = max(0, int(round(-math.log10(tick_size)))) if tick_size < 1 else 0
+        exp = Decimal(str(tick_size)).normalize().as_tuple().exponent
+        prec = max(0, -exp) if isinstance(exp, int) else 6
         steps = round(val / tick_size)
-        return round(steps * tick_size, prec + 1)
+        return round(steps * tick_size, prec)
 
     # --- Play A (Long Setup) ---
     bull_fvgs_below = [
@@ -3041,7 +3055,7 @@ def generate_master_verdict(
     ]
     bull_obs_below = [
         b for b in obs_15m
-        if b["direction"] == "BULL" and b["bottom"] <= price * 1.003 and abs(price - b["mid"]) <= 1.80 * atr15
+        if b["direction"] == "BULL" and b["mid"] <= price * 1.003 and abs(price - b["mid"]) <= 1.80 * atr15
     ]
     sup_15m = [z for z in zones_15m if z["mid"] <= price * 1.002 and abs(price - z["mid"]) <= 1.75 * atr15]
     macro_floor = macro.get("nearest_floor")
@@ -3095,6 +3109,10 @@ def generate_master_verdict(
         lp_low = float(lp["band_low"])
         if lp_low > a_entry_low:
             continue
+        if a_sl < lp_low - 0.08 * atr15:
+            a_sl_protected = True
+            a_sl_guard = f"Protected clear of {lp['leverage_tag']} Long Liq ({_round_tick(lp['price'])})"
+            continue
         if (a_sl - 0.35 * atr15) <= lp_low <= a_entry_low:
             cand_sl = lp_low - 0.14 * atr15
             if (a_entry_mid - cand_sl) <= max_stop_dist:
@@ -3102,11 +3120,10 @@ def generate_master_verdict(
                     a_sl = min(a_sl, cand_sl)
                     a_sl_protected = True
                     a_sl_guard = f"Protected below {lp['leverage_tag']} Long Liq ({_round_tick(lp['price'])})"
-                    break
-        elif a_sl < lp_low:
-            a_sl_protected = True
-            a_sl_guard = f"Protected clear of {lp['leverage_tag']} Long Liq ({_round_tick(lp['price'])})"
-            break
+    # Verify final a_sl does not sit right inside a deeper liquidation pool
+    if any(abs(a_sl - float(lp["price"])) <= 0.12 * atr15 for lp in long_liq_pools):
+        a_sl_protected = False
+        a_sl_guard = "Caution: Deeper Long Liq Pool near SL"
 
     a_risk = max(a_entry_mid - a_sl, tick_size)
 
@@ -3269,7 +3286,7 @@ def generate_master_verdict(
     ]
     bear_obs_above = [
         b for b in obs_15m
-        if b["direction"] == "BEAR" and b["top"] >= price * 0.997 and abs(b["mid"] - price) <= 1.80 * atr15
+        if b["direction"] == "BEAR" and b["mid"] >= price * 0.997 and abs(b["mid"] - price) <= 1.80 * atr15
     ]
     res_15m = [z for z in zones_15m if z["mid"] >= price * 0.998 and abs(z["mid"] - price) <= 1.75 * atr15]
     bear_trend_pocket_ok = s15.get("trend") == "DOWNTREND" or s1h.get("trend") == "DOWNTREND"
@@ -3316,6 +3333,10 @@ def generate_master_verdict(
         sp_high = float(sp["band_high"])
         if sp_high < b_entry_high:
             continue
+        if b_sl > sp_high + 0.08 * atr15:
+            b_sl_protected = True
+            b_sl_guard = f"Protected clear of {sp['leverage_tag']} Short Liq ({_round_tick(sp['price'])})"
+            continue
         if b_entry_high <= sp_high <= (b_sl + 0.35 * atr15):
             cand_b_sl = sp_high + 0.14 * atr15
             if (cand_b_sl - b_entry_mid) <= max_b_stop:
@@ -3323,11 +3344,9 @@ def generate_master_verdict(
                     b_sl = max(b_sl, cand_b_sl)
                     b_sl_protected = True
                     b_sl_guard = f"Protected above {sp['leverage_tag']} Short Liq ({_round_tick(sp['price'])})"
-                    break
-        elif b_sl > sp_high:
-            b_sl_protected = True
-            b_sl_guard = f"Protected clear of {sp['leverage_tag']} Short Liq ({_round_tick(sp['price'])})"
-            break
+    if any(abs(b_sl - float(sp["price"])) <= 0.12 * atr15 for sp in short_liq_pools):
+        b_sl_protected = False
+        b_sl_guard = "Caution: Deeper Short Liq Pool near SL"
 
     b_risk = max(b_sl - b_entry_mid, tick_size)
 

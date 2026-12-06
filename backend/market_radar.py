@@ -771,7 +771,7 @@ class MarketRadar:
             if order.get("st") == 2 or not self._is_allowed(sym, ev):
                 continue
             side = str(order.get("S", "")).upper()
-            qty = float(order.get("q", 0.0) or 0.0)
+            qty = float(order.get("l") or order.get("z") or order.get("q") or 0.0)
             avg_px = float(order.get("ap", 0.0) or order.get("p", 0.0) or 0.0)
             usd_val = qty * avg_px
             if usd_val <= 0 or side not in ("BUY", "SELL"):
@@ -1146,7 +1146,10 @@ class MarketRadar:
             st = self._ensure_state(sym)
             op = float(candle["open"])
             cl = float(candle["close"])
-            st["change_15m_pct"] = round(((cl - op) / max(op, 1e-12)) * 100.0, 3)
+            bar_chg = round(((cl - op) / max(op, 1e-12)) * 100.0, 3)
+            st["candle_15m_change_pct"] = bar_chg
+            if not self.price_ring_15m.get(sym):
+                st["change_15m_pct"] = bar_chg
 
     def _evaluate_15m_buffer(self, symbol: str) -> None:
         buf = self.kline_15m_buffers.get(symbol, [])
@@ -1156,7 +1159,10 @@ class MarketRadar:
         c_now = buf[-1]
         op = float(c_now["open"])
         cl = float(c_now["close"])
-        st["change_15m_pct"] = round(((cl - op) / max(op, 1e-12)) * 100.0, 3)
+        bar_chg = round(((cl - op) / max(op, 1e-12)) * 100.0, 3)
+        st["candle_15m_change_pct"] = bar_chg
+        if not self.price_ring_15m.get(symbol):
+            st["change_15m_pct"] = bar_chg
 
         if len(buf) >= 22:
             tf = analyze_timeframe(buf, "15m", lightweight=True)
@@ -1276,8 +1282,20 @@ class MarketRadar:
         adv_15m_pct = round((sum(1 for s in liquid_pool if float(s.get("change_15m_pct", 0.0) or 0.0) > 0) / n) * 100.0, 1)
         funds = sorted(float(s.get("funding_rate_pct", 0.0) or 0.0) for s in liquid_pool)
         med_fund = round(funds[len(funds) // 2], 4)
-        tot_s_liq = sum(float(s.get("short_liq_15m_usd", 0.0) or 0.0) for s in self.market_state.values())
-        tot_l_liq = sum(float(s.get("long_liq_15m_usd", 0.0) or 0.0) for s in self.market_state.values())
+        now_s_b = time.time()
+        tot_s_liq = 0.0
+        tot_l_liq = 0.0
+        for sym_b, s_b in self.market_state.items():
+            win_b = self.liq_windows.get(sym_b)
+            if win_b is not None:
+                lt = win_b.totals(now_s_b)
+                s_b["short_liq_15m_usd"] = round(lt["short_liq_15m_usd"], 2)
+                s_b["long_liq_15m_usd"] = round(lt["long_liq_15m_usd"], 2)
+                tot_s_liq += lt["short_liq_15m_usd"]
+                tot_l_liq += lt["long_liq_15m_usd"]
+            else:
+                tot_s_liq += float(s_b.get("short_liq_15m_usd", 0.0) or 0.0)
+                tot_l_liq += float(s_b.get("long_liq_15m_usd", 0.0) or 0.0)
         tot_liq_15m = round(tot_s_liq + tot_l_liq, 0)
         avg_abs_24h = sum(abs(float(s.get("change_24h_pct", 0.0) or 0.0)) for s in liquid_pool) / n
 
@@ -1447,6 +1465,11 @@ class MarketRadar:
             vol24 = float(st.get("quote_volume_24h", 0.0) or 0.0)
             if 0.0 < vol24 < eff_min_vol:
                 continue
+            win_sq = self.liq_windows.get(sym)
+            if win_sq is not None:
+                lt_sq = win_sq.totals(now_sec)
+                st["short_liq_15m_usd"] = round(lt_sq["short_liq_15m_usd"], 2)
+                st["long_liq_15m_usd"] = round(lt_sq["long_liq_15m_usd"], 2)
             sq = evaluate_squeeze_lifecycle(st, min_volume_usdt=eff_min_vol, now_ms=now_ms)
             st["squeeze_intel"] = sq
             if sq["phase"] == "NEUTRAL":

@@ -331,16 +331,20 @@
       this.activeSymbol = sig.symbol.toUpperCase();
       await this.switchWorkspaceTab(targetTab);
       await this.switchSymbol(sig.symbol);
+      const prec = this.snapshot?.meta?.pricePrecision ?? sig.price_precision ?? 4;
+      const fmtS = (v) => (Number.isFinite(Number(v)) ? Number(v).toFixed(prec) : '');
       if (this._isScalpActive()) {
+        window.PerpPulseScalpTab.setPinnedSignal(sig);
         window.PerpPulseScalpTab.selectPlay(playKey, false);
-        document.getElementById('sc-entry').value = sig.entry_price;
-        document.getElementById('sc-sl').value = sig.active_stop_loss || sig.stop_loss;
-        document.getElementById('sc-tp').value = sig.tp2;
+        document.getElementById('sc-entry').value = fmtS(sig.entry_price);
+        document.getElementById('sc-sl').value = fmtS(sig.active_stop_loss || sig.stop_loss);
+        document.getElementById('sc-tp').value = fmtS(sig.tp2);
         window.PerpPulseScalpTab.recalculateSizer();
       } else {
+        window.PerpPulseCharts.setPinnedSignal(sig);
         this.selectPlay(playKey, false);
-        document.getElementById('calc-entry').value = sig.entry_price;
-        document.getElementById('calc-sl').value = sig.active_stop_loss || sig.stop_loss;
+        document.getElementById('calc-entry').value = fmtS(sig.entry_price);
+        document.getElementById('calc-sl').value = fmtS(sig.active_stop_loss || sig.stop_loss);
         window.PerpPulseRiskCalc.recalculate();
       }
     }
@@ -680,19 +684,19 @@
         'sub muted'
       );
 
-      // Whales vs Crowd L/S Bar
+      // Whales vs Crowd L/S Bar (maps all 5 smart_money_bias states + explicit edge %)
       const wLong = Number(ci.whale_long_pct ?? d.whale_long_pct ?? 50);
       const cLong = Number(ci.crowd_long_pct ?? d.crowd_long_pct ?? 50);
-      const smBias = ci.smart_money_bias || d.smart_money_bias || 'NEUTRAL';
+      const wEdge = Number(ci.whale_vs_crowd_diff_pct ?? d.whale_vs_crowd_diff_pct ?? (wLong - cLong));
+      const smBias = ci.smart_money_bias || d.smart_money_bias || 'BALANCED';
       setTxt('ci-whale-lbl', `🐋 Whales ${wLong.toFixed(1)}% L`, wLong >= 52 ? 'bull-txt' : wLong <= 48 ? 'bear-txt' : '');
-      setTxt(
-        'ci-smart-bias',
-        smBias === 'WHALES_LONG_VS_CROWD'
-          ? 'Whales Accumulating ↑'
-          : smBias === 'WHALES_SHORT_VS_CROWD'
-          ? 'Whales Hedging ↓'
-          : 'vs'
-      );
+      const smLabelMap = {
+        WHALES_LONG_VS_CROWD: `Whales Accumulating (${wEdge >= 0 ? '+' : ''}${wEdge.toFixed(1)}%) ↑`,
+        WHALES_SHORT_VS_CROWD: `Whales Hedging (${wEdge >= 0 ? '+' : ''}${wEdge.toFixed(1)}%) ↓`,
+        WHALES_NET_LONG: `Whales Net Long (${wLong.toFixed(0)}%) ↑`,
+        WHALES_NET_SHORT: `Whales Net Short (${(100 - wLong).toFixed(0)}%) ↓`,
+      };
+      setTxt('ci-smart-bias', smLabelMap[smBias] || `Balanced (${wEdge >= 0 ? '+' : ''}${wEdge.toFixed(1)}%)`);
       setTxt('ci-crowd-lbl', `👥 Crowd ${cLong.toFixed(1)}% L`);
       const wFill = document.getElementById('ci-whale-fill');
       if (wFill) wFill.style.width = `${Math.max(5, Math.min(95, wLong))}%`;
@@ -982,19 +986,26 @@
         probEl.textContent = `Grade ${pr.grade} • ${pr.win_prob_pct}% Win • E[R] ${pr.expected_r >= 0 ? '+' : ''}${pr.expected_r}R${wfPart}`;
       }
 
+      const prec = this.snapshot?.meta?.pricePrecision ?? 4;
+      const fmtP = (val) => (Number.isFinite(Number(val)) ? Number(val).toFixed(prec) : '—');
       document.getElementById('play-trigger').textContent = play.trigger;
       const lad = play.entry_ladder;
+      const e1Str = lad && lad.e1_price ? fmtP(lad.e1_price) : '';
+      const e2Str = fmtP(play.entry_price);
+      const slStr = fmtP(play.stop_loss);
+      const tp1Str = fmtP(play.tp1);
+      const tp2Str = fmtP(play.tp2);
       document.getElementById('play-entry-zone').textContent =
         lad && lad.e1_price && Number(lad.e1_price) !== Number(play.entry_price)
-          ? `40% @ ${lad.e1_price} • 60% @ ${play.entry_price}`
-          : `${play.entry_price} (${play.entry_zone[0]}–${play.entry_zone[1]})`;
-      document.getElementById('play-sl').textContent = play.stop_loss;
-      document.getElementById('play-tp1').textContent = play.tp1;
-      document.getElementById('play-tp2').textContent = play.tp2;
+          ? `40% @ ${e1Str} • 60% @ ${e2Str}`
+          : `${e2Str} (${fmtP(play.entry_zone?.[0])}–${fmtP(play.entry_zone?.[1])})`;
+      document.getElementById('play-sl').textContent = slStr;
+      document.getElementById('play-tp1').textContent = tp1Str;
+      document.getElementById('play-tp2').textContent = tp2Str;
       document.getElementById('play-rr').textContent = `1:${play.rr_ratio}`;
       document.getElementById('play-lev').textContent = `${play.max_leverage}x`;
 
-      // Bind exact tick-rounded prices for 1-click Copy buttons
+      // Bind exact fixed-decimal tick-rounded prices for 1-click Copy buttons (never scientific notation!)
       const setCopy = (id, val, lbl) => {
         const b = document.getElementById(id);
         if (b) {
@@ -1002,17 +1013,17 @@
           b.dataset.copyLabel = lbl;
         }
       };
-      setCopy('btn-copy-entry', play.entry_price, `${this.activeSymbol} Entry`);
-      setCopy('btn-copy-sl', play.stop_loss, `${this.activeSymbol} SL`);
-      setCopy('btn-copy-tp1', play.tp1, `${this.activeSymbol} TP1`);
-      setCopy('btn-copy-tp2', play.tp2, `${this.activeSymbol} TP2`);
+      setCopy('btn-copy-entry', e2Str, `${this.activeSymbol} Entry`);
+      setCopy('btn-copy-sl', slStr, `${this.activeSymbol} SL`);
+      setCopy('btn-copy-tp1', tp1Str, `${this.activeSymbol} TP1`);
+      setCopy('btn-copy-tp2', tp2Str, `${this.activeSymbol} TP2`);
       const ticketBtn = document.getElementById('btn-copy-ticket');
       if (ticketBtn) {
         const ladTxt =
           lad && lad.e1_price && Number(lad.e1_price) !== Number(play.entry_price)
-            ? `E1 (40%): ${lad.e1_price}, E2 (60%): ${play.entry_price}`
-            : `Limit Entry: ${play.entry_price}`;
-        ticketBtn.dataset.copyVal = `${this.activeSymbol} ${play.side} | ${ladTxt} | Mark SL: ${play.stop_loss} | TP1 (50%): ${play.tp1} | TP2: ${play.tp2} | Max Lev: ${play.max_leverage}x`;
+            ? `E1 (40%): ${e1Str}, E2 (60%): ${e2Str}`
+            : `Limit Entry: ${e2Str}`;
+        ticketBtn.dataset.copyVal = `${this.activeSymbol} ${play.side} | ${ladTxt} | Mark SL: ${slStr} | TP1 (50%): ${tp1Str} | TP2: ${tp2Str} | Max Lev: ${play.max_leverage}x`;
         ticketBtn.dataset.copyLabel = `${this.activeSymbol} Ticket`;
       }
 
@@ -1046,6 +1057,9 @@
       // Compute exact $ Risk, $ TP1, and $ TP2 based on user's Account Equity & Risk % inputs
       const eqIn = parseFloat(document.getElementById('calc-equity')?.value || '1000');
       const rkIn = parseFloat(document.getElementById('calc-risk-pct')?.value || '1');
+      const elR = document.getElementById('mp-risk-usd');
+      const elT1 = document.getElementById('mp-tp1-usd');
+      const elT2 = document.getElementById('mp-tp2-usd');
       if (Number.isFinite(eqIn) && eqIn > 0 && Number.isFinite(rkIn) && rkIn > 0) {
         const riskBudget = eqIn * (rkIn / 100.0);
         const stopDist = Math.abs(Number(play.entry_price) - Number(play.stop_loss));
@@ -1054,12 +1068,13 @@
           const tp2R = Math.abs(Number(play.tp2) - Number(play.entry_price)) / stopDist;
           const blendTp2Usd = riskBudget * (0.5 * tp1R + 0.5 * tp2R);
           const tp1HalfUsd = riskBudget * (0.5 * tp1R);
-          const elR = document.getElementById('mp-risk-usd');
-          const elT1 = document.getElementById('mp-tp1-usd');
-          const elT2 = document.getElementById('mp-tp2-usd');
           if (elR) elR.textContent = `-$${riskBudget.toFixed(2)}`;
           if (elT1) elT1.textContent = `+$${tp1HalfUsd.toFixed(2)} (50%)`;
           if (elT2) elT2.textContent = `+$${blendTp2Usd.toFixed(2)} total`;
+        } else {
+          if (elR) elR.textContent = '—';
+          if (elT1) elT1.textContent = '—';
+          if (elT2) elT2.textContent = '—';
         }
       }
 
@@ -1177,9 +1192,10 @@
       ws.onopen = () => {
         dot?.classList.remove('disconnected');
         ws.send(JSON.stringify({ action: 'set_active_tab', tab: this._backendTabFor(this.activeTab) }));
-        if (this.activeSymbol) {
+        if (this._wsConnectedOnce && this.activeSymbol) {
           ws.send(JSON.stringify({ action: 'switch_symbol', symbol: this.activeSymbol }));
         }
+        this._wsConnectedOnce = true;
       };
 
       ws.onmessage = (evt) => {
@@ -1233,21 +1249,28 @@
             }
           } else if (msg.type === 'mark_tick' && msg.data?.symbol === this.activeSymbol) {
             if (this.snapshot) {
-              Object.assign(this.snapshot.ticker, msg.data);
+              const td = msg.data;
+              if (td.mark_price !== undefined) this.snapshot.ticker.mark_price = td.mark_price;
+              if (td.index_price !== undefined) this.snapshot.ticker.index_price = td.index_price;
+              if (td.funding_rate_pct !== undefined) this.snapshot.ticker.funding_rate_pct = td.funding_rate_pct;
+              if (td.next_funding_time_ms !== undefined) this.snapshot.ticker.next_funding_time_ms = td.next_funding_time_ms;
               this._renderTopTicker(this.snapshot.ticker, this.snapshot.meta?.pricePrecision ?? 4);
-              if (msg.data.live_oi_usdt && this.snapshot.coin_intel) {
-                this.snapshot.coin_intel.open_interest_usdt = msg.data.live_oi_usdt;
-                const elOi = document.getElementById('ci-oi-usd');
-                if (elOi) elOi.textContent = fmtUsd(msg.data.live_oi_usdt);
-                const elScOi = document.getElementById('sc-ci-oi');
-                if (elScOi) elScOi.textContent = fmtUsd(msg.data.live_oi_usdt);
+              if (td.live_oi_usdt && this.snapshot.coin_intel) {
+                this.snapshot.coin_intel.open_interest_usdt = td.live_oi_usdt;
+                for (const id of ['ci-oi-usd', 'top-oi-val', 'sc-ci-oi']) {
+                  const el = document.getElementById(id);
+                  if (el) el.textContent = fmtUsd(td.live_oi_usdt);
+                }
               }
-              if (msg.data.funding_apr_pct !== undefined && msg.data.funding_apr_pct !== null) {
-                const apr = Number(msg.data.funding_apr_pct);
+              if (td.funding_apr_pct !== undefined && td.funding_apr_pct !== null) {
+                const apr = Number(td.funding_apr_pct);
                 const aprEl = document.getElementById('ci-carry-apr');
-                if (aprEl) aprEl.textContent = `${apr >= 0 ? '+' : ''}${apr.toFixed(1)}% APR`;
+                if (aprEl) {
+                  aprEl.textContent = `${apr >= 0 ? '+' : ''}${apr.toFixed(1)}% APR`;
+                  aprEl.className = `v mono ${apr > 0 ? 'bear-txt' : apr < 0 ? 'bull-txt' : ''}`;
+                }
               }
-              if (msg.data.traps) this._renderTrapPills(msg.data.traps, this.snapshot.squeeze_intel);
+              if (td.traps) this._renderTrapPills(td.traps, this.snapshot.squeeze_intel);
             }
           } else if (msg.type === 'predictions_update') {
             window.PerpPulsePredictionsTab.update(msg.data);

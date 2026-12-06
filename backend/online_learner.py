@@ -819,33 +819,60 @@ class OnlineTradingModelLearner:
             best_b = 0.0
             best_val_probs = naive_val_probs
 
+            # Inner chronological validation split strictly inside train_rows to tune L2 without leaking val_rows!
+            n_tr = len(X_train_std)
+            inner_cut = max(6, int(n_tr * 0.78))
+            has_inner = (n_tr - inner_cut) >= 4
+            X_itr = X_train_std[:inner_cut] if has_inner else X_train_std
+            y_itr = y_train[:inner_cut] if has_inner else y_train
+            r_itr = r_train[:inner_cut] if has_inner else r_train
+            sw_itr = sw_train[:inner_cut] if has_inner else sw_train
+            X_iva = X_train_std[inner_cut:] if has_inner else X_val_std
+            y_iva = y_train[inner_cut:] if has_inner else y_val
+            r_iva = r_train[inner_cut:] if has_inner else r_val
+
+            def _apply_sign_guard(w_vec: np.ndarray) -> np.ndarray:
+                if n_mod < 150:
+                    w_out = w_vec.copy()
+                    for pos_feat in ("wf_posterior", "confluence_norm", "edge_spread_norm"):
+                        if pos_feat in FEATURE_NAMES:
+                            fi = FEATURE_NAMES.index(pos_feat)
+                            w_out[fi] = max(-0.04, float(w_out[fi]))
+                    return w_out
+                return w_vec
+
+            best_inner_brier = 999.0
+            best_l2 = 2.5
             for cand_l2 in (0.35, 1.0, 2.5, 6.0, 14.0):
-                w_c, b_c = fit_l2_logistic_irls(X_train_std, y_train, l2_reg=cand_l2, sample_weights=sw_train)
-                p_val_c = _sigmoid(X_val_std @ w_c + b_c)
-                brier_c = float(np.mean((p_val_c - y_val) ** 2))
-                if brier_c < best_brier:
-                    best_brier = brier_c
+                w_c, b_c = fit_l2_logistic_irls(X_itr, y_itr, l2_reg=cand_l2, sample_weights=sw_itr)
+                w_c = _apply_sign_guard(w_c)
+                p_iv = _sigmoid(X_iva @ w_c + b_c)
+                b_iv = float(np.mean((p_iv - y_iva) ** 2))
+                if b_iv < best_inner_brier:
+                    best_inner_brier = b_iv
                     best_l2 = cand_l2
-                    best_w = w_c
-                    best_b = b_c
-                    best_val_probs = p_val_c
 
-            best_r_mae = 999.0
+            # Evaluate chosen L2 once on strictly held-out val_rows
+            best_w, best_b = fit_l2_logistic_irls(X_train_std, y_train, l2_reg=best_l2, sample_weights=sw_train)
+            best_w = _apply_sign_guard(best_w)
+            best_val_probs = _sigmoid(X_val_std @ best_w + best_b)
+            best_brier = float(np.mean((best_val_probs - y_val) ** 2))
+
+            best_inner_mae = 999.0
             best_ridge_l2 = 4.0
-            best_rw = np.zeros(len(FEATURE_NAMES), dtype=np.float64)
-            best_rb = 0.0
-            best_val_r = naive_r_pred
-
             for cand_rl2 in (1.0, 3.0, 8.0, 18.0):
-                rw_c, rb_c = fit_l2_ridge(X_train_std, r_train, l2_reg=cand_rl2, sample_weights=sw_train)
-                pred_r_c = np.clip(X_val_std @ rw_c + rb_c, -1.2, 2.8)
-                mae_c = float(np.mean(np.abs(pred_r_c - r_val)))
-                if mae_c < best_r_mae:
-                    best_r_mae = mae_c
+                rw_c, rb_c = fit_l2_ridge(X_itr, r_itr, l2_reg=cand_rl2, sample_weights=sw_itr)
+                rw_c = _apply_sign_guard(rw_c)
+                pred_iv = np.clip(X_iva @ rw_c + rb_c, -1.2, 2.8)
+                mae_iv = float(np.mean(np.abs(pred_iv - r_iva)))
+                if mae_iv < best_inner_mae:
+                    best_inner_mae = mae_iv
                     best_ridge_l2 = cand_rl2
-                    best_rw = rw_c
-                    best_rb = rb_c
-                    best_val_r = pred_r_c
+
+            best_rw, best_rb = fit_l2_ridge(X_train_std, r_train, l2_reg=best_ridge_l2, sample_weights=sw_train)
+            best_rw = _apply_sign_guard(best_rw)
+            best_val_r = np.clip(X_val_std @ best_rw + best_rb, -1.2, 2.8)
+            best_r_mae = float(np.mean(np.abs(best_val_r - r_val)))
 
             # 5. VALIDATION METRICS BEYOND ACCURACY + BOOTSTRAP 95% CI + CONFUSION MATRIX
             eps = 1e-6
@@ -876,8 +903,8 @@ class OnlineTradingModelLearner:
             brier_ci = self._bootstrap_brier_ci(best_val_probs, y_val)
 
             # 6. STRICT SAFETY PROMOTION GATE & REFIT ON RICH MODEL SAMPLES
-            # Require >= 5 validation rows and non-trivial Brier improvement margin to prevent small-sample overfitting
-            promote_linear = bool(len(val_rows) >= 5 and best_brier <= (baseline_brier - 0.0015))
+            promote_linear = bool(len(val_rows) >= 6 and best_brier <= (baseline_brier - 0.002))
+            promote_ridge = bool(len(val_rows) >= 6 and best_r_mae <= (baseline_r_mae - 0.01))
 
             X_all_raw = np.vstack([features_dict_to_vector(r["features"]) for r in model_samples])
             y_all = np.array([float(r["win"]) for r in model_samples], dtype=np.float64)
@@ -912,6 +939,7 @@ class OnlineTradingModelLearner:
             self.best_l2_logistic = best_l2
             self.best_l2_ridge = best_ridge_l2
             self.promoted_linear = promote_linear
+            self.promoted_ridge = promote_ridge
             self.model_version += 1
             self.last_trained_ms = now_ms
 
@@ -1053,6 +1081,7 @@ class OnlineTradingModelLearner:
         arch_cooldown_ms = 72 * 3600 * 1000
         major_guard = {"BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"}
         q_syms: Dict[str, str] = {}
+        q_sym_until: Dict[str, int] = {}
         for sym, st in self.symbol_posteriors.items():
             if live_clock_active and st["last_resolved_ms"] > 0 and (ref_now_ms - st["last_resolved_ms"]) >= sym_cooldown_ms:
                 continue
@@ -1065,9 +1094,13 @@ class OnlineTradingModelLearner:
                 and st["cumulative_r"] <= -2.0
             ) or (st["trades"] >= 12 and st["raw_win_rate_pct"] <= 38.0 and st["cumulative_r"] <= -5.0):
                 q_syms[sym] = f"{st['wins']}W-{st['losses']}L ({st['cumulative_r']:+.2f}R)"
+                if live_clock_active and st["last_resolved_ms"] > 0:
+                    q_sym_until[sym] = int(st["last_resolved_ms"]) + sym_cooldown_ms
         self.quarantined_symbols = q_syms
+        self._sym_quarantine_until_ms = q_sym_until
 
         q_archs: Dict[str, str] = {}
+        q_arch_until: Dict[str, int] = {}
         for arch, st in self.archetype_posteriors.items():
             if arch in ("BOT_SCALP_EXEC", "SCALP_SCRAPER_EXEC"):
                 continue
@@ -1080,7 +1113,10 @@ class OnlineTradingModelLearner:
                 and st["cumulative_r"] <= -2.50
             ):
                 q_archs[arch] = f"{st['wins']}W-{st['losses']}L ({st['cumulative_r']:+.2f}R)"
+                if live_clock_active and st["last_resolved_ms"] > 0:
+                    q_arch_until[arch] = int(st["last_resolved_ms"]) + arch_cooldown_ms
         self.quarantined_archetypes = q_archs
+        self._arch_quarantine_until_ms = q_arch_until
 
     # ------------------------------------------------------------------
     # 4. Live Setup Scoring & Calibration Feedback Loop
@@ -1163,22 +1199,31 @@ class OnlineTradingModelLearner:
             authority = min(0.48, eff_count / (eff_count + 28.0)) if eff_count >= 8 else 0.0
             if self.promoted_linear and eff_count >= 14:
                 model_component_p = 0.55 * eb_prob + 0.45 * ml_raw_prob
-                cal_r = (1.0 - authority * 0.75) * h_r + (authority * 0.75) * (0.55 * ml_raw_r + 0.45 * h_r)
             else:
                 model_component_p = eb_prob
+
+            if getattr(self, "promoted_ridge", False) and eff_count >= 14:
+                cal_r = (1.0 - authority * 0.75) * h_r + (authority * 0.75) * (0.55 * ml_raw_r + 0.45 * h_r)
+            else:
                 cal_r = h_r
 
             cal_p = (1.0 - authority) * h_p + authority * model_component_p
 
-            # Apply explicit penalty if coin or archetype is in learned quarantine
+            # Apply explicit penalty if coin or archetype is in active learned quarantine (live wall-clock expiry check!)
+            now_chk_ms = int(time.time() * 1000)
+            sym_until = getattr(self, "_sym_quarantine_until_ms", {}).get(sym)
+            arch_until = getattr(self, "_arch_quarantine_until_ms", {}).get(archetype)
+            sym_q_active = sym in self.quarantined_symbols and (sym_until is None or now_chk_ms < sym_until)
+            arch_q_active = archetype in self.quarantined_archetypes and (arch_until is None or now_chk_ms < arch_until)
+
             quarantined = False
             quarantine_reason = ""
-            if sym in self.quarantined_symbols:
+            if sym_q_active:
                 quarantined = True
                 quarantine_reason = f"Symbol {sym} quarantined ({self.quarantined_symbols[sym]})"
                 cal_p -= 0.075
                 cal_r -= 0.28
-            elif archetype in self.quarantined_archetypes:
+            elif arch_q_active:
                 quarantined = True
                 quarantine_reason = f"Archetype quarantined ({self.quarantined_archetypes[archetype]})"
                 cal_p -= 0.06

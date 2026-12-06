@@ -539,9 +539,12 @@
     _populatePanel(panel, tfPkg, precision, minMove, fitContent) {
       if (!panel || !tfPkg) return;
       panel.tfData = tfPkg;
-      panel.candleSeries.applyOptions({
-        priceFormat: { type: 'price', precision, minMove },
-      });
+      const pFmt = { priceFormat: { type: 'price', precision, minMove } };
+      panel.candleSeries.applyOptions(pFmt);
+      panel.ma7Series.applyOptions(pFmt);
+      panel.ma25Series.applyOptions(pFmt);
+      panel.ma99Series.applyOptions(pFmt);
+      panel.vwapSeries.applyOptions(pFmt);
 
       const candles = tfPkg.candles || [];
       panel.candleSeries.setData(
@@ -578,6 +581,11 @@
       }
     }
 
+    setPinnedSignal(sig) {
+      this.pinnedSignal = sig || null;
+      this._refreshMarkersAndPlayLines();
+    }
+
     _refreshMarkersAndPlayLines() {
       if (!this.snapshot) return;
       for (const panel of Object.values(this.panels)) {
@@ -605,14 +613,28 @@
         panel.priceLines = [];
 
         if (this.toggles.plays && this.snapshot.verdict) {
-          const play = this.selectedPlay === 'A' ? this.snapshot.verdict.play_a : this.snapshot.verdict.play_b;
+          const pinned = this.pinnedSignal && this.pinnedSignal.symbol === this.snapshot.symbol ? this.pinnedSignal : null;
+          const play = pinned || (this.selectedPlay === 'A' ? this.snapshot.verdict.play_a : this.snapshot.verdict.play_b);
           if (play) {
-            const lines = [
-              { price: play.entry_price, color: '#f0b90b', title: `${this.selectedPlay} ENTRY`, style: LightweightCharts.LineStyle.Solid },
-              { price: play.stop_loss, color: '#f6465d', title: `${this.selectedPlay} MARK SL`, style: LightweightCharts.LineStyle.Dashed },
-              { price: play.tp1, color: '#0ecb81', title: `${this.selectedPlay} TP1 (50%)`, style: LightweightCharts.LineStyle.Dotted },
-              { price: play.tp2, color: '#00e676', title: `${this.selectedPlay} TP2`, style: LightweightCharts.LineStyle.Dashed },
-            ];
+            const e1Px = Number(play.entry_ladder?.e1_price || 0);
+            const e2Px = Number(play.entry_price || 0);
+            const slPx = Number(play.active_stop_loss || play.stop_loss || 0);
+            const slLbl =
+              pinned && play.ratchet_stage === 'LOCKED_TP1'
+                ? '🔒 RATCHET SL'
+                : pinned && play.lifecycle === 'TP1_LOCKED'
+                ? '🔒 BE SL'
+                : `${pinned ? 'PIN' : this.selectedPlay} MARK SL`;
+            const lines = [];
+            if (e1Px > 0 && Math.abs(e1Px - e2Px) > 1e-12) {
+              lines.push({ price: e1Px, color: '#38bdf8', title: 'E1 (40%)', style: LightweightCharts.LineStyle.Dotted });
+            }
+            lines.push(
+              { price: e2Px, color: '#f0b90b', title: e1Px > 0 && Math.abs(e1Px - e2Px) > 1e-12 ? 'E2 (60%)' : `${pinned ? 'PIN' : this.selectedPlay} ENTRY`, style: LightweightCharts.LineStyle.Solid },
+              { price: slPx, color: '#f6465d', title: slLbl, style: LightweightCharts.LineStyle.Dashed },
+              { price: Number(play.tp1 || 0), color: '#0ecb81', title: `${pinned ? 'PIN' : this.selectedPlay} TP1 (50%)`, style: LightweightCharts.LineStyle.Dotted },
+              { price: Number(play.tp2 || 0), color: '#00e676', title: `${pinned ? 'PIN' : this.selectedPlay} TP2`, style: LightweightCharts.LineStyle.Dashed }
+            );
             for (const l of lines) {
               if (l.price > 0) {
                 panel.priceLines.push(
@@ -637,13 +659,11 @@
         for (const panel of Object.values(this.panels)) {
           const rect = panel.stage?.getBoundingClientRect();
           if (rect && rect.width > 0 && rect.height > 0) {
-            panel.chart.applyOptions({ width: rect.width, height: rect.height });
             const dpr = window.devicePixelRatio || 1;
             panel.canvas.width = Math.floor(rect.width * dpr);
             panel.canvas.height = Math.floor(rect.height * dpr);
             panel.canvas.style.width = rect.width + 'px';
             panel.canvas.style.height = rect.height + 'px';
-            panel.chart.timeScale().fitContent();
             this._drawOverlay(panel);
           }
         }
@@ -668,9 +688,11 @@
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, width, height);
 
-      // Avoid drawing over right price axis (~64px) and bottom time axis (~26px)
-      const plotW = Math.max(0, width - 64);
-      const plotH = Math.max(0, height - 26);
+      // Dynamically query right price axis & bottom time axis widths so 6-8 decimal meme coins never clip
+      const axisRightW = Math.max(64, Number(panel.chart.priceScale('right')?.width?.() || 64));
+      const axisBotH = Math.max(26, Number(panel.chart.timeScale()?.height?.() || 26));
+      const plotW = Math.max(0, width - axisRightW);
+      const plotH = Math.max(0, height - axisBotH);
       ctx.beginPath();
       ctx.rect(0, 0, plotW, plotH);
       ctx.clip();
@@ -819,8 +841,18 @@
             ctx.stroke();
 
             let ry = Math.max(11, Math.min(plotH - 6, yMid - 3));
-            while (rightUsedYs.some((uy) => Math.abs(uy - ry) < 12)) {
-              ry += isShortLiq ? -12 : 12;
+            let stepDir = isShortLiq ? -12 : 12;
+            let guard = 0;
+            while (rightUsedYs.some((uy) => Math.abs(uy - ry) < 12) && guard < 12) {
+              ry += stepDir;
+              if (ry < 11) {
+                ry = Math.max(11, yMid + 10);
+                stepDir = 12;
+              } else if (ry > plotH - 6) {
+                ry = Math.min(plotH - 6, yMid - 12);
+                stepDir = -12;
+              }
+              guard += 1;
             }
             if (ry >= 10 && ry <= plotH - 4) {
               rightUsedYs.push(ry);
@@ -839,6 +871,39 @@
         drawPoolSet(liqMap.short_liq_pools, true);
         drawPoolSet(liqMap.long_liq_pools, false);
       }
+
+      // 5. Institutional Reference Levels (PDH / PDL / PWH / PWL / Session VWAP ±2σ)
+      const inst = this.snapshot.verdict?.institutional_intel || {};
+      const sum = panel.tfData.summary || {};
+      const refLines = [
+        { px: Number(inst.pdh || 0), lbl: 'PDH', col: 'rgba(250, 204, 21, 0.72)' },
+        { px: Number(inst.pdl || 0), lbl: 'PDL', col: 'rgba(250, 204, 21, 0.72)' },
+        { px: Number(inst.pwh || 0), lbl: 'PWH', col: 'rgba(168, 85, 247, 0.75)' },
+        { px: Number(inst.pwl || 0), lbl: 'PWL', col: 'rgba(168, 85, 247, 0.75)' },
+        { px: Number(sum.vwap_upper_2sd || 0), lbl: 'VWAP +2σ', col: 'rgba(56, 189, 248, 0.50)' },
+        { px: Number(sum.vwap_lower_2sd || 0), lbl: 'VWAP -2σ', col: 'rgba(56, 189, 248, 0.50)' },
+      ];
+      ctx.save();
+      ctx.font = '600 9px JetBrains Mono, monospace';
+      for (const rl of refLines) {
+        if (!rl.px || rl.px <= 0) continue;
+        const ry = series.priceToCoordinate(rl.px);
+        if (ry === null || ry < 8 || ry > plotH - 6) continue;
+        ctx.strokeStyle = rl.col;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 4]);
+        ctx.beginPath();
+        ctx.moveTo(0, ry);
+        ctx.lineTo(plotW, ry);
+        ctx.stroke();
+        const tag = `${rl.lbl} ${rl.px.toFixed(prec)}`;
+        const tw = ctx.measureText(tag).width;
+        ctx.fillStyle = 'rgba(13, 17, 24, 0.78)';
+        ctx.fillRect(6, ry - 10, tw + 6, 11);
+        ctx.fillStyle = rl.col;
+        ctx.fillText(tag, 9, ry - 1);
+      }
+      ctx.restore();
 
       ctx.restore();
     }
