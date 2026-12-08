@@ -256,6 +256,47 @@
         ctx.restore();
       }
     },
+
+    drawWhaleReversals(ctx, series, timeScale, whaleRev, plotW, plotH) {
+      const events = (whaleRev?.events || []).slice(-4);
+      if (!events.length) return;
+      for (const ev of events) {
+        if ((ev.bars_ago ?? 99) > 20) continue;
+        const xEv = timeScale.timeToCoordinate(ev.time);
+        const yWick = series.priceToCoordinate(ev.wick_extreme);
+        const yLvl = series.priceToCoordinate(ev.swept_level);
+        if (xEv === null || yWick === null) continue;
+        const isBot = ev.signal === 'BOTTOM_REVERSAL';
+        ctx.save();
+        // Dashed swept-extreme ray extending 60px to the right
+        if (yLvl !== null) {
+          const xEnd = Math.min(plotW, xEv + 75);
+          ctx.strokeStyle = isBot ? 'rgba(0, 245, 212, 0.78)' : 'rgba(255, 64, 129, 0.78)';
+          ctx.lineWidth = 1.25;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(Math.max(0, xEv - 18), yLvl);
+          ctx.lineTo(xEnd, yLvl);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        // Whale Reversal Pill Badge
+        const tag = `🐋 ${ev.marker_text || (isBot ? 'SPRING' : 'UTAD')} (${ev.score || 0})`;
+        const fTag = '700 9px JetBrains Mono, monospace';
+        const tw = cachedTextWidth(ctx, fTag, tag);
+        ctx.font = fTag;
+        const bx = Math.max(4, Math.min(plotW - tw - 10, xEv - tw / 2));
+        const by = isBot ? Math.min(plotH - 6, yWick + 16) : Math.max(13, yWick - 10);
+        ctx.fillStyle = isBot ? 'rgba(0, 38, 34, 0.92)' : 'rgba(46, 10, 24, 0.92)';
+        ctx.strokeStyle = isBot ? 'rgba(0, 245, 212, 0.85)' : 'rgba(255, 64, 129, 0.85)';
+        ctx.lineWidth = 1;
+        ctx.fillRect(bx - 4, by - 9.5, tw + 8, 12.5);
+        ctx.strokeRect(bx - 4, by - 9.5, tw + 8, 12.5);
+        ctx.fillStyle = isBot ? '#00f5d4' : '#ff6b9e';
+        ctx.fillText(tag, bx, by);
+        ctx.restore();
+      }
+    },
   };
 
   window.PerpPulseSmcVpRenderer = SmcVpRenderer;
@@ -312,7 +353,7 @@
       const canvas = document.getElementById(canvasId);
 
       const chart = LightweightCharts.createChart(container, {
-        autoSize: true,
+        autoSize: false,
         layout: {
           background: { type: 'solid', color: '#131720' },
           textColor: '#848e9c',
@@ -407,7 +448,7 @@
         for (const entry of entries) {
           const { width, height } = entry.contentRect;
           if (width > 0 && height > 0) {
-            chart.applyOptions({ width, height });
+            chart.resize(Math.floor(width), Math.floor(height));
             const dpr = window.devicePixelRatio || 1;
             canvas.width = Math.floor(width * dpr);
             canvas.height = Math.floor(height * dpr);
@@ -490,12 +531,16 @@
     }
 
     setSelectedPlay(playKey) {
+      this.pinnedSignal = null;
       this.selectedPlay = playKey;
       this._refreshMarkersAndPlayLines();
       this.redrawAll();
     }
 
     loadSnapshot(snap, isSymbolSwitch = false) {
+      if (isSymbolSwitch && this.pinnedSignal && this.pinnedSignal.symbol !== snap?.symbol) {
+        this.pinnedSignal = null;
+      }
       this.snapshot = snap;
       const prec = snap.meta?.pricePrecision ?? 4;
       const minMove = snap.meta?.tickSize ?? 0.0001;
@@ -511,18 +556,22 @@
       if (!panel || !panel.tfData || !candle) return;
       const arr = panel.tfData.candles;
       if (arr.length && candle.time < arr[arr.length - 1].time) return;
-      panel.candleSeries.update({
-        time: candle.time,
-        open: candle.open,
-        high: candle.high,
-        low: candle.low,
-        close: candle.close,
-      });
-      panel.volumeSeries.update({
-        time: candle.time,
-        value: candle.volume,
-        color: candle.close >= candle.open ? 'rgba(14, 203, 129, 0.38)' : 'rgba(246, 70, 93, 0.38)',
-      });
+      try {
+        panel.candleSeries.update({
+          time: candle.time,
+          open: candle.open,
+          high: candle.high,
+          low: candle.low,
+          close: candle.close,
+        });
+        panel.volumeSeries.update({
+          time: candle.time,
+          value: candle.volume,
+          color: candle.close >= candle.open ? 'rgba(14, 203, 129, 0.38)' : 'rgba(246, 70, 93, 0.38)',
+        });
+      } catch (_err) {
+        return;
+      }
       if (arr.length && arr[arr.length - 1].time === candle.time) {
         arr[arr.length - 1] = candle;
       } else {
@@ -590,17 +639,31 @@
       if (!this.snapshot) return;
       for (const panel of Object.values(this.panels)) {
         if (!panel.tfData) continue;
-        // Liquidity Sweep markers on candlestick series
+        // Liquidity Sweep + Whale Reversal (UTAD / Spring / Blow-Off / Capitulation) markers
         if (this.toggles.smc) {
+          const byTime = new Map();
           const sweeps = (panel.tfData.structure?.sweeps || []).slice(-5);
-          const markers = sweeps.map((s) => ({
-            time: s.time,
-            position: s.direction === 'LONG' ? 'belowBar' : 'aboveBar',
-            color: s.direction === 'LONG' ? '#0ecb81' : '#f6465d',
-            shape: s.direction === 'LONG' ? 'arrowUp' : 'arrowDown',
-            text: s.direction === 'LONG' ? 'SWP↑' : 'SWP↓',
-          }));
-          markers.sort((a, b) => a.time - b.time);
+          for (const s of sweeps) {
+            byTime.set(s.time, {
+              time: s.time,
+              position: s.direction === 'LONG' ? 'belowBar' : 'aboveBar',
+              color: s.direction === 'LONG' ? '#0ecb81' : '#f6465d',
+              shape: s.direction === 'LONG' ? 'arrowUp' : 'arrowDown',
+              text: s.direction === 'LONG' ? 'SWP↑' : 'SWP↓',
+            });
+          }
+          const whEvents = (panel.tfData.structure?.whale_reversals?.events || []).slice(-5);
+          for (const ev of whEvents) {
+            const isBot = ev.signal === 'BOTTOM_REVERSAL';
+            byTime.set(ev.time, {
+              time: ev.time,
+              position: isBot ? 'belowBar' : 'aboveBar',
+              color: isBot ? '#00f5d4' : '#ff4081',
+              shape: isBot ? 'arrowUp' : 'arrowDown',
+              text: ev.marker_text || (isBot ? 'SPRING' : 'UTAD'),
+            });
+          }
+          const markers = Array.from(byTime.values()).sort((a, b) => a.time - b.time);
           panel.candleSeries.setMarkers(markers);
         } else {
           panel.candleSeries.setMarkers([]);
@@ -616,8 +679,9 @@
           const pinned = this.pinnedSignal && this.pinnedSignal.symbol === this.snapshot.symbol ? this.pinnedSignal : null;
           const play = pinned || (this.selectedPlay === 'A' ? this.snapshot.verdict.play_a : this.snapshot.verdict.play_b);
           if (play) {
+            const entryPx = Number(play.entry_price || 0);
             const e1Px = Number(play.entry_ladder?.e1_price || 0);
-            const e2Px = Number(play.entry_price || 0);
+            const e2Px = Number(play.entry_ladder?.e2_price || 0);
             const slPx = Number(play.active_stop_loss || play.stop_loss || 0);
             const slLbl =
               pinned && play.ratchet_stage === 'LOCKED_TP1'
@@ -626,15 +690,25 @@
                 ? '🔒 BE SL'
                 : `${pinned ? 'PIN' : this.selectedPlay} MARK SL`;
             const lines = [];
-            if (e1Px > 0 && Math.abs(e1Px - e2Px) > 1e-12) {
+            if (e2Px > 0 && Math.abs(e2Px - entryPx) > 1e-12) {
+              // v3.4/v3.5 Inverted Ladder: E1 (60% Core) at entryPx, E2 (40% Deep Zone) deeper toward SL
+              lines.push({ price: entryPx, color: '#f0b90b', title: `${pinned ? 'PIN' : this.selectedPlay} E1 (60%)`, style: LightweightCharts.LineStyle.Solid });
+              lines.push({ price: e2Px, color: '#38bdf8', title: 'E2 (40% Deep)', style: LightweightCharts.LineStyle.Dotted });
+            } else if (e1Px > 0 && Math.abs(e1Px - entryPx) > 1e-12) {
+              // Legacy Ladder fallback
               lines.push({ price: e1Px, color: '#38bdf8', title: 'E1 (40%)', style: LightweightCharts.LineStyle.Dotted });
+              lines.push({ price: entryPx, color: '#f0b90b', title: 'E2 (60%)', style: LightweightCharts.LineStyle.Solid });
+            } else {
+              lines.push({ price: entryPx, color: '#f0b90b', title: `${pinned ? 'PIN' : this.selectedPlay} ENTRY`, style: LightweightCharts.LineStyle.Solid });
             }
             lines.push(
-              { price: e2Px, color: '#f0b90b', title: e1Px > 0 && Math.abs(e1Px - e2Px) > 1e-12 ? 'E2 (60%)' : `${pinned ? 'PIN' : this.selectedPlay} ENTRY`, style: LightweightCharts.LineStyle.Solid },
               { price: slPx, color: '#f6465d', title: slLbl, style: LightweightCharts.LineStyle.Dashed },
               { price: Number(play.tp1 || 0), color: '#0ecb81', title: `${pinned ? 'PIN' : this.selectedPlay} TP1 (50%)`, style: LightweightCharts.LineStyle.Dotted },
               { price: Number(play.tp2 || 0), color: '#00e676', title: `${pinned ? 'PIN' : this.selectedPlay} TP2`, style: LightweightCharts.LineStyle.Dashed }
             );
+            if (pinned && play.runner_enabled && Number(play.tp3 || 0) > 0) {
+              lines.push({ price: Number(play.tp3), color: '#a855f7', title: '🚀 TP3 RUNNER (25%)', style: LightweightCharts.LineStyle.Dotted });
+            }
             for (const l of lines) {
               if (l.price > 0) {
                 panel.priceLines.push(
@@ -782,9 +856,12 @@
         SmcVpRenderer.drawOrderBlocks(ctx, series, timeScale, panel.tfData.structure.order_blocks, plotW, plotH);
       }
 
-      // 3. BOS / CHoCH Structural Break Segments + Swept Liquidity Rays & Wick Trap Boxes
+      // 3. BOS / CHoCH Structural Break Segments + Swept Liquidity Rays & Whale Reversal Highlights
       if (this.toggles.smc && panel.tfData.structure?.sweeps) {
         SmcVpRenderer.drawLiquiditySweeps(ctx, series, timeScale, panel.tfData.structure.sweeps, plotW, plotH);
+      }
+      if (this.toggles.smc && panel.tfData.structure?.whale_reversals) {
+        SmcVpRenderer.drawWhaleReversals(ctx, series, timeScale, panel.tfData.structure.whale_reversals, plotW, plotH);
       }
       if (this.toggles.smc && panel.tfData.structure?.bos_choch) {
         for (const ev of panel.tfData.structure.bos_choch) {
@@ -872,16 +949,18 @@
         drawPoolSet(liqMap.long_liq_pools, false);
       }
 
-      // 5. Institutional Reference Levels (PDH / PDL / PWH / PWL / Session VWAP ±2σ)
+      // 5. Institutional Reference Levels (PDH / PDL / PWH / PWL / Session VWAP ±2σ / Trapped OI)
       const inst = this.snapshot.verdict?.institutional_intel || {};
+      const macRef = this.snapshot.macro || {};
       const sum = panel.tfData.summary || {};
       const refLines = [
-        { px: Number(inst.pdh || 0), lbl: 'PDH', col: 'rgba(250, 204, 21, 0.72)' },
-        { px: Number(inst.pdl || 0), lbl: 'PDL', col: 'rgba(250, 204, 21, 0.72)' },
-        { px: Number(inst.pwh || 0), lbl: 'PWH', col: 'rgba(168, 85, 247, 0.75)' },
-        { px: Number(inst.pwl || 0), lbl: 'PWL', col: 'rgba(168, 85, 247, 0.75)' },
+        { px: Number(inst.pdh_pdl?.pdh || inst.pdh || macRef.pdh || 0), lbl: 'PDH', col: 'rgba(250, 204, 21, 0.72)' },
+        { px: Number(inst.pdh_pdl?.pdl || inst.pdl || macRef.pdl || 0), lbl: 'PDL', col: 'rgba(250, 204, 21, 0.72)' },
+        { px: Number(inst.weekly_levels?.pwh || inst.pwh || macRef.pwh || 0), lbl: 'PWH', col: 'rgba(168, 85, 247, 0.75)' },
+        { px: Number(inst.weekly_levels?.pwl || inst.pwl || macRef.pwl || 0), lbl: 'PWL', col: 'rgba(168, 85, 247, 0.75)' },
         { px: Number(sum.vwap_upper_2sd || 0), lbl: 'VWAP +2σ', col: 'rgba(56, 189, 248, 0.50)' },
         { px: Number(sum.vwap_lower_2sd || 0), lbl: 'VWAP -2σ', col: 'rgba(56, 189, 248, 0.50)' },
+        { px: Number(inst.trapped_oi_price || 0), lbl: '🪤 TRAPPED OI', col: 'rgba(251, 146, 60, 0.88)' },
       ];
       ctx.save();
       ctx.font = '600 9px JetBrains Mono, monospace';

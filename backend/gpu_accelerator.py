@@ -445,8 +445,8 @@ class RTX4060TensorScanner:
             if score < 68.0:
                 continue
 
-            # Asymmetric 1:2.25+ R:R brackets with breathing room on TP1 (1.50R) so winners aren't choked early
-            stop_dist = max(1.08 * atr, px * 0.0038)
+            # v3.4: Minimum 0.62% stop floor prevents 3m noise + fee/tick tax from eating micro/mid slots
+            stop_dist = max(1.15 * atr, px * 0.0062)
             tp_dist = stop_dist * 2.25
             if side == "LONG":
                 sl = px - stop_dist
@@ -455,7 +455,10 @@ class RTX4060TensorScanner:
                 sl = px + stop_dist
                 tp = max(px * 0.1, px - tp_dist)
 
-            grade = "A+" if score >= 78.0 else ("A" if score >= 70.0 else "B")
+            # Calibrated GPU grade & win_prob so 3m tensor scans supplement rather than hijack 5m/15m Predicted Trades
+            grade = "A+" if (score >= 86.0 and rv >= 2.2) else ("A" if score >= 72.0 else "B")
+            cal_wp = round(min(71.5, 43.0 + score * 0.31), 1)
+            est_er = round(max(0.32, (cal_wp / 100.0) * 1.65 - (1.0 - cal_wp / 100.0)), 2)
             signals.append(
                 {
                     "symbol": sym,
@@ -463,14 +466,15 @@ class RTX4060TensorScanner:
                     "timeframe": "3m",
                     "grade": grade,
                     "score": round(score, 1),
-                    "win_prob_pct": round(min(86.0, 44.0 + score * 0.42), 1),
+                    "win_prob_pct": cal_wp,
+                    "expected_r": est_er,
                     "pred_atr_move": round(yhat, 3),
                     "rvol": round(rv, 2),
                     "delta_z": round(dz, 2),
                     "atr_pct": round(atr_pct, 3),
                     "entry_price": px,
                     "stop_loss": sl,
-                    "tp1": px + (0.67 * tp_dist if side == "LONG" else -0.67 * tp_dist),
+                    "tp1": px + (0.56 * tp_dist if side == "LONG" else -0.56 * tp_dist),
                     "tp2": tp,
                     "rr_ratio": 2.25,
                     "archetype": "GPU TENSOR SCALP",

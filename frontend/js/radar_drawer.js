@@ -51,7 +51,10 @@
           const isCol = drawer.classList.contains('collapsed');
           collapseBtn.textContent = isCol ? '▴' : '▾';
           if (!isCol) this.render();
-          setTimeout(() => window.PerpPulseCharts?.onTabReveal(), 200);
+          setTimeout(() => {
+            window.PerpPulseCharts?.onTabReveal();
+            if (window.PerpPulseScalpTab?.isActive) window.PerpPulseScalpTab.onTabReveal();
+          }, 200);
         });
       }
 
@@ -105,7 +108,7 @@
       const glCount = rows.filter((r) => getSq(r).action_side === 'LONG').length;
       const gsCount = rows.filter((r) => getSq(r).action_side === 'SHORT').length;
       const firingCount = rows.filter(
-        (r) => getSq(r).stage === 'FIRING' || r.anomalies.includes('SHORT_SQUEEZE') || r.anomalies.includes('LONG_SQUEEZE')
+        (r) => getSq(r).stage === 'FIRING' || (r.anomalies || []).includes('SHORT_SQUEEZE') || (r.anomalies || []).includes('LONG_SQUEEZE')
       ).length;
       const readyCount = rows.filter((r) => getSq(r).stage === 'GETTING_READY').length;
       const exhCount = rows.filter((r) => getSq(r).stage === 'EXHAUSTED').length;
@@ -134,7 +137,7 @@
         if (this.filter === 'GOING_LONG') return sq.action_side === 'LONG';
         if (this.filter === 'GOING_SHORT') return sq.action_side === 'SHORT';
         if (this.filter === 'FIRING' || this.filter === 'SHORT_SQUEEZE')
-          return sq.stage === 'FIRING' || r.anomalies.includes('SHORT_SQUEEZE') || r.anomalies.includes('LONG_SQUEEZE');
+          return sq.stage === 'FIRING' || (r.anomalies || []).includes('SHORT_SQUEEZE') || (r.anomalies || []).includes('LONG_SQUEEZE');
         if (this.filter === 'GETTING_READY') return sq.stage === 'GETTING_READY';
         if (this.filter === 'EXHAUSTED' || this.filter === 'LONG_SQUEEZE') return sq.stage === 'EXHAUSTED';
         if (this.filter === 'MOVERS')

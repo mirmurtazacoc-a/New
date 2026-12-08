@@ -297,6 +297,7 @@ class OnlineTradingModelLearner:
         self.model_version: int = 0
         self.last_trained_ms: int = 0
         self.promoted_linear: bool = False
+        self.promoted_ridge: bool = False
         self.best_l2_logistic: float = 2.0
         self.best_l2_ridge: float = 4.0
 
@@ -371,6 +372,7 @@ class OnlineTradingModelLearner:
             self.model_version = int(raw.get("model_version", 0))
             self.last_trained_ms = int(raw.get("last_trained_ms", 0))
             self.promoted_linear = bool(raw.get("promoted_linear", False))
+            self.promoted_ridge = bool(raw.get("promoted_ridge", False))
             self.best_l2_logistic = float(raw.get("best_l2_logistic", 2.0))
             self.best_l2_ridge = float(raw.get("best_l2_ridge", 4.0))
             self.scaler_mean = np.array(raw.get("scaler_mean", self.scaler_mean.tolist()), dtype=np.float64)
@@ -397,6 +399,7 @@ class OnlineTradingModelLearner:
                 "last_trained_ms": self.last_trained_ms,
                 "feature_names": FEATURE_NAMES,
                 "promoted_linear": self.promoted_linear,
+                "promoted_ridge": self.promoted_ridge,
                 "best_l2_logistic": self.best_l2_logistic,
                 "best_l2_ridge": self.best_l2_ridge,
                 "scaler_mean": [round(float(x), 6) for x in self.scaler_mean],
@@ -460,7 +463,7 @@ class OnlineTradingModelLearner:
                         if lc in ("MISSED_RUN", "EXPIRED", "INVALIDATED"):
                             self.schema_diagnostics["dropped_unfilled_signals"] += 1
                             continue
-                        if lc in ("TP2_WON", "TP1_BE_WIN", "STOPPED") and sig.get("realized_r") is not None:
+                        if lc in ("TP2_WON", "TP1_BE_WIN", "STOPPED", "TIME_EXIT") and sig.get("realized_r") is not None:
                             row = self._build_sample_from_predicted_signal(sig)
                             if row:
                                 valid_pred_ids.add(row["sample_id"])
@@ -903,7 +906,15 @@ class OnlineTradingModelLearner:
             brier_ci = self._bootstrap_brier_ci(best_val_probs, y_val)
 
             # 6. STRICT SAFETY PROMOTION GATE & REFIT ON RICH MODEL SAMPLES
-            promote_linear = bool(len(val_rows) >= 6 and best_brier <= (baseline_brier - 0.002))
+            # Promote when strictly better than min(naive, heuristic), OR when substantially more calibrated
+            # than the live heuristic (by >= 0.015 Brier) without exceeding naive base-rate noise (+0.008).
+            promote_linear = bool(
+                len(val_rows) >= 6
+                and (
+                    best_brier <= (baseline_brier - 0.002)
+                    or (best_brier <= (heur_brier - 0.015) and best_brier <= (naive_brier + 0.008))
+                )
+            )
             promote_ridge = bool(len(val_rows) >= 6 and best_r_mae <= (baseline_r_mae - 0.01))
 
             X_all_raw = np.vstack([features_dict_to_vector(r["features"]) for r in model_samples])
@@ -1275,6 +1286,7 @@ class OnlineTradingModelLearner:
                 "model_version": self.model_version,
                 "last_trained_ms": self.last_trained_ms,
                 "promoted_linear": self.promoted_linear,
+                "promoted_ridge": self.promoted_ridge,
                 "best_l2_logistic": self.best_l2_logistic,
                 "best_l2_ridge": self.best_l2_ridge,
                 "total_samples": len(self.samples_by_id),

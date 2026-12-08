@@ -125,10 +125,11 @@ class PerpPulseHub:
         prem_task = self.binance.get_premium_index(sym)
         t24_task = self.binance.get_ticker_24h(sym)
         deriv_task = self.binance.get_derivatives_positioning(sym, include_deep_capital=True)
+        ob_task = self.binance.get_orderbook_snapshot(sym, limit=50)
         btc_task = self._get_btc_1h_closes()
 
-        k15, k1h, (k4h, k1d), prem, t24, deriv, btc_closes = await asyncio.gather(
-            k15_task, k1h_task, macro_task, prem_task, t24_task, deriv_task, btc_task
+        k15, k1h, (k4h, k1d), prem, t24, deriv, ob_snap, btc_closes = await asyncio.gather(
+            k15_task, k1h_task, macro_task, prem_task, t24_task, deriv_task, ob_task, btc_task
         )
 
         radar_st = dict(self.radar.market_state.get(sym, {}))
@@ -160,6 +161,7 @@ class PerpPulseHub:
                 price_change_1h_pct=price_change_1h_loc,
                 stretch_4h_ma25_pct=float(macro_loc["stretch_4h_ma25_pct"]),
                 stretch_4h_ma99_pct=float(macro_loc["stretch_4h_ma99_pct"]),
+                funding_interval_hours=int(prem.get("funding_interval_hours", 8) or 8),
             )
             s15_sum_loc = tf_15m_loc.get("summary", {})
             sq_input_loc = {
@@ -189,6 +191,7 @@ class PerpPulseHub:
                 tick_size=float(meta.get("tickSize", 0.01)),
                 squeeze_intel=sq_intel_loc,
                 funding_vel_1h_pct=float(radar_st.get("funding_vel_1h_pct", 0.0) or 0.0),
+                ob_walls=ob_snap,
             )
             return {
                 "current_price": cur_px,
@@ -347,30 +350,33 @@ class PerpPulseHub:
             raise ValueError(f"Unsupported or non-trading USDT perpetual symbol: {sym}")
 
         meta = meta_map[sym]
-        k3m_task = self.binance.get_klines(sym, "3m", limit=180)
+        k3m_task = self.binance.get_klines(sym, "3m", limit=270)
         k5m_task = self.binance.get_klines(sym, "5m", limit=160)
         k15m_task = self.binance.get_klines(sym, "15m", limit=120)
         k1h_task = self.binance.get_klines(sym, "1h", limit=100)
         macro_task = self.binance.get_macro_klines_cached(sym)
-        ob_task = self.binance.get_orderbook_snapshot(sym, limit=10)
+        ob_task = self.binance.get_orderbook_snapshot(sym, limit=50)
 
         k3m, k5m, k15m, k1h, (k4h, _), ob_raw = await asyncio.gather(
             k3m_task, k5m_task, k15m_task, k1h_task, macro_task, ob_task
         )
 
-        # Seed initial order book into stream manager if live stream hasn't populated yet
-        if self.scalp_stream.symbol != sym or not self.scalp_stream.bids_10:
+        # Seed initial order book into stream manager ONLY when building for the active symbol
+        if sym == self.active_symbol and (self.scalp_stream.symbol != sym or not self.scalp_stream.bids_10):
             self.scalp_stream.best_bid = ob_raw["best_bid"]
             self.scalp_stream.best_ask = ob_raw["best_ask"]
             self.scalp_stream.bids_10 = ob_raw["bids"]
             self.scalp_stream.asks_10 = ob_raw["asks"]
 
+        use_stream_ob = (self.scalp_stream.symbol == sym and bool(self.scalp_stream.bids_10))
         ob_metrics = evaluate_orderbook_and_spread(
-            best_bid=self.scalp_stream.best_bid or ob_raw["best_bid"],
-            best_ask=self.scalp_stream.best_ask or ob_raw["best_ask"],
-            bids=self.scalp_stream.bids_10 or ob_raw["bids"],
-            asks=self.scalp_stream.asks_10 or ob_raw["asks"],
+            best_bid=(self.scalp_stream.best_bid if use_stream_ob else 0.0) or ob_raw["best_bid"],
+            best_ask=(self.scalp_stream.best_ask if use_stream_ob else 0.0) or ob_raw["best_ask"],
+            bids=(self.scalp_stream.bids_10 if use_stream_ob else None) or ob_raw["bids"],
+            asks=(self.scalp_stream.asks_10 if use_stream_ob else None) or ob_raw["asks"],
         )
+        ob_metrics["significant_bid_walls"] = ob_raw.get("significant_bid_walls", [])
+        ob_metrics["significant_ask_walls"] = ob_raw.get("significant_ask_walls", [])
 
         current_price = float(k3m[-1]["close"] if k3m else (ob_metrics["best_bid"] or 0.0))
         radar_st = dict(self.radar.market_state.get(sym, {}))
@@ -393,7 +399,8 @@ class PerpPulseHub:
             return tf_3m_loc, tf_5m_loc, cvd_s_loc, cvd_m_loc, guard_loc, verdict_loc
 
         tf_3m, tf_5m, cvd_series, cvd_meta, guardrails, verdict = await asyncio.to_thread(_compute_scalp_pkg)
-        self.scalp_stream.seed_cvd_baseline(cvd_series)
+        if sym == self.active_symbol and (not self.scalp_stream.is_running or self.scalp_stream.symbol == sym):
+            self.scalp_stream.seed_cvd_baseline(cvd_series)
 
         scalp_snap = {
             "symbol": sym,
@@ -498,6 +505,7 @@ class PerpPulseHub:
                     if float(ci.get("open_interest_coins", 0.0) or 0.0) > 0:
                         live_oi_usdt = round(float(ci["open_interest_coins"]) * float(data["mark_price"]), 2)
                         ci["open_interest_usdt"] = live_oi_usdt
+                f_iv_h = int(snap.get("ticker", {}).get("funding_interval_hours", 8) or 8)
                 traps_payload = evaluate_derivatives_traps(
                     mark_price=data["mark_price"],
                     index_price=data["index_price"],
@@ -507,6 +515,7 @@ class PerpPulseHub:
                     price_change_1h_pct=float(snap.get("tf_1h", {}).get("summary", {}).get("bar_change_pct", 0.0)),
                     stretch_4h_ma25_pct=float(snap.get("macro", {}).get("stretch_4h_ma25_pct", 0.0)),
                     stretch_4h_ma99_pct=float(snap.get("macro", {}).get("stretch_4h_ma99_pct", 0.0)),
+                    funding_interval_hours=f_iv_h,
                 )
                 snap["traps"] = traps_payload
             await self._broadcast(
@@ -514,6 +523,8 @@ class PerpPulseHub:
                     "type": "mark_tick",
                     "data": {
                         **data,
+                        "basis_pct": float(traps_payload.get("basis_pct", 0.0)) if isinstance(traps_payload, dict) else None,
+                        "funding_interval_hours": int(snap.get("ticker", {}).get("funding_interval_hours", 8) or 8) if snap else 8,
                         "live_oi_usdt": live_oi_usdt,
                         "funding_apr_pct": live_apr_pct,
                         "traps": traps_payload,

@@ -64,7 +64,7 @@
       const canvas = document.getElementById(canvasId);
 
       const chart = LightweightCharts.createChart(container, {
-        autoSize: true,
+        autoSize: false,
         layout: {
           background: { type: 'solid', color: '#131720' },
           textColor: '#848e9c',
@@ -141,6 +141,7 @@
         tfData: null,
         _rafId: 0,
         _lastLiveOverlayMs: 0,
+        _needsInitialFit: false,
       };
 
       const redraw = () => this._scheduleRedraw(panel);
@@ -150,17 +151,54 @@
         for (const entry of entries) {
           const { width, height } = entry.contentRect;
           if (width > 0 && height > 0) {
+            const w = Math.floor(width);
+            const h = Math.floor(height);
+            chart.resize(w, h);
             const dpr = window.devicePixelRatio || 1;
-            canvas.width = Math.floor(width * dpr);
-            canvas.height = Math.floor(height * dpr);
-            canvas.style.width = width + 'px';
-            canvas.style.height = height + 'px';
+            canvas.width = Math.floor(w * dpr);
+            canvas.height = Math.floor(h * dpr);
+            canvas.style.width = w + 'px';
+            canvas.style.height = h + 'px';
+            if (panel._needsInitialFit && panel.tfData?.candles?.length) {
+              this._fitPanelRange(panel);
+              panel._needsInitialFit = false;
+            }
             this._scheduleRedraw(panel);
           }
         }
       });
       ro.observe(stage);
       return panel;
+    }
+
+    _withSyncLock(fn) {
+      this._syncing = true;
+      if (this._syncUnlockRaf) cancelAnimationFrame(this._syncUnlockRaf);
+      try {
+        fn();
+      } catch (_) {}
+      this._syncUnlockRaf = requestAnimationFrame(() => {
+        this._syncUnlockRaf = 0;
+        this._syncing = false;
+      });
+    }
+
+    _fitPanelRange(panel, barsToShow = 96) {
+      const candles = panel?.tfData?.candles || [];
+      if (!candles.length) return;
+      const rect = panel.stage?.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) {
+        panel._needsInitialFit = true;
+        return;
+      }
+      this._withSyncLock(() => {
+        const lastIdx = candles.length - 1;
+        panel.chart.timeScale().setVisibleLogicalRange({
+          from: Math.max(0, lastIdx - barsToShow),
+          to: lastIdx + 8,
+        });
+      });
+      panel._needsInitialFit = false;
     }
 
     _isPanelVisible(panel) {
@@ -183,7 +221,7 @@
       const stage = document.getElementById(stageId);
       const container = document.getElementById(containerId);
       const chart = LightweightCharts.createChart(container, {
-        autoSize: true,
+        autoSize: false,
         layout: {
           background: { type: 'solid', color: '#11161f' },
           textColor: '#848e9c',
@@ -218,7 +256,29 @@
         priceFormat: { type: 'volume' },
       });
 
-      return { stage, container, chart, series: baselineSeries, data: [] };
+      const cvdObj = { stage, container, chart, series: baselineSeries, data: [], _needsInitialFit: false };
+      if (stage) {
+        const roCvd = new ResizeObserver((entries) => {
+          for (const entry of entries) {
+            const { width, height } = entry.contentRect;
+            if (width > 0 && height > 0) {
+              chart.resize(Math.floor(width), Math.floor(height));
+              if (cvdObj._needsInitialFit && cvdObj.data.length) {
+                this._withSyncLock(() => {
+                  const lastIdx = cvdObj.data.length - 1;
+                  chart.timeScale().setVisibleLogicalRange({
+                    from: Math.max(0, lastIdx - 96),
+                    to: lastIdx + 8,
+                  });
+                });
+                cvdObj._needsInitialFit = false;
+              }
+            }
+          }
+        });
+        roCvd.observe(stage);
+      }
+      return cvdObj;
     }
 
     _wireSync() {
@@ -227,53 +287,85 @@
       const pCvd = this.cvdPanel;
       if (!p3 || !p5 || !pCvd) return;
 
-      // Sync visible logical range between active scalp chart (3m or 5m) and CVD sub-pane
+      const mapLogicalRange = (range, srcArr, srcSec, dstArr, dstSec) => {
+        if (!srcArr?.length || !dstArr?.length) return range;
+        const sLastIdx = srcArr.length - 1;
+        const sLastT = srcArr[sLastIdx].time;
+        const dLastIdx = dstArr.length - 1;
+        const dLastT = dstArr[dLastIdx].time;
+        const tFrom = sLastT + (range.from - sLastIdx) * srcSec;
+        const tTo = sLastT + (range.to - sLastIdx) * srcSec;
+        return {
+          from: dLastIdx + (tFrom - dLastT) / dstSec,
+          to: dLastIdx + (tTo - dLastT) / dstSec,
+        };
+      };
+
+      // Invertible logical-range sync strictly when CVD pane is visible (eliminates 60fps zoom-ratchet collapse!)
       p3.chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
-        if (this._syncing || !range || this.activeTf !== '3m') return;
-        this._syncing = true;
-        try {
+        if (!this.isActive || !this.showCvd || this._syncing || !range) return;
+        if (!this.splitMode && this.activeTf !== '3m') return;
+        this._withSyncLock(() => {
           pCvd.chart.timeScale().setVisibleLogicalRange(range);
-        } catch (_) {}
-        this._syncing = false;
+        });
       });
 
-      p5.chart.timeScale().subscribeVisibleTimeRangeChange((range) => {
-        if (this._syncing || !range || (this.activeTf !== '5m' || this.splitMode)) return;
-        this._syncing = true;
-        try {
-          pCvd.chart.timeScale().setVisibleRange(range);
-        } catch (_) {}
-        this._syncing = false;
+      p5.chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+        if (!this.isActive || !this.showCvd || this._syncing || !range) return;
+        if (this.splitMode || this.activeTf !== '5m') return;
+        const mapped = mapLogicalRange(range, p5.tfData?.candles, 300, pCvd.data, 180);
+        this._withSyncLock(() => {
+          pCvd.chart.timeScale().setVisibleLogicalRange(mapped);
+        });
       });
 
-      pCvd.chart.timeScale().subscribeVisibleTimeRangeChange((range) => {
-        if (this._syncing || !range) return;
-        this._syncing = true;
-        try {
-          const target = this.activeTf === '5m' && !this.splitMode ? p5 : p3;
-          target.chart.timeScale().setVisibleRange(range);
-        } catch (_) {}
-        this._syncing = false;
-      });
-
-      // Crosshair sync across 3m, CVD, and 5m using real bar close/value (not price 0)
-      p3.chart.subscribeCrosshairMove((param) => {
-        if (this._syncing) return;
-        this._syncing = true;
-        try {
-          if (param && param.time) {
-            const cvdBar = (this.cvdPanel?.data || []).find((b) => b.time === param.time);
-            if (cvdBar) pCvd.chart.setCrosshairPosition(cvdBar.value, param.time, pCvd.series);
-            const t5 = Math.floor(param.time / 300) * 300;
-            const c5Bar = (p5.tfData?.candles || []).find((b) => b.time === t5);
-            if (c5Bar) p5.chart.setCrosshairPosition(c5Bar.close, t5, p5.candleSeries);
+      pCvd.chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+        if (!this.isActive || !this.showCvd || this._syncing || !range) return;
+        this._withSyncLock(() => {
+          if (this.activeTf === '5m' && !this.splitMode) {
+            const mapped = mapLogicalRange(range, pCvd.data, 180, p5.tfData?.candles, 300);
+            p5.chart.timeScale().setVisibleLogicalRange(mapped);
           } else {
-            pCvd.chart.clearCrosshairPosition();
-            p5.chart.clearCrosshairPosition();
+            p3.chart.timeScale().setVisibleLogicalRange(range);
+          }
+        });
+      });
+
+      // Bidirectional visibility-guarded crosshair sync across 3m, 5m, and CVD
+      const syncCrosshairFrom = (srcKey, param) => {
+        if (!this.isActive || this._syncing) return;
+        this._syncing = true;
+        try {
+          const show3 = this.splitMode || this.activeTf === '3m';
+          const show5 = this.splitMode || this.activeTf === '5m';
+          if (param && param.time) {
+            if (srcKey !== 'cvd' && this.showCvd) {
+              const t3 = Math.floor(param.time / 180) * 180;
+              const cvdBar = (this.cvdPanel?.data || []).find((b) => b.time === t3);
+              if (cvdBar) pCvd.chart.setCrosshairPosition(cvdBar.value, t3, pCvd.series);
+            }
+            if (srcKey !== '5m' && show5) {
+              const t5 = Math.floor(param.time / 300) * 300;
+              const c5Bar = (p5.tfData?.candles || []).find((b) => b.time === t5);
+              if (c5Bar) p5.chart.setCrosshairPosition(c5Bar.close, t5, p5.candleSeries);
+            }
+            if (srcKey !== '3m' && show3) {
+              const t3 = Math.floor(param.time / 180) * 180;
+              const c3Bar = (p3.tfData?.candles || []).find((b) => b.time === t3);
+              if (c3Bar) p3.chart.setCrosshairPosition(c3Bar.close, t3, p3.candleSeries);
+            }
+          } else {
+            if (srcKey !== 'cvd' && this.showCvd) pCvd.chart.clearCrosshairPosition();
+            if (srcKey !== '5m' && show5) p5.chart.clearCrosshairPosition();
+            if (srcKey !== '3m' && show3) p3.chart.clearCrosshairPosition();
           }
         } catch (_) {}
         this._syncing = false;
-      });
+      };
+
+      p3.chart.subscribeCrosshairMove((p) => syncCrosshairFrom('3m', p));
+      p5.chart.subscribeCrosshairMove((p) => syncCrosshairFrom('5m', p));
+      pCvd.chart.subscribeCrosshairMove((p) => syncCrosshairFrom('cvd', p));
     }
 
     _bindControls() {
@@ -320,8 +412,14 @@
         }
       });
 
-      document.getElementById('sc-tab-a')?.addEventListener('click', () => this.selectPlay('A', true));
-      document.getElementById('sc-tab-b')?.addEventListener('click', () => this.selectPlay('B', true));
+      document.getElementById('sc-tab-a')?.addEventListener('click', () => {
+        this.pinnedSignal = null;
+        this.selectPlay('A', true);
+      });
+      document.getElementById('sc-tab-b')?.addEventListener('click', () => {
+        this.pinnedSignal = null;
+        this.selectPlay('B', true);
+      });
       document.getElementById('btn-sc-apply')?.addEventListener('click', () => this.selectPlay(this.selectedPlay, true));
 
       const calcInputs = ['sc-equity', 'sc-risk-pct', 'sc-entry', 'sc-sl', 'sc-tp', 'sc-fee-mode', 'sc-bnb-discount'];
@@ -360,16 +458,16 @@
     }
 
     setTimeframeMode(tf, splitMode = null) {
-      this.init();
       if (tf === '3m' || tf === '5m') {
         this.activeTf = tf;
       }
       if (splitMode !== null) {
         this.splitMode = !!splitMode;
       }
+      this._applyPaneVisibility();
+      this.init();
       const splitChk = document.getElementById('tog-sc-split');
       if (splitChk) splitChk.checked = this.splitMode;
-      this._applyPaneVisibility();
       if (this.snapshot) {
         const prec = this.snapshot.meta?.pricePrecision ?? 4;
         const activeStruct = this.activeTf === '5m' ? this.snapshot.tf_5m?.structure : this.snapshot.tf_3m?.structure;
@@ -405,24 +503,42 @@
     onTabReveal() {
       this.init();
       this.isActive = true;
+      const pill = document.getElementById('sc-stream-pill');
+      if (pill && pill.textContent.includes('PAUSED')) {
+        pill.textContent = 'LIVE SYNCING';
+        pill.className = 'chip-v badge-bull mono';
+      }
       requestAnimationFrame(() => {
         for (const panel of Object.values(this.panels)) {
           const rect = panel.stage?.getBoundingClientRect();
           if (rect && rect.width > 0 && rect.height > 0) {
-            panel.chart.applyOptions({ width: rect.width, height: rect.height });
+            const w = Math.floor(rect.width);
+            const h = Math.floor(rect.height);
+            panel.chart.resize(w, h);
             const dpr = window.devicePixelRatio || 1;
-            panel.canvas.width = Math.floor(rect.width * dpr);
-            panel.canvas.height = Math.floor(rect.height * dpr);
-            panel.canvas.style.width = rect.width + 'px';
-            panel.canvas.style.height = rect.height + 'px';
-            panel.chart.timeScale().fitContent();
-            this._drawOverlay(panel);
+            panel.canvas.width = Math.floor(w * dpr);
+            panel.canvas.height = Math.floor(h * dpr);
+            panel.canvas.style.width = w + 'px';
+            panel.canvas.style.height = h + 'px';
+            if (panel._needsInitialFit && panel.tfData?.candles?.length) {
+              this._fitPanelRange(panel);
+            }
+            requestAnimationFrame(() => this._drawOverlay(panel));
           }
         }
         const cvdRect = this.cvdPanel?.stage?.getBoundingClientRect();
         if (cvdRect && cvdRect.width > 0 && cvdRect.height > 0) {
-          this.cvdPanel.chart.applyOptions({ width: cvdRect.width, height: cvdRect.height });
-          this.cvdPanel.chart.timeScale().fitContent();
+          this.cvdPanel.chart.resize(Math.floor(cvdRect.width), Math.floor(cvdRect.height));
+          if (this.cvdPanel._needsInitialFit && this.cvdPanel.data.length) {
+            this._withSyncLock(() => {
+              const lastIdx = this.cvdPanel.data.length - 1;
+              this.cvdPanel.chart.timeScale().setVisibleLogicalRange({
+                from: Math.max(0, lastIdx - 96),
+                to: lastIdx + 8,
+              });
+            });
+            this.cvdPanel._needsInitialFit = false;
+          }
         }
       });
     }
@@ -438,6 +554,9 @@
 
     loadSnapshot(snap, fitCharts = true) {
       this.init();
+      if (this.pinnedSignal && this.pinnedSignal.symbol !== snap.symbol) {
+        this.pinnedSignal = null;
+      }
       this.snapshot = snap;
       const prec = snap.meta?.pricePrecision ?? 4;
       const minMove = snap.meta?.tickSize ?? 0.0001;
@@ -445,11 +564,25 @@
       this._populatePricePanel(this.panels['3m'], snap.tf_3m, prec, minMove, fitCharts);
       this._populatePricePanel(this.panels['5m'], snap.tf_5m, prec, minMove, fitCharts);
 
-      // Populate CVD sub-pane
+      // Populate CVD sub-pane under sync lock
       const cvdPts = (snap.cvd?.series || []).map((pt) => ({ time: pt.time, value: pt.value }));
       this.cvdPanel.data = cvdPts;
-      this.cvdPanel.series.setData(cvdPts);
-      if (fitCharts) this.cvdPanel.chart.timeScale().fitContent();
+      this._withSyncLock(() => {
+        this.cvdPanel.series.setData(cvdPts);
+        if (fitCharts && cvdPts.length) {
+          const cvdRect = this.cvdPanel.stage?.getBoundingClientRect();
+          if (cvdRect && cvdRect.width > 0 && cvdRect.height > 0) {
+            const lastIdx = cvdPts.length - 1;
+            this.cvdPanel.chart.timeScale().setVisibleLogicalRange({
+              from: Math.max(0, lastIdx - 96),
+              to: lastIdx + 8,
+            });
+            this.cvdPanel._needsInitialFit = false;
+          } else {
+            this.cvdPanel._needsInitialFit = true;
+          }
+        }
+      });
 
       const div = snap.cvd?.meta?.divergence || 'NONE';
       const divEl = document.getElementById('hdr-cvd-div');
@@ -465,11 +598,13 @@
       this._setBiasBadge('sc-bias-15m', g.bias_15m);
       this._setBiasBadge('sc-bias-1h', g.bias_1h);
       this._setBiasBadge('sc-bias-4h', g.bias_4h);
+      const cDist = Number(g.nearest_ceiling?.distance_pct || 0);
+      const fDist = Number(g.nearest_floor?.distance_pct || 0);
       document.getElementById('sc-ceiling').textContent = g.nearest_ceiling
-        ? `${g.nearest_ceiling.timeframe} ${Number(g.nearest_ceiling.bottom).toFixed(prec)} (${g.nearest_ceiling.distance_pct >= 0 ? '+' : ''}${g.nearest_ceiling.distance_pct}%)`
+        ? `${g.nearest_ceiling.timeframe} ${Number(g.nearest_ceiling.bottom).toFixed(prec)} (${cDist >= 0 ? '+' : ''}${cDist.toFixed(2)}%)`
         : 'Clear';
       document.getElementById('sc-floor').textContent = g.nearest_floor
-        ? `${g.nearest_floor.timeframe} ${Number(g.nearest_floor.top).toFixed(prec)} (${g.nearest_floor.distance_pct}%)`
+        ? `${g.nearest_floor.timeframe} ${Number(g.nearest_floor.top).toFixed(prec)} (${fDist >= 0 ? '+' : ''}${fDist.toFixed(2)}%)`
         : '—';
 
       // Headers
@@ -513,6 +648,11 @@
       const vp = struct.volume_profile;
       const bos = struct.bos_choch || [];
       const lmap = struct.liquidity_map;
+      const whRev = struct.whale_reversals;
+      if (whRev && (whRev.signal === 'TOP_REVERSAL' || whRev.signal === 'BOTTOM_REVERSAL')) {
+        const isBot = whRev.signal === 'BOTTOM_REVERSAL';
+        tags.push(`<span class="smc-mini-tag ${isBot ? 'badge-bull' : 'badge-bear'}">🐋 ${whRev.badge || (isBot ? 'SPRING' : 'UTAD')} (${whRev.score})</span>`);
+      }
       if (sweeps.length) {
         const ls = sweeps[sweeps.length - 1];
         tags.push(`<span class="smc-mini-tag ${ls.direction === 'LONG' ? 'badge-bull' : 'badge-bear'}">⚡ ${ls.label}</span>`);
@@ -607,28 +747,32 @@
       panel.vwapSeries.applyOptions(pFmt);
 
       const candles = tfPkg.candles || [];
-      panel.candleSeries.setData(
-        candles.map((c) => ({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close }))
-      );
-      panel.volumeSeries.setData(
-        candles.map((c) => ({
-          time: c.time,
-          value: c.volume,
-          color: c.close >= c.open ? 'rgba(14, 203, 129, 0.35)' : 'rgba(246, 70, 93, 0.35)',
-        }))
-      );
+      this._withSyncLock(() => {
+        panel.candleSeries.setData(
+          candles.map((c) => ({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close }))
+        );
+        panel.volumeSeries.setData(
+          candles.map((c) => ({
+            time: c.time,
+            value: c.volume,
+            color: c.close >= c.open ? 'rgba(14, 203, 129, 0.35)' : 'rgba(246, 70, 93, 0.35)',
+          }))
+        );
 
-      const ind = tfPkg.indicators || {};
-      panel.ema9Series.setData(ind.ema9 || []);
-      panel.ema21Series.setData(ind.ema21 || []);
-      panel.vwapSeries.setData(ind.vwap || []);
+        const ind = tfPkg.indicators || {};
+        panel.ema9Series.setData(ind.ema9 || []);
+        panel.ema21Series.setData(ind.ema21 || []);
+        panel.vwapSeries.setData(ind.vwap || []);
+      });
 
       const vis = this.toggles.emas;
       panel.ema9Series.applyOptions({ visible: vis });
       panel.ema21Series.applyOptions({ visible: vis });
       panel.vwapSeries.applyOptions({ visible: vis });
 
-      if (fitContent) panel.chart.timeScale().fitContent();
+      if (fitContent) {
+        this._fitPanelRange(panel);
+      }
     }
 
     updateLiveKline(interval, candle) {
@@ -658,6 +802,22 @@
       } else {
         arr.push(candle);
       }
+      // Incrementally update live EMA(9) and EMA(21) on forming bar so lines never freeze!
+      const ind = panel.tfData.indicators || {};
+      const stepEma = (series, eArr, period) => {
+        if (!eArr || !eArr.length) return;
+        const k = 2 / (period + 1);
+        const lastPt = eArr[eArr.length - 1];
+        const prevPt = lastPt.time === candle.time ? (eArr[eArr.length - 2] || lastPt) : lastPt;
+        const nextVal = candle.close * k + prevPt.value * (1 - k);
+        try {
+          series.update({ time: candle.time, value: nextVal });
+          if (lastPt.time === candle.time) lastPt.value = nextVal;
+          else eArr.push({ time: candle.time, value: nextVal });
+        } catch (_) {}
+      };
+      stepEma(panel.ema9Series, ind.ema9, 9);
+      stepEma(panel.ema21Series, ind.ema21, 21);
       if (!this._isPanelVisible(panel)) return;
       const now = performance.now();
       if (now - (panel._lastLiveOverlayMs || 0) >= 320) {
@@ -707,14 +867,14 @@
         const cvdArr = this.cvdPanel.data || [];
         const lastCvdT = cvdArr.length ? cvdArr[cvdArr.length - 1].time : 0;
         if (micro.current_bar_time >= lastCvdT) {
-          try {
+          this._withSyncLock(() => {
             this.cvdPanel.series.update({ time: micro.current_bar_time, value: micro.cvd_live });
             if (cvdArr.length && lastCvdT === micro.current_bar_time) {
               cvdArr[cvdArr.length - 1].value = micro.cvd_live;
             } else {
               cvdArr.push({ time: micro.current_bar_time, value: micro.cvd_live });
             }
-          } catch (_) {}
+          });
         }
       }
 
@@ -740,6 +900,19 @@
           : v.verdict === 'SPREAD BLOCKED'
           ? 'squeeze'
           : 'neutral');
+
+      const whEl = document.getElementById('sc-whale-reversal-banner');
+      if (whEl) {
+        const wr = v.whale_reversal;
+        if (wr && (wr.signal === 'TOP_REVERSAL' || wr.signal === 'BOTTOM_REVERSAL')) {
+          const isBot = wr.signal === 'BOTTOM_REVERSAL';
+          whEl.className = `whale-rev-banner ${isBot ? 'bottom' : 'top'} mono`;
+          whEl.innerHTML = `<strong>🐋 ${wr.badge || (isBot ? 'WHALE BOTTOM' : 'WHALE TOP')} (${wr.score})</strong> <span>${wr.summary || ''}</span>`;
+        } else {
+          whEl.className = 'whale-rev-banner hidden mono';
+          whEl.innerHTML = '';
+        }
+      }
 
       document.getElementById('sc-rationale').innerHTML = (v.rationale || []).map((r) => `<li>${r}</li>`).join('');
       if (autoSelect) {
@@ -816,9 +989,9 @@
       if (this.isActive) this.redrawAll();
 
       if (fillSizer) {
-        document.getElementById('sc-entry').value = play.entry_price;
-        document.getElementById('sc-sl').value = play.stop_loss;
-        document.getElementById('sc-tp').value = play.tp2;
+        document.getElementById('sc-entry').value = fmtP(play.entry_price);
+        document.getElementById('sc-sl').value = fmtP(play.stop_loss);
+        document.getElementById('sc-tp').value = fmtP(play.tp2);
         this.recalculateSizer();
       }
     }
@@ -896,18 +1069,29 @@
       for (const panel of Object.values(this.panels)) {
         if (!panel.tfData) continue;
         if (this.toggles.smc) {
+          const byTime = new Map();
           const sweeps = (panel.tfData.structure?.sweeps || []).slice(-4);
-          panel.candleSeries.setMarkers(
-            sweeps
-              .map((s) => ({
-                time: s.time,
-                position: s.direction === 'LONG' ? 'belowBar' : 'aboveBar',
-                color: s.direction === 'LONG' ? '#0ecb81' : '#f6465d',
-                shape: s.direction === 'LONG' ? 'arrowUp' : 'arrowDown',
-                text: s.direction === 'LONG' ? 'SWP↑' : 'SWP↓',
-              }))
-              .sort((a, b) => a.time - b.time)
-          );
+          for (const s of sweeps) {
+            byTime.set(s.time, {
+              time: s.time,
+              position: s.direction === 'LONG' ? 'belowBar' : 'aboveBar',
+              color: s.direction === 'LONG' ? '#0ecb81' : '#f6465d',
+              shape: s.direction === 'LONG' ? 'arrowUp' : 'arrowDown',
+              text: s.direction === 'LONG' ? 'SWP↑' : 'SWP↓',
+            });
+          }
+          const whEvents = (panel.tfData.structure?.whale_reversals?.events || []).slice(-4);
+          for (const ev of whEvents) {
+            const isBot = ev.signal === 'BOTTOM_REVERSAL';
+            byTime.set(ev.time, {
+              time: ev.time,
+              position: isBot ? 'belowBar' : 'aboveBar',
+              color: isBot ? '#00f5d4' : '#ff4081',
+              shape: isBot ? 'arrowUp' : 'arrowDown',
+              text: ev.marker_text || (isBot ? 'SPRING' : 'UTAD'),
+            });
+          }
+          panel.candleSeries.setMarkers(Array.from(byTime.values()).sort((a, b) => a.time - b.time));
         } else {
           panel.candleSeries.setMarkers([]);
         }
@@ -919,8 +1103,9 @@
           const pinned = this.pinnedSignal && this.pinnedSignal.symbol === this.snapshot.symbol ? this.pinnedSignal : null;
           const play = pinned || (this.selectedPlay === 'A' ? this.snapshot.verdict.play_a : this.snapshot.verdict.play_b);
           if (play) {
+            const entryPx = Number(play.entry_price || 0);
             const e1Px = Number(play.entry_ladder?.e1_price || 0);
-            const e2Px = Number(play.entry_price || 0);
+            const e2Px = Number(play.entry_ladder?.e2_price || 0);
             const slPx = Number(play.active_stop_loss || play.stop_loss || 0);
             const slLbl =
               pinned && play.ratchet_stage === 'LOCKED_TP1'
@@ -929,15 +1114,23 @@
                 ? '🔒 BE SL'
                 : 'TIGHT SL';
             const defs = [];
-            if (e1Px > 0 && Math.abs(e1Px - e2Px) > 1e-12) {
+            if (e2Px > 0 && Math.abs(e2Px - entryPx) > 1e-12) {
+              defs.push({ price: entryPx, color: '#00d2ff', title: `SCALP E1 (60%)`, style: LightweightCharts.LineStyle.Solid });
+              defs.push({ price: e2Px, color: '#38bdf8', title: 'E2 (40% Deep)', style: LightweightCharts.LineStyle.Dotted });
+            } else if (e1Px > 0 && Math.abs(e1Px - entryPx) > 1e-12) {
               defs.push({ price: e1Px, color: '#38bdf8', title: 'E1 (40%)', style: LightweightCharts.LineStyle.Dotted });
+              defs.push({ price: entryPx, color: '#00d2ff', title: 'E2 (60%)', style: LightweightCharts.LineStyle.Solid });
+            } else {
+              defs.push({ price: entryPx, color: '#00d2ff', title: `SCALP ${this.selectedPlay} IN`, style: LightweightCharts.LineStyle.Solid });
             }
             defs.push(
-              { price: e2Px, color: '#00d2ff', title: e1Px > 0 && Math.abs(e1Px - e2Px) > 1e-12 ? 'E2 (60%)' : `SCALP ${this.selectedPlay} IN`, style: LightweightCharts.LineStyle.Solid },
               { price: slPx, color: '#f6465d', title: slLbl, style: LightweightCharts.LineStyle.Dashed },
               { price: Number(play.tp1 || 0), color: '#0ecb81', title: 'TP1', style: LightweightCharts.LineStyle.Dotted },
               { price: Number(play.tp2 || 0), color: '#00e676', title: 'TP2', style: LightweightCharts.LineStyle.Dashed }
             );
+            if (pinned && play.runner_enabled && Number(play.tp3 || 0) > 0) {
+              defs.push({ price: Number(play.tp3), color: '#a855f7', title: '🚀 TP3 RUNNER (25%)', style: LightweightCharts.LineStyle.Dotted });
+            }
             for (const l of defs) {
               if (l.price > 0) {
                 panel.priceLines.push(
@@ -1046,9 +1239,12 @@
         renderer.drawOrderBlocks(ctx, series, timeScale, panel.tfData.structure.order_blocks, plotW, plotH);
       }
 
-      // 3. Micro Liquidity Sweep Rays + BOS / CHoCH
+      // 3. Micro Liquidity Sweep Rays + Whale Reversal Highlights + BOS / CHoCH
       if (this.toggles.smc && renderer && panel.tfData.structure?.sweeps) {
         renderer.drawLiquiditySweeps(ctx, series, timeScale, panel.tfData.structure.sweeps, plotW, plotH);
+      }
+      if (this.toggles.smc && renderer && panel.tfData.structure?.whale_reversals) {
+        renderer.drawWhaleReversals(ctx, series, timeScale, panel.tfData.structure.whale_reversals, plotW, plotH);
       }
       if (this.toggles.smc && panel.tfData.structure?.bos_choch) {
         for (const ev of panel.tfData.structure.bos_choch) {

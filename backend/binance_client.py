@@ -88,6 +88,81 @@ def parse_ws_kline(k: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def compute_trapped_oi_and_washout(
+    hist_15m: List[Dict[str, Any]],
+    oi_delta_15m_pct: float,
+    oi_delta_1h_pct: float,
+) -> Dict[str, Any]:
+    """
+    Whale-Brain v3.3 Detector:
+      1) Finds the exact price (`trapped_oi_price`) where heavy new Open Interest piled in over the last 3h
+         and checks if those leveraged traders are now underwater (>= 0.55% offside).
+      2) Classifies `oi_washout_regime` (`OI_FLUSH_WASHOUT` vs `OI_STILL_INFLATING`) to block premature knife-catching.
+    """
+    trapped_regime = "NONE"
+    trapped_px: Optional[float] = None
+    trapped_usd = 0.0
+    trapped_lbl = ""
+
+    valid_pts: List[Tuple[float, float, float]] = []
+    for row in hist_15m or []:
+        c = float(row.get("sumOpenInterest", 0.0) or 0.0)
+        v = float(row.get("sumOpenInterestValue", 0.0) or 0.0)
+        if c > 0 and v > 0:
+            valid_pts.append((c, v, v / c))
+
+    if len(valid_pts) >= 3:
+        cur_c, cur_v, cur_px = valid_pts[-1]
+        best_surge_pct = 0.0
+        best_px = 0.0
+        best_usd = 0.0
+        for i in range(1, len(valid_pts)):
+            prev_c, _, _ = valid_pts[i - 1]
+            c_i, _, px_i = valid_pts[i]
+            d1_pct = ((c_i - prev_c) / prev_c) * 100.0 if prev_c > 0 else 0.0
+            d2_pct = 0.0
+            px_2 = px_i
+            usd_added = max(0.0, (c_i - prev_c) * px_i)
+            if i >= 2 and valid_pts[i - 2][0] > 0:
+                c_prev2 = valid_pts[i - 2][0]
+                d2_pct = ((c_i - c_prev2) / c_prev2) * 100.0
+                px_2 = (valid_pts[i - 1][2] + px_i) / 2.0
+                usd_added = max(usd_added, max(0.0, (c_i - c_prev2) * px_2))
+            eff_surge = max(d1_pct, d2_pct * 0.72)
+            if (d1_pct >= 1.2 or d2_pct >= 2.2) and eff_surge > best_surge_pct:
+                best_surge_pct = eff_surge
+                best_px = px_i if d1_pct >= d2_pct * 0.72 else px_2
+                best_usd = usd_added
+
+        if best_px > 0 and cur_px > 0:
+            usd_tag = f"${best_usd / 1e6:.1f}M" if best_usd >= 1_000_000 else f"${best_usd / 1e3:.0f}K"
+            if cur_px <= best_px * 0.9945:
+                trapped_regime = "TRAPPED_LONGS_UNDERWATER"
+                trapped_px = round(best_px, 8)
+                trapped_usd = round(best_usd, 2)
+                trapped_lbl = f"🪤 Trapped Longs @ {best_px:.5g} ({usd_tag} OI underwater)"
+            elif cur_px >= best_px * 1.0055:
+                trapped_regime = "TRAPPED_SHORTS_UNDERWATER"
+                trapped_px = round(best_px, 8)
+                trapped_usd = round(best_usd, 2)
+                trapped_lbl = f"🪤 Trapped Shorts @ {best_px:.5g} ({usd_tag} OI underwater)"
+
+    if oi_delta_1h_pct <= -2.2 or oi_delta_15m_pct <= -1.2:
+        washout_regime = "OI_FLUSH_WASHOUT"
+    elif oi_delta_1h_pct >= 2.0 and oi_delta_15m_pct >= 0.4:
+        washout_regime = "OI_STILL_INFLATING"
+    else:
+        washout_regime = "NEUTRAL"
+
+    return {
+        "trapped_oi_regime": trapped_regime,
+        "trapped_oi_price": trapped_px,
+        "trapped_oi_usd": trapped_usd,
+        "trapped_oi_label": trapped_lbl,
+        "oi_washout_regime": washout_regime,
+    }
+
+
 class BinanceFuturesClient:
     """Rate-limit-aware async client for public Binance USD-M Futures endpoints."""
 
@@ -276,7 +351,7 @@ class BinanceFuturesClient:
         raw = await self._get(
             "/fapi/v1/klines",
             params={"symbol": symbol.upper(), "interval": interval, "limit": limit},
-            allow_when_heavy=interval in ("15m", "1h"),
+            allow_when_heavy=interval in ("3m", "5m", "15m", "1h"),
         )
         if not isinstance(raw, list):
             return []
@@ -375,7 +450,7 @@ class BinanceFuturesClient:
         oi_now_task = self._get("/fapi/v1/openInterest", params={"symbol": sym}, allow_when_heavy=include_deep_capital)
         oi_hist_15m_task = self._get(
             "/futures/data/openInterestHist",
-            params={"symbol": sym, "period": "15m", "limit": 6},
+            params={"symbol": sym, "period": "15m", "limit": 12},
             allow_when_heavy=include_deep_capital,
         )
         oi_hist_5m_task = self._get(
@@ -506,9 +581,14 @@ class BinanceFuturesClient:
             if (b_1h + s_1h) > 0:
                 perp_buy_pct_1h = (b_1h / (b_1h + s_1h)) * 100.0
 
-        # Lightweight cached Whale vs Crowd L/S & Spot 1H CVD Flow (skip duplicate L/S fetch when include_deep_capital=True!)
+        # Lightweight cached Whale vs Crowd L/S & Spot 1H CVD Flow (reuse cached L/S as fallback when include_deep_capital=True!)
         if include_deep_capital:
-            ls_info = {"has_ls_data": False, "whale_long_pct": 50.0, "whale_short_pct": 50.0, "whale_ls_ratio": 1.0, "crowd_long_pct": 50.0, "crowd_short_pct": 50.0, "crowd_ls_ratio": 1.0}
+            cached_ls = self._ls_ratio_cache.get(sym)
+            ls_info = (
+                dict(cached_ls[1])
+                if cached_ls
+                else {"has_ls_data": False, "whale_long_pct": 50.0, "whale_short_pct": 50.0, "whale_ls_ratio": 1.0, "crowd_long_pct": 50.0, "crowd_short_pct": 50.0, "crowd_ls_ratio": 1.0}
+            )
             spot_flow = await self._fetch_spot_1h_flow_safe(sym)
         else:
             ls_info, spot_flow = await asyncio.gather(
@@ -555,6 +635,8 @@ class BinanceFuturesClient:
                 spot_perp_regime = "SPOT_LED_DUMP"
                 spot_perp_label = f"🔴 Spot+Perp Synced Selling ({100 - spot_buy_pct_1h:.0f}% Sellers)"
 
+        whale_oi_intel = compute_trapped_oi_and_washout(hist, oi_delta_15m_pct, oi_delta_1h_pct)
+
         snapshot: Dict[str, Any] = {
             "open_interest_coins": oi_coins,
             "open_interest_usdt": round(oi_usdt, 2),
@@ -562,6 +644,11 @@ class BinanceFuturesClient:
             "oi_delta_15m_pct": round(oi_delta_15m_pct, 3),
             "oi_delta_1h_pct": round(oi_delta_1h_pct, 3),
             "oi_delta_1h_usd": round(oi_delta_1h_usd, 2),
+            "trapped_oi_regime": whale_oi_intel["trapped_oi_regime"],
+            "trapped_oi_price": whale_oi_intel["trapped_oi_price"],
+            "trapped_oi_usd": whale_oi_intel["trapped_oi_usd"],
+            "trapped_oi_label": whale_oi_intel["trapped_oi_label"],
+            "oi_washout_regime": whale_oi_intel["oi_washout_regime"],
             "oi_delta_24h_pct": round(oi_delta_24h_pct, 2),
             "oi_delta_24h_usd": round(oi_delta_24h_usd, 2),
             "oi_delta_7d_pct": round(oi_delta_7d_pct, 2),

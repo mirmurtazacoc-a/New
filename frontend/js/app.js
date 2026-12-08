@@ -423,13 +423,19 @@
 
     async _fetchScalpSnapshot(symbol, fitCharts = true) {
       const targetSym = symbol.toUpperCase();
+      this._scalpReqSeq = (this._scalpReqSeq || 0) + 1;
+      const reqId = this._scalpReqSeq;
       try {
         const res = await fetch(`/api/scalp/snapshot?symbol=${encodeURIComponent(targetSym)}`);
         const data = await res.json();
-        if (this.activeSymbol !== targetSym) return;
+        if (reqId !== this._scalpReqSeq || this.activeSymbol !== targetSym) return;
         if (res.ok && !data.error) {
           window.PerpPulseScalpTab.loadSnapshot(data, fitCharts);
-          window.PerpPulseScalpTab.onTabReveal();
+          if (this._isScalpActive()) {
+            window.PerpPulseScalpTab.onTabReveal();
+          }
+        } else if (this._isScalpActive()) {
+          this._showToast(`Scalp Chart Warning: ${data.error || 'Temporary rate limit — retrying'}`);
         }
       } catch (err) {
         console.error('Scalp snapshot fetch failed:', err);
@@ -838,6 +844,11 @@
       const vp = struct.volume_profile;
       const fvgs = struct.fvgs || [];
       const div = struct.rsi_divergence;
+      const whRev = struct.whale_reversals;
+      if (whRev && (whRev.signal === 'TOP_REVERSAL' || whRev.signal === 'BOTTOM_REVERSAL')) {
+        const isBot = whRev.signal === 'BOTTOM_REVERSAL';
+        pills.push(`<span class="smc-mini-tag ${isBot ? 'badge-bull' : 'badge-bear'}">🐋 ${whRev.badge || (isBot ? 'SPRING' : 'UTAD')} (${whRev.score})</span>`);
+      }
       if (sweeps.length) {
         const ls = sweeps[sweeps.length - 1];
         pills.push(`<span class="smc-mini-tag ${ls.direction === 'LONG' ? 'badge-bull' : 'badge-bear'}">⚡ ${ls.label}</span>`);
@@ -953,6 +964,19 @@
       else if (verdict.verdict === 'HIGH-RISK SQUEEZE') vBadge.className = 'verdict-pill squeeze';
       else vBadge.className = 'verdict-pill neutral';
 
+      const whBanner = document.getElementById('whale-reversal-banner');
+      if (whBanner) {
+        const wr = verdict.institutional_intel?.whale_reversal;
+        if (wr && (wr.signal === 'TOP_REVERSAL' || wr.signal === 'BOTTOM_REVERSAL')) {
+          const isBot = wr.signal === 'BOTTOM_REVERSAL';
+          whBanner.className = `whale-rev-banner ${isBot ? 'bottom' : 'top'} mono`;
+          whBanner.innerHTML = `<strong>🐋 ${wr.badge || (isBot ? 'WHALE BOTTOM' : 'WHALE TOP')} (${wr.score})</strong> <span>${wr.summary || ''}</span>`;
+        } else {
+          whBanner.className = 'whale-rev-banner hidden mono';
+          whBanner.innerHTML = '';
+        }
+      }
+
       const ul = document.getElementById('verdict-rationale');
       ul.innerHTML = (verdict.rationale || []).map((r) => `<li>${r}</li>`).join('');
 
@@ -990,15 +1014,22 @@
       const fmtP = (val) => (Number.isFinite(Number(val)) ? Number(val).toFixed(prec) : '—');
       document.getElementById('play-trigger').textContent = play.trigger;
       const lad = play.entry_ladder;
-      const e1Str = lad && lad.e1_price ? fmtP(lad.e1_price) : '';
-      const e2Str = fmtP(play.entry_price);
+      const entryNum = Number(play.entry_price || 0);
+      const e1Num = Number(lad?.e1_price || 0);
+      const e2Num = Number(lad?.e2_price || 0);
+      const hasDeepE2 = e2Num > 0 && Math.abs(e2Num - entryNum) > 1e-12;
+      const hasLegacyE1 = !hasDeepE2 && e1Num > 0 && Math.abs(e1Num - entryNum) > 1e-12;
+      const entryStr = fmtP(entryNum);
+      const e1Str = hasLegacyE1 ? fmtP(e1Num) : entryStr;
+      const e2Str = hasDeepE2 ? fmtP(e2Num) : entryStr;
       const slStr = fmtP(play.stop_loss);
       const tp1Str = fmtP(play.tp1);
       const tp2Str = fmtP(play.tp2);
-      document.getElementById('play-entry-zone').textContent =
-        lad && lad.e1_price && Number(lad.e1_price) !== Number(play.entry_price)
-          ? `40% @ ${e1Str} • 60% @ ${e2Str}`
-          : `${e2Str} (${fmtP(play.entry_zone?.[0])}–${fmtP(play.entry_zone?.[1])})`;
+      document.getElementById('play-entry-zone').textContent = hasDeepE2
+        ? `60% @ ${entryStr} • 40% @ ${e2Str}`
+        : hasLegacyE1
+        ? `40% @ ${e1Str} • 60% @ ${entryStr}`
+        : `${entryStr} (${fmtP(play.entry_zone?.[0])}–${fmtP(play.entry_zone?.[1])})`;
       document.getElementById('play-sl').textContent = slStr;
       document.getElementById('play-tp1').textContent = tp1Str;
       document.getElementById('play-tp2').textContent = tp2Str;
@@ -1013,16 +1044,17 @@
           b.dataset.copyLabel = lbl;
         }
       };
-      setCopy('btn-copy-entry', e2Str, `${this.activeSymbol} Entry`);
+      setCopy('btn-copy-entry', entryStr, `${this.activeSymbol} Entry`);
       setCopy('btn-copy-sl', slStr, `${this.activeSymbol} SL`);
       setCopy('btn-copy-tp1', tp1Str, `${this.activeSymbol} TP1`);
       setCopy('btn-copy-tp2', tp2Str, `${this.activeSymbol} TP2`);
       const ticketBtn = document.getElementById('btn-copy-ticket');
       if (ticketBtn) {
-        const ladTxt =
-          lad && lad.e1_price && Number(lad.e1_price) !== Number(play.entry_price)
-            ? `E1 (40%): ${e1Str}, E2 (60%): ${e2Str}`
-            : `Limit Entry: ${e2Str}`;
+        const ladTxt = hasDeepE2
+          ? `E1 (60%): ${entryStr}, E2 (40% Deep): ${e2Str}`
+          : hasLegacyE1
+          ? `E1 (40%): ${e1Str}, E2 (60%): ${entryStr}`
+          : `Limit Entry: ${entryStr}`;
         ticketBtn.dataset.copyVal = `${this.activeSymbol} ${play.side} | ${ladTxt} | Mark SL: ${slStr} | TP1 (50%): ${tp1Str} | TP2: ${tp2Str} | Max Lev: ${play.max_leverage}x`;
         ticketBtn.dataset.copyLabel = `${this.activeSymbol} Ticket`;
       }
@@ -1253,7 +1285,9 @@
               if (td.mark_price !== undefined) this.snapshot.ticker.mark_price = td.mark_price;
               if (td.index_price !== undefined) this.snapshot.ticker.index_price = td.index_price;
               if (td.funding_rate_pct !== undefined) this.snapshot.ticker.funding_rate_pct = td.funding_rate_pct;
-              if (td.next_funding_time_ms !== undefined) this.snapshot.ticker.next_funding_time_ms = td.next_funding_time_ms;
+              if (td.next_funding_ms !== undefined) this.snapshot.ticker.next_funding_ms = td.next_funding_ms;
+              if (td.basis_pct !== undefined && td.basis_pct !== null) this.snapshot.ticker.basis_pct = td.basis_pct;
+              if (td.funding_interval_hours !== undefined) this.snapshot.ticker.funding_interval_hours = td.funding_interval_hours;
               this._renderTopTicker(this.snapshot.ticker, this.snapshot.meta?.pricePrecision ?? 4);
               if (td.live_oi_usdt && this.snapshot.coin_intel) {
                 this.snapshot.coin_intel.open_interest_usdt = td.live_oi_usdt;
@@ -1267,7 +1301,7 @@
                 const aprEl = document.getElementById('ci-carry-apr');
                 if (aprEl) {
                   aprEl.textContent = `${apr >= 0 ? '+' : ''}${apr.toFixed(1)}% APR`;
-                  aprEl.className = `v mono ${apr > 0 ? 'bear-txt' : apr < 0 ? 'bull-txt' : ''}`;
+                  aprEl.className = `v mono ${apr >= 35 ? 'bear-txt' : apr <= -15 ? 'bull-txt' : ''}`;
                 }
               }
               if (td.traps) this._renderTrapPills(td.traps, this.snapshot.squeeze_intel);

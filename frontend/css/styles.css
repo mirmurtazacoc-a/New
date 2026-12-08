@@ -1791,15 +1791,16 @@ body {
 }
 
 .scalp-3m-card {
-  flex: 45;
+  flex: 42;
 }
 
 .scalp-cvd-card {
-  flex: 20;
+  flex: 22;
+  min-height: 96px;
 }
 
 .scalp-5m-card {
-  flex: 35;
+  flex: 36;
 }
 
 .tf-badge.scalp-primary {
@@ -2866,4 +2867,48 @@ body {
   padding: 2px 4px;
   border-radius: 3px;
   background: rgba(15, 23, 42, 0.55);
+}
+
+/* v3.5 Whale Top & Bottom Reversal Banners & Pills */
+.whale-rev-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  margin-bottom: 6px;
+  border: 1px solid var(--border);
+  line-height: 1.35;
+}
+.whale-rev-banner.hidden {
+  display: none;
+}
+.whale-rev-banner.top {
+  background: rgba(255, 64, 129, 0.13);
+  border-color: rgba(255, 64, 129, 0.52);
+  color: #ff85b3;
+}
+.whale-rev-banner.bottom {
+  background: rgba(0, 245, 212, 0.12);
+  border-color: rgba(0, 245, 212, 0.50);
+  color: #2affdc;
+}
+.wh-rev-pill {
+  display: inline-block;
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 3px;
+}
+.wh-rev-pill.top {
+  background: rgba(255, 64, 129, 0.22);
+  color: #ff85b3;
+  border: 1px solid rgba(255, 64, 129, 0.55);
+}
+.wh-rev-pill.bottom {
+  background: rgba(0, 245, 212, 0.18);
+  color: #2affdc;
+  border: 1px solid rgba(0, 245, 212, 0.55);
 }

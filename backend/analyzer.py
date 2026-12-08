@@ -234,6 +234,7 @@ def cluster_sr_zones(
                 "mid": hi,
                 "touches": 1,
                 "strength": 1.0,
+                "distance_pct": round(((hi - last_close) / max(last_close, 1e-12)) * 100.0, 2),
                 "label": f"{timeframe} Resistance",
             },
             {
@@ -244,6 +245,7 @@ def cluster_sr_zones(
                 "mid": lo,
                 "touches": 1,
                 "strength": 1.0,
+                "distance_pct": round(((lo - last_close) / max(last_close, 1e-12)) * 100.0, 2),
                 "label": f"{timeframe} Support",
             },
         ]
@@ -315,47 +317,151 @@ def detect_rsi_divergence(
     swing_lows: List[Dict[str, Any]],
     max_age_bars: int = 24,
 ) -> Dict[str, Any]:
-    """Detect the most recent Bullish or Bearish RSI(14) divergence on recent swing pivots."""
+    """Detect the most recent Bullish or Bearish RSI(14) divergence across the last 4 swing pivots."""
     n = len(candles)
     min_idx = max(0, n - max_age_bars)
     candidates: List[Tuple[int, Dict[str, Any]]] = []
 
     if len(swing_lows) >= 2:
-        p1, p2 = swing_lows[-2], swing_lows[-1]
-        span_l = int(p2["index"]) - int(p1["index"])
-        if int(p2["index"]) >= min_idx and 3 <= span_l <= 45:
-            r1, r2 = rsi_arr[p1["index"]], rsi_arr[p2["index"]]
-            if not np.isnan(r1) and not np.isnan(r2):
-                if p2["price"] < p1["price"] and r2 > r1 + 1.5 and r1 < 42:
-                    candidates.append(
-                        (
-                            int(p2["index"]),
-                            {
-                                "type": "BULLISH_DIV",
-                                "label": f"Bullish RSI Div ({r1:.0f}->{r2:.0f})",
-                                "time": p2["time"],
-                                "price": p2["price"],
-                            },
-                        )
-                    )
+        recent_l = swing_lows[-4:]
+        p2 = recent_l[-1]
+        if int(p2["index"]) >= min_idx:
+            r2 = rsi_arr[p2["index"]]
+            if not np.isnan(r2):
+                for p1 in reversed(recent_l[:-1]):
+                    span_l = int(p2["index"]) - int(p1["index"])
+                    if not (3 <= span_l <= 55):
+                        continue
+                    r1 = rsi_arr[p1["index"]]
+                    if not np.isnan(r1):
+                        # Lower low (or tight double-bottom within 0.25%) with meaningfully higher RSI
+                        if p2["price"] <= p1["price"] * 1.0025 and r2 > r1 + 1.8 and r1 < 44:
+                            candidates.append(
+                                (
+                                    int(p2["index"]),
+                                    {
+                                        "type": "BULLISH_DIV",
+                                        "label": f"Bullish RSI Div ({r1:.0f}->{r2:.0f})",
+                                        "time": p2["time"],
+                                        "price": p2["price"],
+                                    },
+                                )
+                            )
+                            break
     if len(swing_highs) >= 2:
-        p1, p2 = swing_highs[-2], swing_highs[-1]
-        span_h = int(p2["index"]) - int(p1["index"])
-        if int(p2["index"]) >= min_idx and 3 <= span_h <= 45:
-            r1, r2 = rsi_arr[p1["index"]], rsi_arr[p2["index"]]
-            if not np.isnan(r1) and not np.isnan(r2):
-                if p2["price"] > p1["price"] and r2 < r1 - 1.5 and r1 > 58:
+        recent_h = swing_highs[-4:]
+        p2 = recent_h[-1]
+        if int(p2["index"]) >= min_idx:
+            r2 = rsi_arr[p2["index"]]
+            if not np.isnan(r2):
+                for p1 in reversed(recent_h[:-1]):
+                    span_h = int(p2["index"]) - int(p1["index"])
+                    if not (3 <= span_h <= 55):
+                        continue
+                    r1 = rsi_arr[p1["index"]]
+                    if not np.isnan(r1):
+                        # Higher high (or tight double-top within 0.25%) with meaningfully lower RSI
+                        if p2["price"] >= p1["price"] * 0.9975 and r2 < r1 - 1.8 and r1 > 56:
+                            candidates.append(
+                                (
+                                    int(p2["index"]),
+                                    {
+                                        "type": "BEARISH_DIV",
+                                        "label": f"Bearish RSI Div ({r1:.0f}->{r2:.0f})",
+                                        "time": p2["time"],
+                                        "price": p2["price"],
+                                    },
+                                )
+                            )
+                            break
+    if candidates:
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        return candidates[0][1]
+    return {"type": "NONE", "label": "None"}
+
+
+def compute_kline_cvd_arrays(candles: List[Dict[str, Any]]) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute per-bar quote volume delta and cumulative volume delta (CVD) from Binance kline taker_buy_quote."""
+    n = len(candles)
+    deltas = np.zeros(n, dtype=float)
+    for i, c in enumerate(candles):
+        qv = float(c.get("quote_volume", 0.0) or 0.0)
+        tbq = float(c.get("taker_buy_quote", 0.0) or 0.0)
+        if qv > 0.0 and tbq > 0.0:
+            deltas[i] = (2.0 * tbq) - qv
+        else:
+            # Fallback if synthetic test candles omit taker_buy_quote
+            hi = float(c["high"])
+            lo = float(c["low"])
+            cl = float(c["close"])
+            rng = max(hi - lo, 1e-12)
+            pos = ((cl - lo) / rng) * 2.0 - 1.0
+            deltas[i] = pos * float(c.get("volume", 0.0) or 0.0) * max(cl, 1e-9)
+    return deltas, np.cumsum(deltas)
+
+
+def detect_cvd_divergence(
+    candles: List[Dict[str, Any]],
+    swing_highs: List[Dict[str, Any]],
+    swing_lows: List[Dict[str, Any]],
+    max_age_bars: int = 24,
+) -> Dict[str, Any]:
+    """Detect institutional Bullish (Accumulation) or Bearish (Distribution) CVD divergence across last 4 pivots."""
+    n = len(candles)
+    if n < 12:
+        return {"type": "NONE", "label": "None"}
+    _, cvd = compute_kline_cvd_arrays(candles)
+    min_idx = max(0, n - max_age_bars)
+    candidates: List[Tuple[int, Dict[str, Any]]] = []
+
+    if len(swing_lows) >= 2:
+        recent_l = swing_lows[-4:]
+        p2 = recent_l[-1]
+        if int(p2["index"]) >= min_idx:
+            c2 = float(cvd[p2["index"]])
+            for p1 in reversed(recent_l[:-1]):
+                span_l = int(p2["index"]) - int(p1["index"])
+                if not (3 <= span_l <= 55):
+                    continue
+                c1 = float(cvd[p1["index"]])
+                if p2["price"] <= p1["price"] * 1.002 and c2 > c1:
                     candidates.append(
                         (
                             int(p2["index"]),
                             {
-                                "type": "BEARISH_DIV",
-                                "label": f"Bearish RSI Div ({r1:.0f}->{r2:.0f})",
-                                "time": p2["time"],
-                                "price": p2["price"],
+                                "type": "BULL_CVD_DIV",
+                                "label": "Whale CVD Accumulation Div (Price LL / CVD HL)",
+                                "time": int(p2["time"]),
+                                "price": float(p2["price"]),
                             },
                         )
                     )
+                    break
+
+    if len(swing_highs) >= 2:
+        recent_h = swing_highs[-4:]
+        p2 = recent_h[-1]
+        if int(p2["index"]) >= min_idx:
+            c2 = float(cvd[p2["index"]])
+            for p1 in reversed(recent_h[:-1]):
+                span_h = int(p2["index"]) - int(p1["index"])
+                if not (3 <= span_h <= 55):
+                    continue
+                c1 = float(cvd[p1["index"]])
+                if p2["price"] >= p1["price"] * 0.998 and c2 < c1:
+                    candidates.append(
+                        (
+                            int(p2["index"]),
+                            {
+                                "type": "BEAR_CVD_DIV",
+                                "label": "Whale CVD Distribution Div (Price HH / CVD LH)",
+                                "time": int(p2["time"]),
+                                "price": float(p2["price"]),
+                            },
+                        )
+                    )
+                    break
+
     if candidates:
         candidates.sort(key=lambda x: x[0], reverse=True)
         return candidates[0][1]
@@ -456,6 +562,399 @@ def detect_liquidity_sweeps(
                     break
 
     return sweeps[-5:]
+
+
+def detect_whale_reversals(
+    candles: List[Dict[str, Any]],
+    swing_highs: List[Dict[str, Any]],
+    swing_lows: List[Dict[str, Any]],
+    vol_sma20: np.ndarray,
+    rsi_arr: np.ndarray,
+    atr_val: float,
+    vwap_bands: Optional[Dict[str, Any]] = None,
+    rsi_div: Optional[Dict[str, Any]] = None,
+    cvd_div: Optional[Dict[str, Any]] = None,
+    lookback_bars: int = 36,
+) -> Dict[str, Any]:
+    """
+    Institutional Whale Top & Bottom Reversal Engine (100% causal on closed bars):
+      - TOP REVERSALS:
+          1. Multi-bar Wyckoff UTAD / Swing Failure Pattern (1–3 bar trap above prior swing high + reclaim inside)
+             with passive whale ask absorption (negative bar delta or upper rejection wick >= 38% or bearish engulfing).
+          2. Buying Climax / Blow-Off Top (RVOL >= 1.9x + upper rejection wick >= 38% after >= 1.6 ATR rally
+             at stretched RSI >= 67 or VWAP >= +1.6σ).
+      - BOTTOM REVERSALS:
+          1. Multi-bar Wyckoff Spring / SFP (1–3 bar trap below prior swing low + reclaim inside)
+             with passive whale bid absorption (positive bar delta or lower rejection wick >= 38% or bullish engulfing).
+          2. Selling Climax / Capitulation Flush Bottom (RVOL >= 1.9x + lower rejection wick >= 38% after >= 1.6 ATR drop
+             at stretched RSI <= 33 or VWAP <= -1.6σ).
+    """
+    n = len(candles)
+    empty = {
+        "signal": "NONE",
+        "kind": "NONE",
+        "badge": "",
+        "score": 0,
+        "invalidation_px": None,
+        "swept_level": None,
+        "confirmations": [],
+        "summary": "",
+        "events": [],
+        "active": None,
+    }
+    if n < 14 or atr_val <= 0:
+        return empty
+
+    deltas, _ = compute_kline_cvd_arrays(candles)
+    vwap_z = float((vwap_bands or {}).get("zscore", 0.0) or 0.0)
+    rsi_div_type = str((rsi_div or {}).get("type", "NONE"))
+    cvd_div_type = str((cvd_div or {}).get("type", "NONE"))
+
+    start_idx = max(6, n - lookback_bars)
+    events: List[Dict[str, Any]] = []
+    last_top_i = -6
+    last_bot_i = -6
+
+    for i in range(start_idx, n):
+        c = candles[i]
+        op = float(c["open"])
+        hi = float(c["high"])
+        lo = float(c["low"])
+        cl = float(c["close"])
+        rng = max(hi - lo, 1e-12)
+        upper_wick_r = (hi - max(op, cl)) / rng
+        lower_wick_r = (min(op, cl) - lo) / rng
+        v_avg = float(vol_sma20[i]) if (i < len(vol_sma20) and not np.isnan(vol_sma20[i]) and vol_sma20[i] > 0) else float(c["volume"])
+        rvol = float(c["volume"]) / max(v_avg, 1e-12)
+        rsi_i = float(rsi_arr[i]) if (i < len(rsi_arr) and not np.isnan(rsi_arr[i])) else 50.0
+        bar_delta = float(deltas[i])
+        prev_c = candles[i - 1]
+        prev_op, prev_cl = float(prev_c["open"]), float(prev_c["close"])
+        bear_engulf = (cl < op) and (prev_cl > prev_op) and (cl <= prev_op)
+        bull_engulf = (cl > op) and (prev_cl < prev_op) and (cl >= prev_op)
+        bars_ago = (n - 1) - i
+
+        # --- 1) TOP REVERSAL: Multi-Bar Wyckoff UTAD / SFP ---
+        can_top_sfp = (i - last_top_i >= 4) or (bool(events) and events[-1]["signal"] == "TOP_REVERSAL" and events[-1]["kind"] == "BLOWOFF_TOP" and i - last_top_i <= 2)
+        if can_top_sfp:
+            prior_highs = [p for p in swing_highs if p["index"] < i - 2]
+            matched_top = None
+            for ph in reversed(prior_highs[-5:]):
+                lvl = float(ph["price"])
+                # Check 1-bar SFP OR 2–3 bar breakout trap that closes cleanly back below lvl on bar i
+                win_start = max(ph["index"] + 1, i - 2)
+                win_hi = max(float(candles[k]["high"]) for k in range(win_start, i + 1))
+                win_rvol = max(
+                    float(candles[k]["volume"]) / max(float(vol_sma20[k]) if (k < len(vol_sma20) and not np.isnan(vol_sma20[k]) and vol_sma20[k] > 0) else float(candles[k]["volume"]), 1e-12)
+                    for k in range(win_start, i + 1)
+                )
+                win_delta_sum = float(np.sum(deltas[win_start : i + 1]))
+                if win_hi > lvl * 1.0005 and cl < lvl:
+                    trap_bars = (i - win_start) + 1
+                    ask_absorption = (win_delta_sum <= 0.0) or (bar_delta < 0.0)
+                    has_rejection = (upper_wick_r >= 0.36) or bear_engulf or (cl < op and win_rvol >= 1.35)
+                    if ask_absorption or has_rejection:
+                        sc = 56
+                        confs: List[str] = []
+                        if trap_bars >= 2:
+                            sc += 8
+                            confs.append(f"{trap_bars}-Bar UTAD Trap")
+                        else:
+                            confs.append("Top SFP Sweep")
+                        if ask_absorption:
+                            sc += 10
+                            confs.append("Ask Absorption (-Delta)")
+                        if win_rvol >= 1.6:
+                            sc += 7
+                            confs.append(f"{win_rvol:.1f}x Climax Vol")
+                        if upper_wick_r >= 0.42 or bear_engulf:
+                            sc += 6
+                            confs.append("Bearish Engulf" if bear_engulf else f"{int(upper_wick_r * 100)}% Rejection Wick")
+                        if rsi_i >= 64.0:
+                            sc += 5
+                        if bars_ago <= 8 and cvd_div_type == "BEAR_CVD_DIV":
+                            sc += 8
+                            confs.append("CVD Dist Div")
+                        if bars_ago <= 8 and rsi_div_type == "BEARISH_DIV":
+                            sc += 6
+                            confs.append("RSI Bear Div")
+                        matched_top = {
+                            "direction": "SHORT",
+                            "signal": "TOP_REVERSAL",
+                            "kind": "UTAD_SFP",
+                            "marker_text": "UTAD" if trap_bars >= 2 else "TOP SFP",
+                            "badge": "WHALE UTAD TOP" if trap_bars >= 2 else "WHALE TOP SFP",
+                            "score": min(96, sc),
+                            "index": i,
+                            "time": int(c["time"]),
+                            "swept_level": lvl,
+                            "wick_extreme": win_hi,
+                            "invalidation_px": win_hi + 0.18 * atr_val,
+                            "rvol": round(win_rvol, 2),
+                            "delta_absorption": bool(ask_absorption),
+                            "bars_ago": bars_ago,
+                            "confirmations": confs[:4],
+                            "summary": " • ".join(confs[:3]),
+                        }
+                        break
+
+            # --- 2) TOP REVERSAL: Buying Climax / Blow-Off Top ---
+            if not matched_top and (i - last_top_i >= 4) and i >= 6:
+                prior_6_lo = min(float(candles[k]["low"]) for k in range(i - 6, i))
+                rally_atr = (hi - prior_6_lo) / max(atr_val, 1e-12)
+                is_stretched_top = (rsi_i >= 67.0) or (bars_ago <= 2 and vwap_z >= 1.65)
+                close_pos = (cl - lo) / rng
+                if rally_atr >= 1.75 and rvol >= 1.90 and is_stretched_top and (upper_wick_r >= 0.38 or (bear_engulf and close_pos <= 0.35)):
+                    sc = 62
+                    confs = [f"Blow-Off {rvol:.1f}x Vol"]
+                    if upper_wick_r >= 0.42:
+                        sc += 8
+                        confs.append(f"{int(upper_wick_r * 100)}% Upper Wick")
+                    if bar_delta <= 0.0:
+                        sc += 10
+                        confs.append("Whale Supply Absorption")
+                    if rsi_i >= 72.0:
+                        sc += 6
+                        confs.append(f"RSI {rsi_i:.0f} Exhaustion")
+                    if bars_ago <= 8 and cvd_div_type == "BEAR_CVD_DIV":
+                        sc += 7
+                        confs.append("CVD Dist Div")
+                    matched_top = {
+                        "direction": "SHORT",
+                        "signal": "TOP_REVERSAL",
+                        "kind": "BLOWOFF_TOP",
+                        "marker_text": "BLOW-OFF",
+                        "badge": "BLOW-OFF TOP CLIMAX",
+                        "score": min(95, sc),
+                        "index": i,
+                        "time": int(c["time"]),
+                        "swept_level": hi,
+                        "wick_extreme": hi,
+                        "invalidation_px": hi + 0.22 * atr_val,
+                        "rvol": round(rvol, 2),
+                        "delta_absorption": bool(bar_delta <= 0.0),
+                        "bars_ago": bars_ago,
+                        "confirmations": confs[:4],
+                        "summary": " • ".join(confs[:3]),
+                    }
+
+            if matched_top:
+                last_top_i = i
+                events.append(matched_top)
+
+        # --- 3) BOTTOM REVERSAL: Multi-Bar Wyckoff Spring / SFP ---
+        can_bot_sfp = (i - last_bot_i >= 4) or (bool(events) and events[-1]["signal"] == "BOTTOM_REVERSAL" and events[-1]["kind"] == "CAPITULATION_BOTTOM" and i - last_bot_i <= 2)
+        if can_bot_sfp:
+            prior_lows = [p for p in swing_lows if p["index"] < i - 2]
+            matched_bot = None
+            for pl in reversed(prior_lows[-5:]):
+                lvl = float(pl["price"])
+                win_start = max(pl["index"] + 1, i - 2)
+                win_lo = min(float(candles[k]["low"]) for k in range(win_start, i + 1))
+                win_rvol = max(
+                    float(candles[k]["volume"]) / max(float(vol_sma20[k]) if (k < len(vol_sma20) and not np.isnan(vol_sma20[k]) and vol_sma20[k] > 0) else float(candles[k]["volume"]), 1e-12)
+                    for k in range(win_start, i + 1)
+                )
+                win_delta_sum = float(np.sum(deltas[win_start : i + 1]))
+                if win_lo < lvl * 0.9995 and cl > lvl:
+                    trap_bars = (i - win_start) + 1
+                    bid_absorption = (win_delta_sum >= 0.0) or (bar_delta > 0.0)
+                    has_reclaim = (lower_wick_r >= 0.36) or bull_engulf or (cl > op and win_rvol >= 1.35)
+                    if bid_absorption or has_reclaim:
+                        sc = 56
+                        confs = []
+                        if trap_bars >= 2:
+                            sc += 8
+                            confs.append(f"{trap_bars}-Bar Wyckoff Spring")
+                        else:
+                            confs.append("Bottom SFP Sweep")
+                        if bid_absorption:
+                            sc += 10
+                            confs.append("Bid Absorption (+Delta)")
+                        if win_rvol >= 1.6:
+                            sc += 7
+                            confs.append(f"{win_rvol:.1f}x Flush Vol")
+                        if lower_wick_r >= 0.42 or bull_engulf:
+                            sc += 6
+                            confs.append("Bullish Engulf" if bull_engulf else f"{int(lower_wick_r * 100)}% Reclaim Wick")
+                        if rsi_i <= 36.0:
+                            sc += 5
+                        if bars_ago <= 8 and cvd_div_type == "BULL_CVD_DIV":
+                            sc += 8
+                            confs.append("CVD Accum Div")
+                        if bars_ago <= 8 and rsi_div_type == "BULLISH_DIV":
+                            sc += 6
+                            confs.append("RSI Bull Div")
+                        matched_bot = {
+                            "direction": "LONG",
+                            "signal": "BOTTOM_REVERSAL",
+                            "kind": "SPRING_SFP",
+                            "marker_text": "SPRING" if trap_bars >= 2 else "BOT SFP",
+                            "badge": "WHALE SPRING BOTTOM" if trap_bars >= 2 else "WHALE BOTTOM SFP",
+                            "score": min(96, sc),
+                            "index": i,
+                            "time": int(c["time"]),
+                            "swept_level": lvl,
+                            "wick_extreme": win_lo,
+                            "invalidation_px": max(1e-8, win_lo - 0.18 * atr_val),
+                            "rvol": round(win_rvol, 2),
+                            "delta_absorption": bool(bid_absorption),
+                            "bars_ago": bars_ago,
+                            "confirmations": confs[:4],
+                            "summary": " • ".join(confs[:3]),
+                        }
+                        break
+
+            # --- 4) BOTTOM REVERSAL: Selling Climax / Capitulation Flush ---
+            if not matched_bot and (i - last_bot_i >= 4) and i >= 6:
+                prior_6_hi = max(float(candles[k]["high"]) for k in range(i - 6, i))
+                drop_atr = (prior_6_hi - lo) / max(atr_val, 1e-12)
+                is_stretched_bot = (rsi_i <= 33.0) or (bars_ago <= 2 and vwap_z <= -1.65)
+                close_pos = (cl - lo) / rng
+                if drop_atr >= 1.75 and rvol >= 1.90 and is_stretched_bot and (lower_wick_r >= 0.38 or (bull_engulf and close_pos >= 0.65)):
+                    sc = 62
+                    confs = [f"Capitulation {rvol:.1f}x Vol"]
+                    if lower_wick_r >= 0.42:
+                        sc += 8
+                        confs.append(f"{int(lower_wick_r * 100)}% Lower Wick")
+                    if bar_delta >= 0.0:
+                        sc += 10
+                        confs.append("Whale Bid Absorption")
+                    if rsi_i <= 28.0:
+                        sc += 6
+                        confs.append(f"RSI {rsi_i:.0f} Flush")
+                    if bars_ago <= 8 and cvd_div_type == "BULL_CVD_DIV":
+                        sc += 7
+                        confs.append("CVD Accum Div")
+                    matched_bot = {
+                        "direction": "LONG",
+                        "signal": "BOTTOM_REVERSAL",
+                        "kind": "CAPITULATION_BOTTOM",
+                        "marker_text": "CAPIT",
+                        "badge": "CAPITULATION BOTTOM",
+                        "score": min(95, sc),
+                        "index": i,
+                        "time": int(c["time"]),
+                        "swept_level": lo,
+                        "wick_extreme": lo,
+                        "invalidation_px": max(1e-8, lo - 0.22 * atr_val),
+                        "rvol": round(rvol, 2),
+                        "delta_absorption": bool(bar_delta >= 0.0),
+                        "bars_ago": bars_ago,
+                        "confirmations": confs[:4],
+                        "summary": " • ".join(confs[:3]),
+                    }
+
+            if matched_bot:
+                last_bot_i = i
+                events.append(matched_bot)
+
+    events = events[-6:]
+    recent_active = [ev for ev in events if ev["bars_ago"] <= 8 and ev["score"] >= 60]
+    active = max(recent_active, key=lambda e: (e["index"], e["score"])) if recent_active else None
+    if not active:
+        return {**empty, "events": events}
+
+    return {
+        "signal": active["signal"],
+        "kind": active["kind"],
+        "badge": active["badge"],
+        "score": int(active["score"]),
+        "invalidation_px": float(active["invalidation_px"]),
+        "swept_level": float(active["swept_level"]),
+        "wick_extreme": float(active["wick_extreme"]),
+        "bar_time": int(active["time"]),
+        "bars_ago": int(active["bars_ago"]),
+        "confirmations": list(active["confirmations"]),
+        "summary": str(active["summary"]),
+        "events": events,
+        "active": active,
+    }
+
+
+def enrich_whale_reversal_with_intel(
+    base_rev: Optional[Dict[str, Any]],
+    price: float,
+    atr: float,
+    deriv: Optional[Dict[str, Any]] = None,
+    funding_rate_pct: float = 0.0,
+    ob_walls: Optional[Dict[str, Any]] = None,
+    vwap_z: float = 0.0,
+) -> Dict[str, Any]:
+    """Enrich structural UTAD/Spring/Climax reversal with institutional derivatives, Spot-vs-Perp, OI washout & Top-50 walls."""
+    rev = dict(base_rev or {})
+    sig = str(rev.get("signal", "NONE"))
+    if sig not in ("TOP_REVERSAL", "BOTTOM_REVERSAL"):
+        return {
+            "signal": "NONE",
+            "kind": "NONE",
+            "badge": "",
+            "score": 0,
+            "invalidation_px": None,
+            "swept_level": None,
+            "confirmations": [],
+            "summary": "",
+        }
+
+    score = int(rev.get("score", 60))
+    confs = list(rev.get("confirmations", []))
+    d = deriv or {}
+    walls = ob_walls or {}
+    sp_reg = str(d.get("spot_perp_regime", "NEUTRAL"))
+    oi_wash = str(d.get("oi_washout_regime", "NEUTRAL"))
+    oi_15m = float(d.get("oi_delta_15m_pct", 0.0) or 0.0)
+    whale_diff = float(d.get("whale_vs_crowd_diff_pct", 0.0) or 0.0)
+
+    if sig == "TOP_REVERSAL":
+        if sp_reg == "PERP_FOMO_BULL_TRAP":
+            score += 7
+            confs.append("Perp FOMO Trap")
+        if oi_15m <= -0.7:
+            score += 5
+            confs.append(f"OI Unwind {oi_15m:.1f}%")
+        if funding_rate_pct >= 0.025:
+            score += 5
+            confs.append(f"Crowded Fund +{funding_rate_pct:.3f}%")
+        if whale_diff <= -5.0:
+            score += 5
+            confs.append("Whales Net Short")
+        if vwap_z >= 1.7:
+            score += 4
+            confs.append(f"+{vwap_z:.1f}σ VWAP")
+        for aw in (walls.get("significant_ask_walls") or [])[:3]:
+            apx = float(aw.get("price", 0.0) or 0.0)
+            if price <= apx <= price + max(0.95 * atr, price * 0.006):
+                score += 6
+                confs.append("Top-50 Ask Wall Cap")
+                break
+    else:
+        if oi_wash == "OI_FLUSH_WASHOUT":
+            score += 8
+            confs.append("OI Flush Washout")
+        if sp_reg == "SPOT_ACCUMULATION_BULL":
+            score += 7
+            confs.append("Spot Whale Accum")
+        if funding_rate_pct <= -0.020:
+            score += 5
+            confs.append(f"Short Trap {funding_rate_pct:.3f}%")
+        if whale_diff >= 5.0:
+            score += 5
+            confs.append("Whales Net Long")
+        if vwap_z <= -1.7:
+            score += 4
+            confs.append(f"{vwap_z:.1f}σ VWAP")
+        for bw in (walls.get("significant_bid_walls") or [])[:3]:
+            bpx = float(bw.get("price", 0.0) or 0.0)
+            if price - max(0.95 * atr, price * 0.006) <= bpx <= price:
+                score += 6
+                confs.append("Top-50 Bid Wall Floor")
+                break
+
+    score = min(98, score)
+    rev["score"] = score
+    rev["confirmations"] = confs[:5]
+    rev["summary"] = " • ".join(confs[:4])
+    return rev
 
 
 def detect_bos_choch(
@@ -1435,6 +1934,7 @@ def analyze_timeframe(
         order_blocks = []
         volume_profile = {}
         rsi_div = {"type": "NONE", "label": "None"}
+        cvd_div = {"type": "NONE", "label": "None"}
         liquidity_map = {}
     else:
         ma7 = compute_sma(closes, 7)
@@ -1445,6 +1945,7 @@ def analyze_timeframe(
         order_blocks = detect_order_blocks(smc_candles, atr_val=atr_now, bos_events=bos_events, max_blocks=5)
         volume_profile = compute_volume_profile(candles, num_bins=24, lookback_bars=96)
         rsi_div = detect_rsi_divergence(smc_candles, rsi14[: len(smc_candles)], sh, sl)
+        cvd_div = detect_cvd_divergence(smc_candles, sh, sl)
         liquidity_map = analyze_liquidity_map(smc_candles, float(closes[-1]), atr_now, timeframe=timeframe)
 
     last_close = float(closes[-1])
@@ -1507,6 +2008,21 @@ def analyze_timeframe(
         if lightweight
         else compute_session_vwap_bands(candles)
     )
+    whale_reversals = (
+        {"signal": "NONE", "kind": "NONE", "badge": "", "score": 0, "invalidation_px": None, "swept_level": None, "confirmations": [], "summary": "", "events": [], "active": None}
+        if lightweight
+        else detect_whale_reversals(
+            smc_candles,
+            sh,
+            sl,
+            vol_sma20[: len(smc_candles)],
+            rsi14[: len(smc_candles)],
+            atr_now,
+            vwap_bands=vwap_bands,
+            rsi_div=rsi_div,
+            cvd_div=cvd_div,
+        )
+    )
 
     return {
         "timeframe": timeframe,
@@ -1529,6 +2045,8 @@ def analyze_timeframe(
             "order_blocks": order_blocks,
             "volume_profile": volume_profile,
             "rsi_divergence": rsi_div,
+            "cvd_divergence": cvd_div,
+            "whale_reversals": whale_reversals,
             "liquidity_map": liquidity_map,
         },
         "summary": {
@@ -3018,8 +3536,35 @@ def generate_master_verdict(
     elif sm_bias == "WHALES_NET_SHORT":
         overlay_short += 2
 
+    # Whale v3.3: Trapped-OI Pain Price & Post-Flush OI Washout Confirmation (strictly inside [-14, +14] budget!)
+    trapped_oi_reg = str(deriv.get("trapped_oi_regime", "NONE"))
+    trapped_oi_px = deriv.get("trapped_oi_price")
+    trapped_oi_lbl = str(deriv.get("trapped_oi_label", ""))
+    oi_washout_reg = str(deriv.get("oi_washout_regime", "NEUTRAL"))
+    if trapped_oi_reg == "TRAPPED_SHORTS_UNDERWATER":
+        overlay_long += 5
+        overlay_short -= 4
+        if trapped_oi_lbl:
+            reasons.insert(0, trapped_oi_lbl)
+    elif trapped_oi_reg == "TRAPPED_LONGS_UNDERWATER":
+        overlay_short += 5
+        overlay_long -= 4
+        if trapped_oi_lbl:
+            reasons.insert(0, trapped_oi_lbl)
+
+    if oi_washout_reg == "OI_FLUSH_WASHOUT" and chg_1h_rolling <= -1.0:
+        overlay_long += 4
+        reasons.append("🐋 Post-Flush OI Washout — Forced Sellers Cleared")
+
     long_pts += max(-14, min(14, overlay_long))
     short_pts += max(-14, min(14, overlay_short))
+
+    # Hard Knife-Catch Gate: block buying dumps while Open Interest is STILL inflating (longs piling in before flush)
+    if oi_washout_reg == "OI_STILL_INFLATING" and chg_1h_rolling <= -1.2 and s15.get("trend") == "DOWNTREND":
+        long_pts -= 10
+        reasons.append("⚠️ OI Still Inflating Into Dump — Wait for Washout")
+    elif oi_washout_reg == "OI_STILL_INFLATING" and chg_1h_rolling >= 1.2 and s15.get("trend") == "UPTREND":
+        short_pts -= 8
 
     # Hard RS Headwind Penalty: empirically, shorting ALPHA_LEADER (0W-11L) and longing WEAK_LAGGARD bleed heavily
     if rs_reg == "ALPHA_LEADER":
@@ -3027,8 +3572,45 @@ def generate_master_verdict(
     elif rs_reg == "WEAK_LAGGARD":
         long_pts -= 12
 
-    long_pts = int(max(5, min(98, long_pts)))
-    short_pts = int(max(5, min(98, short_pts)))
+    # v3.5 Institutional Whale Top & Bottom Reversal Engine (scored OUTSIDE [-14,+14] overlay cap so confirmed UTAD/Spring/Climax reversals can overcome lagging trend indicators!)
+    wr_15 = st15.get("whale_reversals") or {}
+    wr_1h = (tf_1h.get("structure") or {}).get("whale_reversals") or {}
+    # Prefer 1H reversal if active and fresh, otherwise 15m reversal
+    base_wr = wr_1h if (wr_1h.get("signal") in ("TOP_REVERSAL", "BOTTOM_REVERSAL") and int(wr_1h.get("bars_ago", 99)) <= 4) else wr_15
+    whale_rev_intel = enrich_whale_reversal_with_intel(
+        base_wr,
+        price=price,
+        atr=atr15,
+        deriv=deriv,
+        funding_rate_pct=funding_rate_pct,
+        ob_walls=ob_walls,
+        vwap_z=vwap_z,
+    )
+    wr_sig = whale_rev_intel.get("signal", "NONE")
+    wr_score = int(whale_rev_intel.get("score", 0) or 0)
+    if wr_sig == "TOP_REVERSAL" and wr_score >= 62:
+        boost = 15 if wr_score >= 76 else 11
+        short_pts += boost
+        long_pts -= 10
+        reasons.insert(0, f"🐋 {whale_rev_intel.get('badge', 'WHALE TOP REVERSAL')} ({wr_score}): {whale_rev_intel.get('summary', '')}")
+    elif wr_sig == "BOTTOM_REVERSAL" and wr_score >= 62:
+        boost = 15 if wr_score >= 76 else 11
+        long_pts += boost
+        short_pts -= 10
+        reasons.insert(0, f"🐋 {whale_rev_intel.get('badge', 'WHALE BOTTOM REVERSAL')} ({wr_score}): {whale_rev_intel.get('summary', '')}")
+
+    # v3.4 Anti-Climax Exhaustion Guard: conf >= 85 lost -11.63R because lagging indicators peak together at local tops/bottoms
+    rsi15_now = float(s15.get("rsi14", 50.0) or 50.0)
+    ma25_15_v = float(s15.get("ma25") or price)
+    if (rsi15_now >= 69.0 or (price - ma25_15_v) > 1.55 * atr15) and sq_phase != "FIRING_SHORT_SQUEEZE":
+        long_pts -= 14
+        reasons.append(f"⚠️ 15m Climax Extension (RSI {rsi15_now:.0f}) — wait for pullback")
+    elif (rsi15_now <= 31.0 or (ma25_15_v - price) > 1.55 * atr15) and sq_phase != "FIRING_LONG_SQUEEZE":
+        short_pts -= 14
+        reasons.append(f"⚠️ 15m Climax Oversold (RSI {rsi15_now:.0f}) — wait for bounce")
+
+    long_pts = int(max(5, min(92, long_pts)))
+    short_pts = int(max(5, min(92, short_pts)))
 
     # Construct Play A (Long) & Play B (Short) levels from 15m + 4H/1D S/R, FVGs & Whale Liquidity Pools
     zones_15m = st15.get("sr_zones", [])
@@ -3231,10 +3813,10 @@ def generate_master_verdict(
         "entry_zone": [_round_tick(a_entry_low), _round_tick(a_entry_high)],
         "entry_price": _round_tick(a_entry_mid),
         "entry_ladder": {
-            "e1_label": "40% Zone Edge",
-            "e1_price": _round_tick(max(a_entry_mid, min(price, a_entry_high)) if price >= a_entry_mid else price),
-            "e2_label": "60% Core Anchor",
-            "e2_price": _round_tick(a_entry_mid if price >= a_entry_mid else min(price, a_entry_low)),
+            "e1_label": "60% Core Entry",
+            "e1_price": _round_tick(a_entry_mid),
+            "e2_label": "40% Deep Zone",
+            "e2_price": _round_tick(max(a_sl + 0.40 * a_risk, min(a_entry_mid, a_entry_low))),
         },
         "stop_loss": _round_tick(a_sl),
         "tp1": _round_tick(a_tp1),
@@ -3455,10 +4037,10 @@ def generate_master_verdict(
         "entry_zone": [_round_tick(b_entry_low), _round_tick(b_entry_high)],
         "entry_price": _round_tick(b_entry_mid),
         "entry_ladder": {
-            "e1_label": "40% Zone Edge",
-            "e1_price": _round_tick(min(b_entry_mid, max(price, b_entry_low)) if price <= b_entry_mid else price),
-            "e2_label": "60% Core Anchor",
-            "e2_price": _round_tick(b_entry_mid if price <= b_entry_mid else max(price, b_entry_high)),
+            "e1_label": "60% Core Entry",
+            "e1_price": _round_tick(b_entry_mid),
+            "e2_label": "40% Deep Zone",
+            "e2_price": _round_tick(min(b_sl - 0.40 * b_risk, max(b_entry_mid, b_entry_high))),
         },
         "stop_loss": _round_tick(b_sl),
         "tp1": _round_tick(b_tp1),
@@ -3779,6 +4361,11 @@ def generate_master_verdict(
             "rs_vs_btc_pct": macro.get("rs_vs_btc_pct", 0.0),
             "rs_zscore": rs_z,
             "rs_regime": rs_reg,
+            "trapped_oi_regime": trapped_oi_reg,
+            "trapped_oi_price": _round_tick(float(trapped_oi_px)) if trapped_oi_px else None,
+            "trapped_oi_label": trapped_oi_lbl,
+            "oi_washout_regime": oi_washout_reg,
+            "whale_reversal": whale_rev_intel,
         },
         "play_a": play_a,
         "play_b": play_b,

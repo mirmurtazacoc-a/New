@@ -292,7 +292,7 @@
         if (this.filter === 'MY_TRADES') return Boolean(s.is_tracked);
         if (this.filter === 'TOP_GRADES') return s.grade === 'A+' || s.grade === 'A';
         if (this.filter === 'ACTIONABLE_NOW')
-          return ['ENTER_NOW', 'IN_TRADE', 'TP1_LOCKED'].includes(s.lifecycle);
+          return ['ENTER_NOW', 'IN_TRADE', 'TP1_LOCKED', 'TP2_RUNNER'].includes(s.lifecycle);
         if (this.filter === '15m') return s.timeframe === '15m';
         if (this.filter === '5m') return s.timeframe === '5m';
         return true;
@@ -344,8 +344,9 @@
             const entryPx = Number(s.fill_price || s.entry_price || 0).toFixed(p);
             const livePx = Number(s.live_price || 0).toFixed(p);
             const slPx = Number(s.active_stop_loss || s.stop_loss || 0).toFixed(p);
-            const isResolved = s.realized_r !== null && s.realized_r !== undefined;
-            const rVal = isResolved ? Number(s.realized_r) : Number(s.unrealized_r || 0);
+            const rawR = s.realized_r_net !== null && s.realized_r_net !== undefined ? s.realized_r_net : s.realized_r;
+            const isResolved = rawR !== null && rawR !== undefined;
+            const rVal = isResolved ? Number(rawR) : Number(s.unrealized_r || 0);
             const rStr =
               s.lifecycle === 'ARMED' || s.lifecycle === 'ENTER_NOW'
                 ? '—'
@@ -399,6 +400,7 @@
         TP1_LOCKED: isRatcheted
           ? `🔒 RATCHET @ TP1 (${s.unrealized_r >= 0 ? '+' : ''}${Number(s.unrealized_r).toFixed(2)}R)`
           : `✅ TP1 HIT • SL AT BE (${s.unrealized_r >= 0 ? '+' : ''}${Number(s.unrealized_r).toFixed(2)}R)`,
+        TP2_RUNNER: `🚀 TP2 BANKED • 25% RUNNER (${s.unrealized_r >= 0 ? '+' : ''}${Number(s.unrealized_r).toFixed(2)}R)`,
       };
       const lcText = lcLabels[s.lifecycle] || s.lifecycle;
 
@@ -454,6 +456,8 @@
           : '';
 
       const instParts = [];
+      if (cap.trapped_oi_label) instParts.push(cap.trapped_oi_label);
+      if (cap.oi_washout_regime === 'OI_FLUSH_WASHOUT') instParts.push('🐋 OI Washout Confirmed');
       if (cap.oi_quadrant_badge && cap.oi_quadrant !== 'BALANCED_FLOW') instParts.push(cap.oi_quadrant_badge);
       if (cap.spot_perp_label && cap.spot_perp_regime && cap.spot_perp_regime !== 'NEUTRAL') instParts.push(cap.spot_perp_label);
       if (cap.weekly_badge) instParts.push(cap.weekly_badge);
@@ -491,13 +495,23 @@
       const slStr = Number(s.active_stop_loss || s.stop_loss).toFixed(p);
       const tp1Str = Number(s.tp1).toFixed(p);
       const tp2Str = Number(s.tp2).toFixed(p);
+      const tp3Str = s.tp3 ? Number(s.tp3).toFixed(p) : null;
+      const hasRunner = Boolean(s.runner_enabled && tp3Str);
       const sz = s.sizing || {};
       const baseCoin = s.symbol.replace('USDT', '');
-      const fullCopyTicket = `${s.symbol} ${s.side} (${s.timeframe}) | Qty: ${sz.total_qty || 0} ${baseCoin} (40% E1: ${sz.e1_qty || 0} @ ${e1Str || eStr}, 60% E2: ${sz.e2_qty || 0} @ ${eStr}) | Mark SL: ${slStr} | TP1 (50%): ${tp1Str} | TP2: ${tp2Str} | Risk $${sz.risk_usd || 10}`;
+      const convTag = sz.conviction_badge ? `${sz.conviction_badge} • ` : '';
+      const liqTag =
+        sz.est_liq_price && sz.liq_buffer_pct !== undefined
+          ? ` • <span class="${sz.liq_safe ? 'bull-txt' : 'bear-txt'}" title="Estimated Isolated Liquidation Price & SL Safety Buffer">Liq ${Number(sz.est_liq_price).toFixed(p)} (+${sz.liq_buffer_pct}% buf)</span>`
+          : '';
+      const tpTicketPart = hasRunner
+        ? `TP1 (50%): ${tp1Str} | TP2 (25%): ${tp2Str} | TP3 Runner (25%): ${tp3Str}`
+        : `TP1 (50%): ${tp1Str} | TP2: ${tp2Str}`;
+      const fullCopyTicket = `${s.symbol} ${s.side} (${s.timeframe}) | Qty: ${sz.total_qty || 0} ${baseCoin} (40% E1: ${sz.e1_qty || 0} @ ${e1Str || eStr}, 60% E2: ${sz.e2_qty || 0} @ ${eStr}) | Mark SL: ${slStr} | ${tpTicketPart} | Risk $${sz.risk_usd || 10} (${sz.leverage || s.max_leverage}x Iso)`;
       const sizingHtml =
         sz.total_qty > 0
           ? `<div class="pred-sizing-strip mono">
-              <span>📐 <strong>${sz.total_qty} ${baseCoin}</strong> (${showLadder ? `E1: ${sz.e1_qty} / E2: ${sz.e2_qty}` : `$${sz.notional_usd}`}) • Risk <strong>$${sz.risk_usd}</strong> (${sz.leverage}x)</span>
+              <span>${convTag}📐 <strong>${sz.total_qty} ${baseCoin}</strong> (${showLadder ? `E1: ${sz.e1_qty} / E2: ${sz.e2_qty}` : `$${sz.notional_usd}`}) • Risk <strong>$${sz.risk_usd}</strong> (${sz.leverage}x)${liqTag}</span>
               <button type="button" class="copy-mini-btn" data-copy-val="${fullCopyTicket}" data-copy-label="${s.symbol} Sized Ticket" title="Copy Complete Pre-Sized Binance Order Ticket">📋 Ticket</button>
             </div>`
           : '';
@@ -540,8 +554,9 @@
             <span class="v bull-txt">${tp1Str}</span>
           </div>
           <div class="pp-cell">
-            <div class="lvl-top-row"><span class="k">TP2 (Liq Magnet)</span><button type="button" class="copy-mini-btn" data-copy-val="${tp2Str}" data-copy-label="${s.symbol} TP2" title="Copy TP2">📋</button></div>
+            <div class="lvl-top-row"><span class="k">${hasRunner ? 'TP2 (25%) / TP3 (25%)' : 'TP2 (Liq Magnet)'}</span><button type="button" class="copy-mini-btn" data-copy-val="${tp2Str}" data-copy-label="${s.symbol} TP2" title="Copy TP2">📋</button></div>
             <span class="v bull-txt">${tp2Str}</span>
+            ${hasRunner ? `<div class="muted" style="font-size:9px;margin-top:1px">🚀 Runner TP3: <strong class="bull-txt">${tp3Str}</strong></div>` : ''}
           </div>
         </div>
 
@@ -557,6 +572,11 @@
         </div>
 
         <div class="pred-mgmt-bar mono">
+          ${
+            s.whale_reversal && (s.whale_reversal.signal === 'TOP_REVERSAL' || s.whale_reversal.signal === 'BOTTOM_REVERSAL')
+              ? `<div style="margin-bottom:3px;display:flex;align-items:center;gap:5px;flex-wrap:wrap"><span class="wh-rev-pill ${s.whale_reversal.signal === 'BOTTOM_REVERSAL' ? 'bottom' : 'top'}">🐋 ${s.whale_reversal.badge || (s.whale_reversal.signal === 'BOTTOM_REVERSAL' ? 'WHALE BOTTOM' : 'WHALE TOP')} (${s.whale_reversal.score})</span><span class="muted">${s.whale_reversal.summary || ''}</span></div>`
+              : ''
+          }
           ${capRowHtml}
           ${instRowHtml}
           ${sqRowHtml}
@@ -564,7 +584,7 @@
             <span>🛡️ <strong>${slGuardTxt}</strong></span>
             ${drawBadge}
           </div>
-          <div class="muted" style="margin-top:2px">📋 ${beLockTxt} • 50% TP1 Scale • 50% Runner → <strong>${targetMagTxt}</strong> ${fundPart ? '• ' + fundPart : ''}${obiPart}</div>
+          <div class="muted" style="margin-top:2px">📋 ${beLockTxt} • ${hasRunner ? '50% TP1 • 25% TP2 • 25% Squeeze Runner → ' : '50% TP1 Scale • 50% Runner → '}<strong>${targetMagTxt}</strong> ${fundPart ? '• ' + fundPart : ''}${obiPart}</div>
         </div>
 
         <ul class="rationale-list">${reasons}</ul>

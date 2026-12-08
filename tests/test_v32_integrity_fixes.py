@@ -82,6 +82,8 @@ def test_v32_fee_and_e1_aware_ticket_sizing():
 
     sig = {
         "symbol": "ETHUSDT",
+        "grade": "A",
+        "win_prob_pct": 67.5,
         "entry_price": 100.0,
         "entry_ladder": {"e1_price": 100.5, "e2_price": 100.0},
         "stop_loss": 99.0,

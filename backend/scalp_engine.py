@@ -25,13 +25,18 @@ from backend.analyzer import (
     compute_atr,
     compute_rsi,
     compute_session_vwap,
+    compute_session_vwap_bands,
     compute_sma,
     compute_volume_profile,
     detect_bos_choch,
+    detect_cvd_divergence,
     detect_fvgs,
     detect_liquidity_sweeps,
     detect_order_blocks,
     detect_pivots,
+    detect_rsi_divergence,
+    detect_whale_reversals,
+    enrich_whale_reversal_with_intel,
 )
 from backend.binance_client import BinanceFuturesClient, parse_ws_kline
 
@@ -144,6 +149,21 @@ def analyze_scalp_timeframe(candles: List[Dict[str, Any]], timeframe: str) -> Di
     order_blocks = detect_order_blocks(smc_candles, atr_val=atr_now, bos_events=bos_events, max_blocks=4)
     volume_profile = compute_volume_profile(candles, num_bins=22, lookback_bars=100)
     liquidity_map = analyze_liquidity_map(smc_candles, float(closes[-1]), atr_now, timeframe=timeframe)
+    vwap_bands = compute_session_vwap_bands(candles)
+    rsi_div = detect_rsi_divergence(smc_candles, rsi14[: len(smc_candles)], sh, sl, max_age_bars=20)
+    cvd_div = detect_cvd_divergence(smc_candles, sh, sl, max_age_bars=20)
+    whale_reversals = detect_whale_reversals(
+        smc_candles,
+        sh,
+        sl,
+        vol_sma20[: len(smc_candles)],
+        rsi14[: len(smc_candles)],
+        atr_now,
+        vwap_bands=vwap_bands,
+        rsi_div=rsi_div,
+        cvd_div=cvd_div,
+        lookback_bars=30,
+    )
 
     last_close = float(closes[-1])
     e9 = None if np.isnan(ema9[-1]) else float(ema9[-1])
@@ -167,6 +187,9 @@ def analyze_scalp_timeframe(candles: List[Dict[str, Any]], timeframe: str) -> Di
             "fvgs": fvgs,
             "order_blocks": order_blocks,
             "volume_profile": volume_profile,
+            "rsi_divergence": rsi_div,
+            "cvd_divergence": cvd_div,
+            "whale_reversals": whale_reversals,
             "liquidity_map": liquidity_map,
         },
         "summary": {
@@ -176,6 +199,8 @@ def analyze_scalp_timeframe(candles: List[Dict[str, Any]], timeframe: str) -> Di
             "ema9": e9,
             "ema21": e21,
             "vwap": None if np.isnan(vwap[-1]) else float(vwap[-1]),
+            "vwap_zscore": vwap_bands["zscore"],
+            "vwap_band_regime": vwap_bands["regime"],
             "rsi14": 50.0 if np.isnan(rsi14[-1]) else round(float(rsi14[-1]), 2),
             "atr14": atr_now,
             "atr_pct": round((atr_now / max(last_close, 1e-12)) * 100.0, 3),
@@ -469,12 +494,13 @@ def generate_scalp_verdict(
         short_pts += 5
 
     obi = float(ob_metrics.get("obi", 0.0) or 0.0)
-    if obi >= 0.20:
-        long_pts += 9
-        notes.append(f"Top-10 Book Bid-Heavy ({ob_metrics.get('bid_share_pct', 50):.0f}% Bids)")
-    elif obi <= -0.20:
-        short_pts += 9
-        notes.append(f"Top-10 Book Ask-Heavy ({100 - float(ob_metrics.get('bid_share_pct', 50)):.0f}% Asks)")
+    # v3.4: Do NOT reward extreme same-side Top-10 OBI (>=0.20 lost -12.23R due to spoof liquidity); only penalize opposing walls!
+    if obi <= -0.20:
+        long_pts -= 8
+        notes.append(f"Top-10 Book Ask-Heavy Headwind ({100 - float(ob_metrics.get('bid_share_pct', 50)):.0f}% Asks)")
+    elif obi >= 0.20:
+        short_pts -= 8
+        notes.append(f"Top-10 Book Bid-Heavy Headwind ({ob_metrics.get('bid_share_pct', 50):.0f}% Bids)")
 
     sweeps3 = st3.get("sweeps", [])
     if sweeps3:
@@ -503,14 +529,39 @@ def generate_scalp_verdict(
     elif vp3.get("price_position") in ("BELOW_VAL", "LOWER_VA"):
         short_pts += 4
 
-    # Micro Whale Short / Long Liquidity Pools (3m + 5m EQH/EQL + 100x/50x Scalp Liquidation Pockets)
+    # v3.5 Micro Whale Top & Bottom Reversal Engine (5m preferred if fresh, else 3m)
+    wr3 = st3.get("whale_reversals") or {}
+    wr5 = st5.get("whale_reversals") or {}
+    base_sc_wr = wr5 if (wr5.get("signal") in ("TOP_REVERSAL", "BOTTOM_REVERSAL") and int(wr5.get("bars_ago", 99)) <= 5) else wr3
+    sc_whale_rev = enrich_whale_reversal_with_intel(
+        base_sc_wr,
+        price=price,
+        atr=max(atr5, atr3),
+        funding_rate_pct=funding_rate_pct,
+        ob_walls=ob_metrics,
+        vwap_z=float(s5.get("vwap_zscore", s3.get("vwap_zscore", 0.0)) or 0.0),
+    )
+    sc_wr_sig = sc_whale_rev.get("signal", "NONE")
+    sc_wr_score = int(sc_whale_rev.get("score", 0) or 0)
+    if sc_wr_sig == "TOP_REVERSAL" and sc_wr_score >= 62:
+        short_pts += 13 if sc_wr_score >= 76 else 9
+        long_pts -= 8
+        notes.insert(0, f"🐋 {sc_whale_rev.get('badge', 'WHALE TOP REVERSAL')} ({sc_wr_score})")
+    elif sc_wr_sig == "BOTTOM_REVERSAL" and sc_wr_score >= 62:
+        long_pts += 13 if sc_wr_score >= 76 else 9
+        short_pts -= 8
+        notes.insert(0, f"🐋 {sc_whale_rev.get('badge', 'WHALE BOTTOM REVERSAL')} ({sc_wr_score})")
+
+    # Micro Whale Short / Long Liquidity Pools (strictly closed-bar causal 3m + 5m EQH/EQL + Liquidation Pockets)
     c3_raw = tf_3m.get("candles", [])
     c5_raw = tf_5m.get("candles", [])
-    liq_3m = analyze_liquidity_map(c3_raw, price, atr3, timeframe="3m", funding_rate_pct=funding_rate_pct)
-    liq_5m = liq_3m if is_single_tf else analyze_liquidity_map(c5_raw, price, atr5, timeframe="5m", funding_rate_pct=funding_rate_pct)
-    if isinstance(st3, dict) and c3_raw:
+    c3_closed = c3_raw[:-1] if (len(c3_raw) >= 12 and not bool(c3_raw[-1].get("is_closed", True))) else c3_raw
+    c5_closed = c5_raw[:-1] if (len(c5_raw) >= 12 and not bool(c5_raw[-1].get("is_closed", True))) else c5_raw
+    liq_3m = analyze_liquidity_map(c3_closed, price, atr3, timeframe="3m", funding_rate_pct=funding_rate_pct)
+    liq_5m = liq_3m if is_single_tf else analyze_liquidity_map(c5_closed, price, atr5, timeframe="5m", funding_rate_pct=funding_rate_pct)
+    if isinstance(st3, dict) and c3_closed:
         st3["liquidity_map"] = liq_3m
-    if isinstance(st5, dict) and c5_raw and not is_single_tf:
+    if isinstance(st5, dict) and c5_closed and not is_single_tf:
         st5["liquidity_map"] = liq_5m
 
     sc_draw_pts = int(liq_3m.get("draw_bias_pts", 0))
@@ -543,7 +594,11 @@ def generate_scalp_verdict(
     stop_atr = max(atr5, 1.15 * atr3, tick_size)
     e9 = float(s3.get("ema9") or price)
     e21 = float(s3.get("ema21") or price)
-    pullback_long = min(price, (e9 * 0.6 + e21 * 0.4)) - 0.08 * stop_atr
+    # v3.4: Anchor pullback to structural EMA pocket (never min(price, ...) into an active counter-move breakdown!)
+    ema_pocket_a = (e9 * 0.6 + e21 * 0.4) - 0.08 * stop_atr
+    has_bull_swp = bool(sweeps3 and sweeps3[-1]["direction"] == "LONG")
+    a_knife_falling = (price < e21 - 0.22 * stop_atr) and not has_bull_swp
+    pullback_long = ema_pocket_a if price >= ema_pocket_a else (price - 0.12 * stop_atr)
     base_unit_a = max(1.05 * stop_atr, tick_size)
     sl_long = pullback_long - 1.08 * stop_atr
     a_sl_protected = False
@@ -628,17 +683,17 @@ def generate_scalp_verdict(
     play_a = {
         "id": "SCALP_A",
         "side": "LONG",
-        "valid": fee_calc_a["net_rr"] >= 1.45 and not ob_metrics.get("spread_warning"),
+        "valid": fee_calc_a["net_rr"] >= 1.45 and not ob_metrics.get("spread_warning") and not a_knife_falling,
         "status": ("ENTER NOW" if a_in_zone else "ARMED LIMIT")
-        if (fee_calc_a["net_rr"] >= 1.45 and not ob_metrics.get("spread_warning"))
-        else f"FILTERED (Net R:R {fee_calc_a['net_rr']:.2f})",
+        if (fee_calc_a["net_rr"] >= 1.45 and not ob_metrics.get("spread_warning") and not a_knife_falling)
+        else ("WAIT RECLAIM (Below EMA21)" if a_knife_falling else f"FILTERED (Net R:R {fee_calc_a['net_rr']:.2f})"),
         "trigger": f"5m limit bid on EMA(9/21) retest ({_rt(pullback_long)}) + positive CVD delta",
         "entry_price": _rt(pullback_long),
         "entry_ladder": {
-            "e1_label": "40% Zone Edge",
-            "e1_price": _rt(max(pullback_long, min(price, pullback_long + 0.14 * stop_atr))),
-            "e2_label": "60% Core Anchor",
-            "e2_price": _rt(pullback_long),
+            "e1_label": "60% Core Entry",
+            "e1_price": _rt(pullback_long),
+            "e2_label": "40% Deep Discount",
+            "e2_price": _rt(max(sl_long + 0.45 * risk_a, pullback_long - 0.20 * risk_a)),
         },
         "stop_loss": _rt(sl_long),
         "tp1": _rt(tp1_a),
@@ -667,7 +722,10 @@ def generate_scalp_verdict(
         },
     }
 
-    pullback_short = max(price, (e9 * 0.6 + e21 * 0.4)) + 0.08 * stop_atr
+    ema_pocket_b = (e9 * 0.6 + e21 * 0.4) + 0.08 * stop_atr
+    has_bear_swp = bool(sweeps3 and sweeps3[-1]["direction"] == "SHORT")
+    b_knife_ripping = (price > e21 + 0.22 * stop_atr) and not has_bear_swp
+    pullback_short = ema_pocket_b if price <= ema_pocket_b else (price + 0.12 * stop_atr)
     base_unit_b = max(1.05 * stop_atr, tick_size)
     sl_short = pullback_short + 1.08 * stop_atr
     b_sl_protected = False
@@ -749,17 +807,17 @@ def generate_scalp_verdict(
     play_b = {
         "id": "SCALP_B",
         "side": "SHORT",
-        "valid": fee_calc_b["net_rr"] >= 1.45 and not ob_metrics.get("spread_warning"),
+        "valid": fee_calc_b["net_rr"] >= 1.45 and not ob_metrics.get("spread_warning") and not b_knife_ripping,
         "status": ("ENTER NOW" if b_in_zone else "ARMED LIMIT")
-        if (fee_calc_b["net_rr"] >= 1.45 and not ob_metrics.get("spread_warning"))
-        else f"FILTERED (Net R:R {fee_calc_b['net_rr']:.2f})",
+        if (fee_calc_b["net_rr"] >= 1.45 and not ob_metrics.get("spread_warning") and not b_knife_ripping)
+        else ("WAIT REJECT (Above EMA21)" if b_knife_ripping else f"FILTERED (Net R:R {fee_calc_b['net_rr']:.2f})"),
         "trigger": f"5m limit ask at EMA(9/21) bounce ({_rt(pullback_short)}) + negative CVD delta",
         "entry_price": _rt(pullback_short),
         "entry_ladder": {
-            "e1_label": "40% Zone Edge",
-            "e1_price": _rt(min(pullback_short, max(price, pullback_short - 0.14 * stop_atr))),
-            "e2_label": "60% Core Anchor",
-            "e2_price": _rt(pullback_short),
+            "e1_label": "60% Core Entry",
+            "e1_price": _rt(pullback_short),
+            "e2_label": "40% Deep Bounce",
+            "e2_price": _rt(min(sl_short - 0.45 * risk_b, pullback_short + 0.20 * risk_b)),
         },
         "stop_loss": _rt(sl_short),
         "tp1": _rt(tp1_b),
@@ -797,8 +855,8 @@ def generate_scalp_verdict(
     rvol3 = float(s3.get("rvol", 1.0) or 1.0)
     atr3_pct = float(s3.get("atr_pct", 0.4) or 0.4)
     sc_traps = ["FUNDING_WHIPSAW"] if ob_metrics.get("spread_warning") else []
-    a_sc_logit = (0.14 if liq_3m["liquidity_draw"] == "SHORT_LIQ_MAGNET_UP" else (-0.18 if liq_3m["liquidity_draw"] == "LONG_LIQ_MAGNET_DOWN" else 0.0)) + (0.10 if obi >= 0.15 else (-0.12 if obi < 0.0 else 0.0))
-    b_sc_logit = (0.14 if liq_3m["liquidity_draw"] == "LONG_LIQ_MAGNET_DOWN" else (-0.18 if liq_3m["liquidity_draw"] == "SHORT_LIQ_MAGNET_UP" else 0.0)) + (0.10 if obi <= -0.15 else (-0.12 if obi > 0.0 else 0.0))
+    a_sc_logit = (0.14 if liq_3m["liquidity_draw"] == "SHORT_LIQ_MAGNET_UP" else (-0.18 if liq_3m["liquidity_draw"] == "LONG_LIQ_MAGNET_DOWN" else 0.0)) + (-0.14 if obi <= -0.15 else 0.0)
+    b_sc_logit = (0.14 if liq_3m["liquidity_draw"] == "LONG_LIQ_MAGNET_DOWN" else (-0.18 if liq_3m["liquidity_draw"] == "SHORT_LIQ_MAGNET_UP" else 0.0)) + (-0.14 if obi >= 0.15 else 0.0)
 
     play_a["prediction"] = calibrate_setup_prediction(
         confluence_score=long_pts,
@@ -854,6 +912,7 @@ def generate_scalp_verdict(
         "long_score": long_pts,
         "short_score": short_pts,
         "verdict": verdict,
+        "whale_reversal": sc_whale_rev,
         "rationale": notes[:4] if notes else ["Balanced 3m/5m tape; wait for OBI wall + sweep"],
         "liquidity_overview": {
             "liquidity_draw": liq_3m["liquidity_draw"],
@@ -958,7 +1017,10 @@ class OnDemandScalpStreamManager:
             self.live_bar_agg_delta_usd = 0.0
             return
         last_pt = cvd_series[-1]
-        self.current_bar_open_sec = int(last_pt["time"])
+        pt_t = int(last_pt["time"])
+        if self.current_bar_open_sec > pt_t:
+            return
+        self.current_bar_open_sec = pt_t
         self.cvd_base_prior_bars = float(last_pt["value"]) - float(last_pt["delta"])
         self.live_bar_agg_delta_usd = float(last_pt["delta"])
 
@@ -979,14 +1041,19 @@ class OnDemandScalpStreamManager:
         sym = symbol.upper()
         if self.is_running and sym == self.symbol:
             return
+        prev_sym = self.symbol
         if self.is_running:
             await self.deactivate()
 
         self.symbol = sym
-        self.best_bid = 0.0
-        self.best_ask = 0.0
-        self.bids_10 = []
-        self.asks_10 = []
+        if sym != prev_sym:
+            self.best_bid = 0.0
+            self.best_ask = 0.0
+            self.bids_10 = []
+            self.asks_10 = []
+            self.cvd_base_prior_bars = 0.0
+            self.current_bar_open_sec = 0
+            self.live_bar_agg_delta_usd = 0.0
         self._stop_evt.clear()
         self.is_running = True
         logger.info("Activating Tab 2 On-Demand Scalp Streams for %s", sym)
@@ -1133,6 +1200,8 @@ class OnDemandScalpStreamManager:
             await asyncio.sleep(0.20)
             if self._stop_evt.is_set():
                 break
+            if not (self.best_bid > 0 or self.bids_10 or self.current_bar_open_sec > 0):
+                continue
             micro = self.get_live_microstructure()
             micro["symbol"] = symbol
             await self.on_scalp_event("scalp_micro", micro)
