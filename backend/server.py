@@ -619,6 +619,22 @@ def create_app() -> web.Application:
     async def handle_index(request: web.Request) -> web.StreamResponse:
         return web.FileResponse(config.FRONTEND_DIR / "index.html")
 
+    async def handle_manifest(request: web.Request) -> web.StreamResponse:
+        return web.FileResponse(
+            config.FRONTEND_DIR / "manifest.webmanifest",
+            headers={"Content-Type": "application/manifest+json", "Cache-Control": "no-cache"},
+        )
+
+    async def handle_sw(request: web.Request) -> web.StreamResponse:
+        return web.FileResponse(
+            config.FRONTEND_DIR / "sw.js",
+            headers={
+                "Content-Type": "application/javascript",
+                "Service-Worker-Allowed": "/",
+                "Cache-Control": "no-cache",
+            },
+        )
+
     async def handle_squeezes_page(request: web.Request) -> web.StreamResponse:
         return web.FileResponse(config.FRONTEND_DIR / "squeezes.html")
 
@@ -1020,6 +1036,8 @@ def create_app() -> web.Application:
         return ws
 
     app.router.add_get("/", handle_index)
+    app.router.add_get("/manifest.webmanifest", handle_manifest)
+    app.router.add_get("/sw.js", handle_sw)
     app.router.add_get("/squeezes", handle_squeezes_page)
     app.router.add_get("/api/squeezes", handle_squeezes_api)
     app.router.add_get("/movers", handle_movers_page)
@@ -1058,6 +1076,8 @@ def create_app() -> web.Application:
     app.router.add_get("/ws", handle_ws)
     app.router.add_static("/css", config.FRONTEND_DIR / "css")
     app.router.add_static("/js", config.FRONTEND_DIR / "js")
+    if (config.FRONTEND_DIR / "icons").exists():
+        app.router.add_static("/icons", config.FRONTEND_DIR / "icons")
     return app
 
 

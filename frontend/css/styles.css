@@ -2912,3 +2912,426 @@ body {
   color: #2affdc;
   border: 1px solid rgba(0, 245, 212, 0.55);
 }
+
+/* =========================================================================
+   v3.6 MOBILE-FIRST PHONE UI & PWA POLISH (STRICTLY SCOPED TO <= 900px)
+   Desktop (> 900px) remains 100% untouched.
+   ========================================================================= */
+.mobile-bottom-nav,
+.mobile-install-btn {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .mobile-install-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 9px;
+    border-radius: 5px;
+    border: 1px solid rgba(240, 185, 11, 0.7);
+    background: rgba(240, 185, 11, 0.16);
+    color: #f0b90b;
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .mobile-install-btn.hidden {
+    display: none !important;
+  }
+
+  html,
+  body {
+    height: auto !important;
+    min-height: 100dvh;
+    overflow-x: hidden !important;
+    overflow-y: auto !important;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  #app-shell {
+    height: auto !important;
+    min-height: 100dvh;
+    overflow: visible !important;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: calc(66px + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* 1. Compact Mobile Top Bar */
+  #top-bar {
+    height: auto !important;
+    min-height: 0;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 5px;
+    padding: 6px 8px;
+  }
+
+  .brand-cluster {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .symbol-selector-wrap {
+    flex: 1 1 140px;
+    min-width: 0;
+  }
+
+  .symbol-search-box {
+    flex: 1;
+    width: 100%;
+    position: relative;
+  }
+
+  #symbol-search-input {
+    width: 100% !important;
+    font-size: 16px !important; /* Prevents iOS/Android auto-zoom on focus */
+    min-height: 34px;
+  }
+
+  .symbol-dropdown {
+    position: fixed !important;
+    left: 8px !important;
+    right: 8px !important;
+    top: 52px !important;
+    width: auto !important;
+    max-height: 55dvh !important;
+    z-index: 1200 !important;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.8);
+  }
+
+  .quick-watchlist {
+    width: 100%;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    padding-bottom: 2px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .metrics-strip {
+    width: 100%;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    gap: 10px;
+    padding: 4px 0 2px;
+    border-top: 1px solid rgba(38, 46, 61, 0.7);
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .metric-item {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .trap-pills-strip {
+    width: 100%;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* 2. Swipeable Workspace Navigation Strip */
+  #workspace-nav-bar {
+    height: auto !important;
+    padding: 5px 8px;
+    gap: 6px;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .main-nav-tabs {
+    flex-wrap: nowrap;
+    gap: 5px;
+    flex: 0 0 auto;
+  }
+
+  .main-nav-tab {
+    white-space: nowrap;
+    padding: 6px 10px;
+    min-height: 34px;
+    font-size: 11.5px;
+  }
+
+  .workspace-nav-right {
+    flex: 0 0 auto;
+    display: flex;
+    gap: 5px;
+  }
+
+  .nav-external-btn {
+    white-space: nowrap;
+    padding: 5px 8px;
+    font-size: 10.5px;
+  }
+
+  /* 3. Compact Scrollable Macro / Guard Strips */
+  #macro-strip,
+  #scalp-guard-strip,
+  .sub-strip {
+    height: auto !important;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 5px;
+    padding: 5px 8px;
+  }
+
+  .macro-badges,
+  .overlay-toggles,
+  .pred-filter-bar {
+    width: 100%;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    padding-bottom: 2px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .macro-chip,
+  .toggle-pill,
+  .pf-btn {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .sqz-search-input {
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+
+  /* 4. Single-Column Stacked Workspaces (Full-Width Charts Above Sidebar!) */
+  .tab-workspace-wrap {
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  #workspace-grid,
+  #scalp-workspace-grid,
+  .split-workspace,
+  .pred-workspace-grid,
+  .sqz-board-grid {
+    display: flex !important;
+    flex-direction: column !important;
+    height: auto !important;
+    min-height: 0;
+    overflow: visible !important;
+    gap: 8px;
+    padding: 6px;
+  }
+
+  #charts-column,
+  #scalp-charts-column {
+    width: 100%;
+    flex: none;
+    gap: 8px;
+  }
+
+  /* Generous, crisp candlestick chart height on phones */
+  .chart-card,
+  .primary-chart-card,
+  .secondary-chart-card,
+  .scalp-3m-card,
+  .scalp-5m-card {
+    flex: none !important;
+    height: 390px !important;
+    min-height: 360px !important;
+    width: 100% !important;
+  }
+
+  .scalp-cvd-card {
+    flex: none !important;
+    height: 145px !important;
+    min-height: 125px !important;
+    width: 100% !important;
+  }
+
+  .chart-stage,
+  .chart-container {
+    flex: 1 1 auto !important;
+    min-height: 0 !important;
+    width: 100% !important;
+  }
+
+  .chart-header {
+    height: auto;
+    min-height: 28px;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 4px 8px;
+  }
+
+  #right-sidebar,
+  #scalp-right-sidebar,
+  .sidebar-scroll,
+  .pred-cards-pane,
+  .pred-ledger-pane,
+  .bot-main-col,
+  .sqz-board-col,
+  .sqz-cards-scroll {
+    width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+  }
+
+  /* 5. Touch-Friendly Controls, Narrow-Phone Cards & Grids (360px-430px safe!) */
+  .pred-cards-grid,
+  .bot-slots-grid {
+    grid-template-columns: 1fr !important;
+  }
+
+  .bot-kpi-grid,
+  .ml-metrics-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+
+  .bot-bottom-split {
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 8px;
+  }
+
+  .play-levels-grid,
+  .calc-form-grid,
+  .pred-price-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+
+  .pred-card-top,
+  .pred-card-foot,
+  .card-hdr {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .play-tab,
+  .mini-action-btn,
+  .copy-btn,
+  .copy-ticket-btn,
+  .bot-arm-btn,
+  .bot-kill-btn,
+  .pf-btn {
+    min-height: 38px;
+    font-size: 12px;
+  }
+
+  input[type="number"],
+  input[type="text"],
+  select {
+    font-size: 16px !important; /* Avoids mobile auto-zoom on form inputs */
+    min-height: 36px;
+  }
+
+  .pred-ledger-scroll {
+    overflow-x: auto !important;
+    max-height: 380px !important;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* 6. Mobile Slide-Up Radar Sheet (toggled from bottom nav) */
+  #radar-drawer {
+    display: none !important;
+  }
+
+  #radar-drawer.mobile-radar-open {
+    display: flex !important;
+    flex-direction: column;
+    position: fixed !important;
+    left: 0;
+    right: 0;
+    bottom: calc(56px + env(safe-area-inset-bottom, 0px));
+    height: 78dvh !important;
+    max-height: 78dvh !important;
+    z-index: 950;
+    border-top: 2px solid var(--accent);
+    box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.75);
+  }
+
+  #radar-drawer.mobile-radar-open .drawer-table-wrap {
+    overflow: auto !important;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* 7. Fixed Thumb-Friendly Mobile Bottom Navigation Bar */
+  .mobile-bottom-nav {
+    display: flex;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 1000;
+    height: calc(56px + env(safe-area-inset-bottom, 0px));
+    padding: 4px 6px env(safe-area-inset-bottom, 0px);
+    background: rgba(14, 18, 26, 0.98);
+    border-top: 1px solid var(--border);
+    backdrop-filter: blur(10px);
+    justify-content: space-around;
+    align-items: center;
+  }
+
+  .mbn-btn {
+    position: relative;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    font-family: inherit;
+    padding: 4px 2px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+
+  .mbn-btn.active {
+    color: var(--accent);
+    background: rgba(240, 185, 11, 0.10);
+  }
+
+  .mbn-ico {
+    font-size: 16px;
+    line-height: 1;
+  }
+
+  .mbn-lbl {
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+  }
+
+  .mbn-badge {
+    position: absolute;
+    top: 2px;
+    right: 12%;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: 99px;
+    background: var(--accent);
+    color: #0b0e11;
+    font-size: 9.5px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .mbn-badge.hidden {
+    display: none;
+  }
+
+  .toast-container {
+    bottom: calc(66px + env(safe-area-inset-bottom, 0px)) !important;
+    right: 8px !important;
+    left: 8px !important;
+  }
+}
