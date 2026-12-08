@@ -655,6 +655,15 @@ def create_app() -> web.Application:
         await hub.movers.refresh_top_candidates_once(max_fetch=24)
         return web.json_response(hub.movers.get_session_snapshot(min_vol_usdt=mv))
 
+    async def handle_majors_api(request: web.Request) -> web.Response:
+        mv = float(request.query.get("min_vol", "30000000") or 30_000_000.0)
+        return web.json_response(hub.movers.get_majors_session_snapshot(min_vol_usdt=mv))
+
+    async def handle_majors_scan(request: web.Request) -> web.Response:
+        mv = float(request.query.get("min_vol", "30000000") or 30_000_000.0)
+        await hub.movers.refresh_top_candidates_once(max_fetch=24)
+        return web.json_response(hub.movers.get_majors_session_snapshot(min_vol_usdt=mv))
+
     async def handle_spot_page(request: web.Request) -> web.StreamResponse:
         return web.FileResponse(config.FRONTEND_DIR / "spot.html")
 
@@ -1043,6 +1052,8 @@ def create_app() -> web.Application:
     app.router.add_get("/movers", handle_movers_page)
     app.router.add_get("/api/movers", handle_movers_api)
     app.router.add_post("/api/movers/scan", handle_movers_scan)
+    app.router.add_get("/api/majors", handle_majors_api)
+    app.router.add_post("/api/majors/scan", handle_majors_scan)
     app.router.add_get("/spot", handle_spot_page)
     app.router.add_get("/api/spot/overview", handle_spot_overview)
     app.router.add_get("/api/spot/snapshot", handle_spot_snapshot)

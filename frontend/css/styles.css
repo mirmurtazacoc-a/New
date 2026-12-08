@@ -3114,7 +3114,8 @@ body {
   #scalp-workspace-grid,
   .split-workspace,
   .pred-workspace-grid,
-  .sqz-board-grid {
+  .sqz-board-grid,
+  .sqz-workspace-grid {
     display: flex !important;
     flex-direction: column !important;
     height: auto !important;

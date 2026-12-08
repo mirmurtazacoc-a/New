@@ -1,0 +1,198 @@
+/**
+ * Workspace Tab Controller: Liquid Majors Institutional Flow (ENA, SOL, SUI, XRP, ETH, LINK, etc.)
+ * Dedicated strictly to high-liquidity USDT Perpetuals (>= $30M 24h vol) with zero micro-cap noise.
+ */
+(function () {
+  function fmtUsdShort(val) {
+    const n = Number(val || 0);
+    if (n >= 1e9) return `$${(n / 1e9).toFixed(2)}B`;
+    if (n >= 1e6) return `$${(n / 1e6).toFixed(1)}M`;
+    if (n >= 1e3) return `$${(n / 1e3).toFixed(0)}K`;
+    return `$${Math.round(n)}`;
+  }
+
+  class MajorsTabUI {
+    constructor() {
+      this.payload = null;
+      this.filter = 'ALL';
+      this.searchQuery = '';
+      this.minVol = 30000000;
+      this.onOpenSetup = null;
+    }
+
+    init({ onOpenSetup }) {
+      this.onOpenSetup = onOpenSetup;
+
+      document.querySelectorAll('#maj-tab-filter-bar .pf-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('#maj-tab-filter-bar .pf-btn').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+          this.filter = btn.dataset.mjf || 'ALL';
+          this.render();
+        });
+      });
+
+      const searchEl = document.getElementById('maj-tab-search');
+      searchEl?.addEventListener('input', () => {
+        this.searchQuery = (searchEl.value || '').trim().toUpperCase();
+        this.render();
+      });
+
+      const volSel = document.getElementById('maj-tab-minvol');
+      volSel?.addEventListener('change', async () => {
+        this.minVol = Number(volSel.value || 30000000);
+        await this.fetchLatest();
+      });
+
+      const scanBtn = document.getElementById('btn-maj-rescan');
+      scanBtn?.addEventListener('click', async () => {
+        scanBtn.disabled = true;
+        scanBtn.textContent = 'Scanning...';
+        try {
+          const res = await fetch(`/api/majors/scan?min_vol=${this.minVol}`, { method: 'POST' });
+          const data = await res.json();
+          this.update(data);
+        } catch (err) {
+          console.error('Manual majors scan failed:', err);
+        } finally {
+          scanBtn.disabled = false;
+          scanBtn.textContent = '↻ Deep Scan';
+        }
+      });
+    }
+
+    async fetchLatest() {
+      try {
+        const res = await fetch(`/api/majors?min_vol=${this.minVol}`);
+        const data = await res.json();
+        this.update(data);
+      } catch (err) {
+        console.error('Failed loading /api/majors:', err);
+      }
+    }
+
+    update(data) {
+      if (!data) return;
+      this.payload = data;
+      const sum = data.summary || {};
+
+      const navCnt = document.getElementById('nav-maj-count');
+      if (navCnt) navCnt.textContent = sum.total_movers ?? 0;
+
+      const view = document.getElementById('tab-majors-view');
+      if (view && view.classList.contains('hidden')) return;
+
+      const setTxt = (id, v) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = v;
+      };
+      setTxt('maj-kpi-total', sum.total_movers ?? 0);
+      setTxt('maj-kpi-long', sum.going_long_count ?? 0);
+      setTxt('maj-kpi-short', sum.going_short_count ?? 0);
+      setTxt('maj-kpi-grind', sum.grind_count ?? 0);
+      setTxt('maj-kpi-rev', sum.reversal_count ?? 0);
+
+      this.render();
+    }
+
+    _passesFilter(r) {
+      if (this.searchQuery && !r.symbol.includes(this.searchQuery)) return false;
+      if (this.filter === 'IGNITING_NOW') return r.stage === 'IGNITING_NOW';
+      if (this.filter === 'TREND_GRIND') return r.stage === 'TREND_GRIND';
+      if (this.filter === 'REVERSAL_IGNITION') return r.stage === 'REVERSAL_IGNITION';
+      if (this.filter === 'GETTING_READY') return r.stage === 'GETTING_READY';
+      if (this.filter === 'GOING_LONG') return r.direction === 'LONG';
+      if (this.filter === 'GOING_SHORT') return r.direction === 'SHORT';
+      return true;
+    }
+
+    render() {
+      const longEl = document.getElementById('maj-long-cards');
+      const shortEl = document.getElementById('maj-short-cards');
+      if (!longEl || !shortEl || !this.payload) return;
+
+      const longs = (this.payload.going_long || []).filter((r) => this._passesFilter(r));
+      const shorts = (this.payload.going_short || []).filter((r) => this._passesFilter(r));
+
+      longEl.innerHTML = longs.length
+        ? longs.map((r) => this._cardHtml(r)).join('')
+        : `<div class="sidebar-card" style="text-align:center;padding:22px"><div class="muted mono">No Liquid Majors matching LONG filter right now.</div></div>`;
+      shortEl.innerHTML = shorts.length
+        ? shorts.map((r) => this._cardHtml(r)).join('')
+        : `<div class="sidebar-card" style="text-align:center;padding:22px"><div class="muted mono">No Liquid Majors matching SHORT filter right now.</div></div>`;
+
+      const bindOpen = (container, list) => {
+        container.querySelectorAll('[data-maj-open]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const sym = btn.dataset.majOpen;
+            const target = btn.dataset.majTab || 'main';
+            const row = list.find((x) => x.symbol === sym);
+            if (row && this.onOpenSetup) {
+              this.onOpenSetup({
+                symbol: row.symbol,
+                side: row.direction,
+                tab_target: target,
+                timeframe: target === 'scalp' ? '5m' : '15m',
+                entry_price: row.entry_price,
+                stop_loss: row.stop_loss,
+                tp1: row.tp1,
+                tp2: row.tp2,
+              });
+            }
+          });
+        });
+      };
+      bindOpen(longEl, longs);
+      bindOpen(shortEl, shorts);
+    }
+
+    _cardHtml(r) {
+      const isLong = r.direction === 'LONG';
+      const p = r.price_precision ?? 4;
+      const fmtP = (v) => (Number.isFinite(Number(v)) ? Number(v).toFixed(p) : '—');
+      const c5 = Number(r.change_5m_pct || 0);
+      const c15 = Number(r.change_15m_pct || 0);
+      const c24 = Number(r.change_24h_pct || 0);
+      const tb = Number(r.taker_buy_pct || 50);
+      const f = Number(r.funding_rate_pct || 0);
+      const pos = Math.max(0, Math.min(100, Number(r.pos_24h_pct || 50)));
+
+      return `<article class="sqz-card ${isLong ? 'long-card' : 'short-card'}">
+        <div class="sqz-card-top">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <strong class="mono" style="font-size:13.5px">${r.symbol}</strong>
+            <span class="sqz-pill ${isLong ? 'go-long' : 'go-short'}">${r.badge}</span>
+          </div>
+          <span class="mono accent-txt" style="font-size:12px;font-weight:700">${r.score}/100</span>
+        </div>
+
+        <div class="sqz-metrics-row mono">
+          <span>Px <strong>${fmtP(r.last_price)}</strong></span>
+          <span class="${c5 >= 0 ? 'bull-txt' : 'bear-txt'}">5m ${c5 >= 0 ? '+' : ''}${c5.toFixed(2)}%</span>
+          <span class="${c15 >= 0 ? 'bull-txt' : 'bear-txt'}">15m ${c15 >= 0 ? '+' : ''}${c15.toFixed(2)}%</span>
+          <span class="${c24 >= 0 ? 'bull-txt' : 'bear-txt'}">24h ${c24 >= 0 ? '+' : ''}${c24.toFixed(1)}%</span>
+          <span>Vol <strong>${fmtUsdShort(r.quote_volume_24h)}</strong></span>
+          <span>Buy <strong>${tb.toFixed(0)}%</strong></span>
+          <span>Fund <strong class="${f < 0 ? 'bull-txt' : f > 0.02 ? 'bear-txt' : ''}">${f >= 0 ? '+' : ''}${f.toFixed(3)}%</strong></span>
+        </div>
+
+        <div class="sqz-range-wrap">
+          <div class="sqz-range-lbls mono"><span>24h Low</span><span>Pos ${pos.toFixed(0)}% • ${Number(r.vol_surge_mult || 1).toFixed(1)}x Vol</span><span>24h High</span></div>
+          <div class="sqz-range-track"><div class="sqz-range-dot ${isLong ? 'bull' : 'bear'}" style="left:${pos}%"></div></div>
+        </div>
+
+        <div class="sqz-reason-box mono">
+          <div>${r.reason}</div>
+          <div class="muted" style="margin-top:3px">Entry ${fmtP(r.entry_price)} • SL ${fmtP(r.stop_loss)} • TP1 ${fmtP(r.tp1)} • TP2 ${fmtP(r.tp2)}</div>
+        </div>
+
+        <div class="sqz-card-actions">
+          <button class="mini-action-btn" data-maj-open="${r.symbol}" data-maj-tab="main">15m / 1H Chart →</button>
+          <button class="mini-action-btn secondary" data-maj-open="${r.symbol}" data-maj-tab="scalp">3m / 5m Scalp →</button>
+        </div>
+      </article>`;
+    }
+  }
+
+  window.PerpPulseMajorsTab = new MajorsTabUI();
+})();

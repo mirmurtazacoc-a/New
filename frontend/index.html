@@ -88,6 +88,7 @@
         <button id="nav-tab-3m" class="main-nav-tab tf-nav-tab" data-tab="tf3m">⚡ 3m Chart</button>
         <span class="nav-divider"></span>
         <button id="nav-tab-predictions" class="main-nav-tab pred-tab" data-tab="predictions">🎯 Sniper Setups <span id="nav-pred-count" class="nav-cnt">0</span></button>
+        <button id="nav-tab-majors" class="main-nav-tab" data-tab="majors" style="border-color:rgba(56,189,248,0.55)">🏛️ Liquid Majors <span id="nav-maj-count" class="nav-cnt">0</span></button>
         <button id="nav-tab-movers" class="main-nav-tab" data-tab="movers" style="border-color:rgba(14,203,129,0.45)">🚀 Next Long/Short <span id="nav-mov-count" class="nav-cnt">0</span></button>
         <button id="nav-tab-squeezes" class="main-nav-tab sqz-tab" data-tab="squeezes">🔥 Squeezes <span id="nav-sqz-count" class="nav-cnt">0</span></button>
         <button id="nav-tab-autobot" class="main-nav-tab bot-tab" data-tab="autobot" style="opacity:0.68" title="Optional Paper Simulator">🤖 Paper Sim <span id="nav-bot-state" class="nav-cnt">IDLE</span></button>
@@ -1171,6 +1172,71 @@
       </main>
     </div>
 
+    <!-- TAB 6B: LIQUID MAJORS INSTITUTIONAL FLOW (ENA, SOL, SUI, XRP, ETH, LINK — >= $30M 24h VOL) -->
+    <div id="tab-majors-view" class="tab-workspace-wrap hidden">
+      <section class="sub-strip sqz-strip">
+        <div class="macro-badges">
+          <span class="strip-section-title" style="color:#38bdf8;border-color:rgba(56,189,248,0.55)">🏛️ LIQUID MAJORS — INSTITUTIONAL FLOW</span>
+          <div class="macro-chip">
+            <span class="chip-k">Active Majors</span>
+            <span id="maj-kpi-total" class="chip-v badge-neutral mono">0</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">🟢 Long Flow</span>
+            <span id="maj-kpi-long" class="chip-v badge-bull mono">0</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">🔴 Short Flow</span>
+            <span id="maj-kpi-short" class="chip-v badge-bear mono">0</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">🏛️ Whale Grind</span>
+            <span id="maj-kpi-grind" class="chip-v mono accent-txt">0</span>
+          </div>
+          <div class="macro-chip">
+            <span class="chip-k">🐋 Reversals</span>
+            <span id="maj-kpi-rev" class="chip-v mono" style="color:#00f5d4">0</span>
+          </div>
+        </div>
+
+        <div class="overlay-toggles">
+          <input id="maj-tab-search" type="text" placeholder="Search major (e.g. ENA, SOL, SUI)..." class="mono sqz-search-input" />
+          <select id="maj-tab-minvol" class="calc-select mono" style="height:28px;font-size:11.5px">
+            <option value="20000000">Vol: $20M+</option>
+            <option value="30000000" selected>Vol: $30M+ (Default)</option>
+            <option value="50000000">Vol: $50M+ (Top Majors)</option>
+            <option value="100000000">Vol: $100M+ (Mega Caps)</option>
+          </select>
+          <div class="pred-filter-bar" id="maj-tab-filter-bar">
+            <button class="pf-btn active" data-mjf="ALL">All</button>
+            <button class="pf-btn" data-mjf="IGNITING_NOW">⚡ Breakout</button>
+            <button class="pf-btn" data-mjf="TREND_GRIND">🏛️ Whale Grind</button>
+            <button class="pf-btn" data-mjf="REVERSAL_IGNITION">🐋 Reversal</button>
+            <button class="pf-btn" data-mjf="GETTING_READY">🔋 Coil</button>
+            <button class="pf-btn" data-mjf="GOING_LONG">🟢 Long</button>
+            <button class="pf-btn" data-mjf="GOING_SHORT">🔴 Short</button>
+          </div>
+          <button id="btn-maj-rescan" class="mini-action-btn">↻ Deep Scan</button>
+        </div>
+      </section>
+
+      <main class="sqz-workspace-grid">
+        <section id="maj-col-long-wrap" class="sqz-board-col">
+          <div class="sqz-col-banner long">
+            <span>🟢 LIQUID MAJORS GOING LONG — INSTITUTIONAL GRINDS, REVERSALS &amp; BREAKOUTS (ZERO MICRO-CAP NOISE)</span>
+          </div>
+          <div id="maj-long-cards" class="sqz-cards-scroll"></div>
+        </section>
+
+        <section id="maj-col-short-wrap" class="sqz-board-col">
+          <div class="sqz-col-banner short">
+            <span>🔴 LIQUID MAJORS GOING SHORT — INSTITUTIONAL DISTRIBUTION, TOP REVERSALS &amp; BREAKDOWNS</span>
+          </div>
+          <div id="maj-short-cards" class="sqz-cards-scroll"></div>
+        </section>
+      </main>
+    </div>
+
     <!-- TAB 6: NEXT LONG & NEXT SHORT IGNITION SESSION (TAG/USDT BREAKOUT & BREAKDOWN HUNTER) -->
     <div id="tab-movers-view" class="tab-workspace-wrap hidden">
       <section class="sub-strip sqz-strip">
@@ -1313,11 +1379,12 @@
   <script src="/js/risk_calc.js?v=3.5"></script>
   <script src="/js/scalp_tab.js?v=3.5"></script>
   <script src="/js/predictions_tab.js?v=3.5"></script>
+  <script src="/js/majors_tab.js?v=3.8"></script>
   <script src="/js/movers_tab.js?v=3.5"></script>
   <script src="/js/squeezes_tab.js?v=3.5"></script>
   <script src="/js/autobot_tab.js?v=3.5"></script>
   <script src="/js/radar_drawer.js?v=3.5"></script>
-  <script src="/js/app.js?v=3.5"></script>
+  <script src="/js/app.js?v=3.8"></script>
   <script src="/js/mobile_ui.js?v=3.7"></script>
 </body>
 </html>

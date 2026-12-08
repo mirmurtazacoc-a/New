@@ -369,6 +369,265 @@ def evaluate_directional_mover(
     return candidates[0]
 
 
+def evaluate_liquid_major_mover(
+    st: Dict[str, Any],
+    micro: Optional[Dict[str, Any]] = None,
+    min_vol_usdt: float = 30_000_000.0,
+) -> Dict[str, Any]:
+    """
+    Dedicated evaluator for High-Liquidity Institutional Coins (>= $30M 24h vol: ENA, SOL, SUI, XRP, ETH, LINK, etc.).
+    Tuned for smoother institutional grinds, mid-range whale reversals (closing the -6%..+2.2% dead zone),
+    and clean liquid breakouts without competing against thin $2M micro-caps.
+    """
+    neutral = {
+        "direction": "NEUTRAL",
+        "stage": "NONE",
+        "setup_type": "NONE",
+        "badge": "NEUTRAL",
+        "score": 0,
+        "readiness_pct": 0,
+        "reason": "No liquid major signal",
+        "playbook": "",
+    }
+    vol24 = float(st.get("quote_volume_24h", 0.0) or 0.0)
+    px = float(st.get("last_price", 0.0) or 0.0)
+    if px <= 0 or vol24 < min_vol_usdt:
+        return neutral
+
+    hi24 = float(st.get("high_24h", 0.0) or 0.0)
+    lo24 = float(st.get("low_24h", 0.0) or 0.0)
+    vwap24 = float(st.get("vwap_24h", 0.0) or 0.0)
+
+    ring_1m = float(st.get("change_1m_pct", 0.0) or 0.0)
+    ring_5m = float(st.get("change_5m_pct", 0.0) or 0.0)
+    ring_15m = float(st.get("change_15m_pct", 0.0) or 0.0)
+    chg24h = float(st.get("change_24h_pct", 0.0) or 0.0)
+    vol_pace = float(st.get("vol_pace_5m_mult", 1.0) or 1.0)
+    fund = float(st.get("funding_rate_pct", 0.0) or 0.0)
+    oi_d1h = float(st.get("oi_delta_1h_pct", 0.0) or 0.0)
+
+    has_range = hi24 > lo24 > 0
+    pos24 = ((px - lo24) / (hi24 - lo24) * 100.0) if has_range else 50.0
+    above_vwap = (px >= vwap24) if vwap24 > 0 else (chg24h >= 0)
+
+    mc = micro or {}
+    k_5m_cur = float(mc.get("k_chg_5m_cur", 0.0) or 0.0)
+    k_5m_imp = float(mc.get("k_chg_5m_impulse", 0.0) or 0.0)
+    k_15m = float(mc.get("k_chg_15m", 0.0) or 0.0)
+
+    chg5m_up = max(ring_5m, k_5m_cur, k_5m_imp if k_5m_cur >= -0.25 else ring_5m)
+    chg5m_dn = min(ring_5m, k_5m_cur, k_5m_imp if k_5m_cur <= 0.25 else ring_5m)
+    chg15m = k_15m if abs(k_15m) > abs(ring_15m) else ring_15m
+
+    rvol5 = float(mc.get("rvol_5m", max(vol_pace, float(st.get("rvol_15m", 1.0) or 1.0))) or 1.0)
+    eff_vol = max(vol_pace, rvol5)
+    tb_pct = float(mc.get("taker_buy_pct", 50.0) or 50.0)
+    imp_tb = float(mc.get("impulse_taker_buy_pct", tb_pct) or tb_pct)
+    imp_ts_low = float(mc.get("impulse_taker_sell_low_pct", tb_pct) or tb_pct)
+    eff_buy = max(tb_pct, imp_tb) if chg5m_up > 0.20 else tb_pct
+    eff_sell = max(100.0 - tb_pct, 100.0 - imp_ts_low) if chg5m_dn < -0.20 else (100.0 - tb_pct)
+
+    comp_ratio = float(mc.get("compression_ratio", 1.0) or 1.0)
+    brk_up = bool(mc.get("breakout_up_12", False))
+    brk_dn = bool(mc.get("breakout_down_12", False))
+    ema_bull = bool(mc.get("ema_bull_stack", above_vwap and chg15m >= 0))
+    ema_bear = bool(mc.get("ema_bear_stack", (not above_vwap) and chg15m <= 0))
+    rsi5 = float(mc.get("rsi_5m", st.get("rsi_15m", 50.0)) or 50.0)
+
+    candidates: List[Dict[str, Any]] = []
+
+    # 1. ⚡ LIQUID BREAKOUT LONG
+    if (
+        ((chg5m_up >= 0.42 and chg15m >= 0.45) or (brk_up and chg5m_up >= 0.25))
+        and above_vwap
+        and rsi5 < 82.0
+        and (eff_buy >= 51.5 or eff_vol >= 1.25)
+    ):
+        sc = 66 + min(14, int(chg5m_up * 5.0 + max(0.0, chg15m) * 2.5)) + min(8, int(max(0.0, eff_vol - 1.0) * 4.0))
+        if brk_up:
+            sc += 5
+        if eff_buy >= 54.0:
+            sc += 4
+        if oi_d1h >= 0.8:
+            sc += 3
+        candidates.append(
+            {
+                "direction": "LONG",
+                "stage": "IGNITING_NOW",
+                "setup_type": "LIQUID_BREAKOUT_LONG",
+                "badge": "⚡ LIQUID BREAKOUT LONG",
+                "score": min(98, sc),
+                "readiness_pct": min(98, sc),
+                "reason": f"5m {chg5m_up:+.2f}% / 15m {chg15m:+.2f}% • {eff_vol:.1f}x Vol • {eff_buy:.0f}% Buyers",
+                "playbook": "Enter LONG on 5m EMA9 retest; institutional flow expanding above VWAP.",
+            }
+        )
+
+    # 2. 🏛️ WHALE GRIND LONG (Smooth institutional trend without meme spike!)
+    if (
+        (chg15m >= 0.85 or (chg24h >= 1.8 and chg5m_up >= 0.20 and chg15m >= 0.35))
+        and above_vwap
+        and ema_bull
+        and 42.0 <= rsi5 <= 76.0
+        and (eff_buy >= 51.2 or eff_vol >= 1.15)
+    ):
+        sc = 64 + min(12, int(chg15m * 4.0)) + (5 if eff_buy >= 53.5 else 2) + (4 if oi_d1h >= 0.5 else 0) + (3 if fund <= 0.01 else 0)
+        candidates.append(
+            {
+                "direction": "LONG",
+                "stage": "TREND_GRIND",
+                "setup_type": "WHALE_GRIND_LONG",
+                "badge": "🏛️ WHALE GRIND LONG",
+                "score": min(95, sc),
+                "readiness_pct": min(94, sc),
+                "reason": f"Steady 15m {chg15m:+.2f}% • EMA9>21 > VWAP • {eff_buy:.0f}% Buyers",
+                "playbook": "Join institutional uptrend on shallow 5m EMA9/21 pullback; trail stop below higher low.",
+            }
+        )
+
+    # 3. 🐋 MAJOR BOTTOM / MID-RANGE REVERSAL LONG (Closes the -6%..+2.2% dead zone!)
+    if (
+        pos24 <= 46.0
+        and chg5m_up >= 0.32
+        and chg15m >= 0.20
+        and (eff_buy >= 51.8 or eff_vol >= 1.30)
+        and rsi5 <= 66.0
+    ):
+        sc = 64 + min(11, int(chg5m_up * 6.0)) + (5 if pos24 <= 30.0 else 2) + (5 if eff_buy >= 54.0 else 0) + (4 if fund <= 0.0 else 0)
+        candidates.append(
+            {
+                "direction": "LONG",
+                "stage": "REVERSAL_IGNITION",
+                "setup_type": "MAJOR_REVERSAL_LONG",
+                "badge": "🐋 MAJOR REVERSAL LONG",
+                "score": min(95, sc),
+                "readiness_pct": min(93, sc),
+                "reason": f"Bottom turn ({pos24:.0f}% range) • 5m {chg5m_up:+.2f}% • {eff_buy:.0f}% Buyers",
+                "playbook": "Buy confirmed higher-low reclaim with stop below sweep wick; target VWAP & upper range.",
+            }
+        )
+
+    # 4. 🔋 LIQUID COIL → NEXT LONG
+    if (
+        54.0 <= pos24 <= 94.0
+        and above_vwap
+        and comp_ratio <= 0.84
+        and (ema_bull or eff_buy >= 51.5)
+        and rsi5 < 74.0
+    ):
+        sc = 62 + (6 if comp_ratio <= 0.72 else 3) + (5 if eff_buy >= 53.0 else 0) + (4 if fund <= 0.0 else 0)
+        candidates.append(
+            {
+                "direction": "LONG",
+                "stage": "GETTING_READY",
+                "setup_type": "LIQUID_COIL_LONG",
+                "badge": "🔋 LIQUID COIL → LONG",
+                "score": min(92, sc),
+                "readiness_pct": min(92, sc),
+                "reason": f"Tight coil ({int(max(5, (1.0 - comp_ratio) * 100))}%) > VWAP • {eff_buy:.0f}% Buyers",
+                "playbook": "Watch for 5m range expansion above coil high with volume.",
+            }
+        )
+
+    # 5. 🩸 LIQUID BREAKDOWN SHORT
+    if (
+        ((chg5m_dn <= -0.42 and chg15m <= -0.45) or (brk_dn and chg5m_dn <= -0.25))
+        and (not above_vwap)
+        and rsi5 > 18.0
+        and (eff_sell >= 51.5 or eff_vol >= 1.25)
+    ):
+        sc = 66 + min(14, int(abs(chg5m_dn) * 5.0 + abs(min(0.0, chg15m)) * 2.5)) + min(8, int(max(0.0, eff_vol - 1.0) * 4.0))
+        if brk_dn:
+            sc += 5
+        if eff_sell >= 54.0:
+            sc += 4
+        if fund >= 0.015:
+            sc += 3
+        candidates.append(
+            {
+                "direction": "SHORT",
+                "stage": "IGNITING_NOW",
+                "setup_type": "LIQUID_BREAKDOWN_SHORT",
+                "badge": "🩸 LIQUID BREAKDOWN SHORT",
+                "score": min(98, sc),
+                "readiness_pct": min(98, sc),
+                "reason": f"5m {chg5m_dn:+.2f}% / 15m {chg15m:+.2f}% • {eff_vol:.1f}x Vol • {eff_sell:.0f}% Sellers",
+                "playbook": "Enter SHORT on 5m EMA9 bounce; institutional supply pressing below VWAP.",
+            }
+        )
+
+    # 6. 🏛️ WHALE GRIND SHORT
+    if (
+        (chg15m <= -0.85 or (chg24h <= -1.8 and chg5m_dn <= -0.20 and chg15m <= -0.35))
+        and (not above_vwap)
+        and ema_bear
+        and 24.0 <= rsi5 <= 58.0
+        and (eff_sell >= 51.2 or eff_vol >= 1.15)
+    ):
+        sc = 64 + min(12, int(abs(chg15m) * 4.0)) + (5 if eff_sell >= 53.5 else 2) + (4 if fund >= 0.012 else 0)
+        candidates.append(
+            {
+                "direction": "SHORT",
+                "stage": "TREND_GRIND",
+                "setup_type": "WHALE_GRIND_SHORT",
+                "badge": "🏛️ WHALE GRIND SHORT",
+                "score": min(95, sc),
+                "readiness_pct": min(94, sc),
+                "reason": f"Steady 15m {chg15m:+.2f}% • EMA9<21 < VWAP • {eff_sell:.0f}% Sellers",
+                "playbook": "Short lower-high retest of 5m EMA9/21; ride institutional bleed lower.",
+            }
+        )
+
+    # 7. 🐋 MAJOR TOP / MID-RANGE REVERSAL SHORT
+    if (
+        pos24 >= 54.0
+        and chg5m_dn <= -0.32
+        and chg15m <= -0.20
+        and (eff_sell >= 51.8 or eff_vol >= 1.30)
+        and rsi5 >= 34.0
+    ):
+        sc = 64 + min(11, int(abs(chg5m_dn) * 6.0)) + (5 if pos24 >= 70.0 else 2) + (5 if eff_sell >= 54.0 else 0) + (4 if fund >= 0.015 else 0)
+        candidates.append(
+            {
+                "direction": "SHORT",
+                "stage": "REVERSAL_IGNITION",
+                "setup_type": "MAJOR_REVERSAL_SHORT",
+                "badge": "🐋 MAJOR REVERSAL SHORT",
+                "score": min(95, sc),
+                "readiness_pct": min(93, sc),
+                "reason": f"Top rejection ({pos24:.0f}% range) • 5m {chg5m_dn:+.2f}% • {eff_sell:.0f}% Sellers",
+                "playbook": "Short lower-high bounce below rejection wick; target VWAP & lower liquidity pool.",
+            }
+        )
+
+    # 8. ⚠️ LIQUID COIL → NEXT SHORT
+    if (
+        6.0 <= pos24 <= 46.0
+        and (not above_vwap)
+        and comp_ratio <= 0.84
+        and (ema_bear or eff_sell >= 51.5)
+        and rsi5 > 26.0
+    ):
+        sc = 62 + (6 if comp_ratio <= 0.72 else 3) + (5 if eff_sell >= 53.0 else 0) + (4 if fund >= 0.015 else 0)
+        candidates.append(
+            {
+                "direction": "SHORT",
+                "stage": "GETTING_READY",
+                "setup_type": "LIQUID_COIL_SHORT",
+                "badge": "⚠️ LIQUID COIL → SHORT",
+                "score": min(92, sc),
+                "readiness_pct": min(92, sc),
+                "reason": f"Tight weak coil ({int(max(5, (1.0 - comp_ratio) * 100))}%) < VWAP • {eff_sell:.0f}% Sellers",
+                "playbook": "Prepare SHORT near EMA9/VWAP rejection before local support gives way.",
+            }
+        )
+
+    if not candidates:
+        return neutral
+    candidates.sort(key=lambda c: c["score"], reverse=True)
+    return candidates[0]
+
+
 class MarketDirectionalMoverEngine:
     """
     Continuously scans ALL 522 USDT Perpetuals for Next-Long & Next-Short movers (`TAG` + `IDOL` detector),
@@ -389,6 +648,7 @@ class MarketDirectionalMoverEngine:
 
         self.micro_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._snap_cache: Tuple[float, float, Dict[str, Any]] = (0.0, 0.0, {})
+        self._majors_snap_cache: Tuple[float, float, Dict[str, Any]] = (0.0, 0.0, {})
         self._fetch_sem = asyncio.Semaphore(6)
         self.recent_ignitions: Deque[Dict[str, Any]] = deque(maxlen=40)
         self._alert_cooldowns: Dict[Tuple[str, str], float] = {}
@@ -455,19 +715,41 @@ class MarketDirectionalMoverEngine:
             if sym not in self.micro_cache or (now - self.micro_cache[sym][0]) >= 18.0
         ][:max_fetch]
 
-        if stale_targets and not self.client.is_weight_high():
+        # Reserved 5m micro-scan slice strictly for Top-50 Highest-Volume Liquid Majors (e.g. ENA, SOL, SUI, XRP, ETH)
+        # so thin $2M micro-caps can NEVER crowd them out of 5m kline & taker-flow scanning!
+        majors_by_vol = sorted(
+            [
+                (float(st.get("quote_volume_24h", 0.0) or 0.0), sym)
+                for sym, st in self.radar.market_state.items()
+                if float(st.get("quote_volume_24h", 0.0) or 0.0) >= 20_000_000.0
+                and float(st.get("last_price", 0.0) or 0.0) > 0
+            ],
+            reverse=True,
+        )
+        stale_set = set(stale_targets)
+        stale_majors = [
+            sym
+            for _, sym in majors_by_vol[:50]
+            if sym not in stale_set and (sym not in self.micro_cache or (now - self.micro_cache[sym][0]) >= 22.0)
+        ][:12]
+        fetch_batch = stale_targets + stale_majors
+
+        if fetch_batch and not self.client.is_weight_high():
             async def _bounded_fetch(s: str) -> None:
                 async with self._fetch_sem:
                     await self._fetch_5m_micro(s)
 
-            await asyncio.gather(*(_bounded_fetch(sym) for sym in stale_targets), return_exceptions=True)
+            await asyncio.gather(*(_bounded_fetch(sym) for sym in fetch_batch), return_exceptions=True)
 
         self.last_deep_scan_ms = int(time.time() * 1000)
         self._snap_cache = (0.0, 0.0, {})  # Invalidate snapshot cache after fresh micro data
+        self._majors_snap_cache = (0.0, 0.0, {})
         snap = self.get_session_snapshot()
+        majors_snap = self.get_majors_session_snapshot()
         await self._emit_new_ignition_alerts(snap)
         if self.on_update:
             await self.on_update({"type": "movers_update", "data": snap})
+            await self.on_update({"type": "majors_update", "data": majors_snap})
         return snap
 
     async def _fetch_5m_micro(self, symbol: str) -> None:
@@ -724,4 +1006,117 @@ class MarketDirectionalMoverEngine:
             "rows": all_combined[:72],
         }
         self._snap_cache = (now_s, eff_min_vol, res)
+        return res
+
+    def get_majors_session_snapshot(self, min_vol_usdt: float = 30_000_000.0) -> Dict[str, Any]:
+        """Dedicated High-Liquidity Institutional Majors tab snapshot (ENA, SOL, SUI, XRP, ETH, etc.) — zero micro-cap noise."""
+        now_s = time.time()
+        eff_min_vol = max(10_000_000.0, float(min_vol_usdt))
+        if self._majors_snap_cache[2] and self._majors_snap_cache[1] == eff_min_vol and (now_s - self._majors_snap_cache[0]) < 2.5:
+            return self._majors_snap_cache[2]
+        now_ms = int(now_s * 1000)
+
+        long_rows: List[Dict[str, Any]] = []
+        short_rows: List[Dict[str, Any]] = []
+        tracked_majors = 0
+
+        for sym, st in list(self.radar.market_state.items()):
+            qvol = float(st.get("quote_volume_24h", 0.0) or 0.0)
+            px = float(st.get("last_price", 0.0) or 0.0)
+            if px <= 0 or qvol < eff_min_vol:
+                continue
+            tracked_majors += 1
+            cached = self.micro_cache.get(sym)
+            micro = cached[1] if (cached and (now_s - cached[0]) < 120.0) else None
+            verdict = evaluate_liquid_major_mover(st, micro=micro, min_vol_usdt=eff_min_vol)
+            if sym in self.learner.quarantined_symbols:
+                verdict = {**verdict, "score": max(0, int(verdict["score"]) - 4)}
+            if verdict["direction"] == "NEUTRAL" or verdict["score"] < 62:
+                continue
+
+            meta = self.client.symbols_meta.get(sym, {})
+            prec = int(meta.get("pricePrecision", 4))
+            hi24 = float(st.get("high_24h", 0.0) or 0.0)
+            lo24 = float(st.get("low_24h", 0.0) or 0.0)
+            pos24 = round(((px - lo24) / (hi24 - lo24) * 100.0), 1) if (hi24 > lo24 > 0) else 50.0
+            atr = float(micro["atr_5m"]) if micro and micro.get("atr_5m") else max(px * 0.005, (hi24 - lo24) * 0.05 if hi24 > lo24 else px * 0.005)
+            is_long = verdict["direction"] == "LONG"
+            risk = max(1.12 * atr, px * 0.0045)
+            if is_long:
+                entry = round(px - 0.12 * atr, prec)
+                sl = round(entry - risk, prec)
+                tp1 = round(entry + 1.45 * risk, prec)
+                tp2 = round(entry + 2.35 * risk, prec)
+            else:
+                entry = round(px + 0.12 * atr, prec)
+                sl = round(entry + risk, prec)
+                tp1 = round(max(px * 0.05, entry - 1.45 * risk), prec)
+                tp2 = round(max(px * 0.05, entry - 2.35 * risk), prec)
+
+            mc = micro or {}
+            disp_5m = float(mc.get("k_chg_5m_impulse", st.get("change_5m_pct", 0.0)) or 0.0)
+            if abs(float(st.get("change_5m_pct", 0.0) or 0.0)) > abs(disp_5m):
+                disp_5m = float(st.get("change_5m_pct", 0.0) or 0.0)
+            disp_15m = float(mc.get("k_chg_15m", st.get("change_15m_pct", 0.0)) or 0.0)
+            disp_tb = float(mc.get("impulse_taker_buy_pct", mc.get("taker_buy_pct", 50.0)) if is_long else mc.get("taker_buy_pct", 50.0))
+
+            dv_cached = (self.client._deriv_cache.get(sym) or (0.0, {}))[1] if hasattr(self.client, "_deriv_cache") else {}
+            oi_usdt_row = round(float(dv_cached.get("open_interest_usdt", st.get("open_interest_usdt", 0.0)) or 0.0), 0)
+
+            row = {
+                "symbol": sym,
+                "direction": verdict["direction"],
+                "stage": verdict["stage"],
+                "setup_type": verdict["setup_type"],
+                "badge": verdict["badge"],
+                "score": verdict["score"],
+                "reason": verdict["reason"],
+                "playbook": verdict["playbook"],
+                "last_price": px,
+                "price_precision": prec,
+                "entry_price": entry,
+                "stop_loss": sl,
+                "tp1": tp1,
+                "tp2": tp2,
+                "rr_ratio": 2.35,
+                "change_5m_pct": round(disp_5m, 2),
+                "change_15m_pct": round(disp_15m, 2),
+                "change_24h_pct": round(float(st.get("change_24h_pct", 0.0) or 0.0), 2),
+                "pos_24h_pct": max(0.0, min(100.0, pos24)),
+                "quote_volume_24h": round(qvol, 0),
+                "open_interest_usdt": oi_usdt_row,
+                "vol_surge_mult": round(max(float(st.get("vol_pace_5m_mult", 1.0) or 1.0), float(mc.get("rvol_5m", 1.0))), 2),
+                "taker_buy_pct": round(disp_tb, 1),
+                "funding_rate_pct": round(float(st.get("funding_rate_pct", 0.0) or 0.0), 4),
+                "oi_delta_1h_pct": round(float(st.get("oi_delta_1h_pct", 0.0) or 0.0), 2),
+            }
+            if is_long:
+                long_rows.append(row)
+            else:
+                short_rows.append(row)
+
+        stage_pri = {"IGNITING_NOW": 4, "TREND_GRIND": 3, "REVERSAL_IGNITION": 2, "GETTING_READY": 1}
+        sort_fn = lambda r: (stage_pri.get(r["stage"], 0), r["score"], r["quote_volume_24h"])
+        long_rows.sort(key=sort_fn, reverse=True)
+        short_rows.sort(key=sort_fn, reverse=True)
+        all_combined = sorted(long_rows + short_rows, key=lambda r: (r["score"], r["quote_volume_24h"]), reverse=True)
+
+        res = {
+            "timestamp_ms": now_ms,
+            "last_deep_scan_ms": self.last_deep_scan_ms,
+            "min_volume_usdt": eff_min_vol,
+            "summary": {
+                "tracked_majors": tracked_majors,
+                "total_movers": len(all_combined),
+                "going_long_count": len(long_rows),
+                "going_short_count": len(short_rows),
+                "igniting_now_count": sum(1 for r in all_combined if r["stage"] == "IGNITING_NOW"),
+                "grind_count": sum(1 for r in all_combined if r["stage"] == "TREND_GRIND"),
+                "reversal_count": sum(1 for r in all_combined if r["stage"] == "REVERSAL_IGNITION"),
+            },
+            "going_long": long_rows[:36],
+            "going_short": short_rows[:36],
+            "rows": all_combined[:72],
+        }
+        self._majors_snap_cache = (now_s, eff_min_vol, res)
         return res

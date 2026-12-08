@@ -75,6 +75,9 @@
       window.PerpPulseMoversTab.init({
         onOpenSetup: (sig) => this.openPredictedSetup(sig),
       });
+      window.PerpPulseMajorsTab?.init({
+        onOpenSetup: (sig) => this.openPredictedSetup(sig),
+      });
       window.PerpPulseSqueezesTab.init({
         onOpenSymbol: async (sym, mode) => {
           await this.switchWorkspaceTab(mode === 'scalp' ? 'tf5m' : 'tf15m');
@@ -128,6 +131,7 @@
       }
       this._loadInitialPredictions();
       window.PerpPulseMoversTab.fetchLatest();
+      window.PerpPulseMajorsTab?.fetchLatest();
       window.PerpPulseSqueezesTab.fetchLatest();
       this._loadInitialAutoBot();
       this._connectWebSocket();
@@ -141,6 +145,7 @@
       document.getElementById('nav-tab-3m')?.addEventListener('click', () => this.switchWorkspaceTab('tf3m'));
       document.getElementById('nav-tab-predictions')?.addEventListener('click', () => this.switchWorkspaceTab('predictions'));
       document.getElementById('nav-tab-movers')?.addEventListener('click', () => this.switchWorkspaceTab('movers'));
+      document.getElementById('nav-tab-majors')?.addEventListener('click', () => this.switchWorkspaceTab('majors'));
       document.getElementById('nav-tab-squeezes')?.addEventListener('click', () => this.switchWorkspaceTab('squeezes'));
       document.getElementById('nav-tab-autobot')?.addEventListener('click', () => this.switchWorkspaceTab('autobot'));
 
@@ -359,7 +364,7 @@
         '3m': 'tf3m',
       };
       const normalized = aliasMap[tab] || tab;
-      const validTabs = ['tf1h', 'tf15m', 'tf5m', 'tf3m', 'predictions', 'movers', 'squeezes', 'autobot'];
+      const validTabs = ['tf1h', 'tf15m', 'tf5m', 'tf3m', 'predictions', 'majors', 'movers', 'squeezes', 'autobot'];
       const target = validTabs.includes(normalized) ? normalized : 'tf15m';
       const prevBackendTab = this._backendTabFor(this.activeTab);
       this.activeTab = target;
@@ -371,6 +376,7 @@
       document.getElementById('nav-tab-3m')?.classList.toggle('active', target === 'tf3m');
       document.getElementById('nav-tab-predictions')?.classList.toggle('active', target === 'predictions');
       document.getElementById('nav-tab-movers')?.classList.toggle('active', target === 'movers');
+      document.getElementById('nav-tab-majors')?.classList.toggle('active', target === 'majors');
       document.getElementById('nav-tab-squeezes')?.classList.toggle('active', target === 'squeezes');
       document.getElementById('nav-tab-autobot')?.classList.toggle('active', target === 'autobot');
 
@@ -378,6 +384,7 @@
       document.getElementById('tab-scalp-view')?.classList.toggle('hidden', backendTab !== 'scalp');
       document.getElementById('tab-predictions-view')?.classList.toggle('hidden', target !== 'predictions');
       document.getElementById('tab-movers-view')?.classList.toggle('hidden', target !== 'movers');
+      document.getElementById('tab-majors-view')?.classList.toggle('hidden', target !== 'majors');
       document.getElementById('tab-squeezes-view')?.classList.toggle('hidden', target !== 'squeezes');
       document.getElementById('tab-autobot-view')?.classList.toggle('hidden', target !== 'autobot');
 
@@ -401,6 +408,10 @@
         window.PerpPulseScalpTab.onTabHide();
         if (window.PerpPulseMoversTab.payload) window.PerpPulseMoversTab.update(window.PerpPulseMoversTab.payload);
         await window.PerpPulseMoversTab.fetchLatest();
+      } else if (target === 'majors') {
+        window.PerpPulseScalpTab.onTabHide();
+        if (window.PerpPulseMajorsTab?.payload) window.PerpPulseMajorsTab.update(window.PerpPulseMajorsTab.payload);
+        await window.PerpPulseMajorsTab?.fetchLatest();
       } else if (target === 'squeezes') {
         window.PerpPulseScalpTab.onTabHide();
         if (window.PerpPulseSqueezesTab.payload) window.PerpPulseSqueezesTab.update(window.PerpPulseSqueezesTab.payload);
@@ -1310,6 +1321,8 @@
             window.PerpPulsePredictionsTab.update(msg.data);
           } else if (msg.type === 'movers_update') {
             window.PerpPulseMoversTab.update(msg.data);
+          } else if (msg.type === 'majors_update') {
+            window.PerpPulseMajorsTab?.update(msg.data);
           } else if (msg.type === 'squeezes_update') {
             window.PerpPulseSqueezesTab.update(msg.data);
           } else if (msg.type === 'autobot_update') {
