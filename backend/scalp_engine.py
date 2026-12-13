@@ -444,23 +444,29 @@ def generate_scalp_verdict(
         prec = max(0, -exp) if isinstance(exp, int) else 6
         return round(round(v / tick_size) * tick_size, prec)
 
-    long_pts = 25
-    short_pts = 25
+    stop_atr = max(atr5, 1.15 * atr3, tick_size)
+    e9 = float(s3.get("ema9") or price)
+    e21 = float(s3.get("ema21") or price)
+
+    long_pts = 24
+    short_pts = 24
+    long_micro = 0
+    short_micro = 0
     notes: List[str] = []
 
-    # HTF 15m / 1H Guardrails
+    # HTF 15m / 1H Guardrails (Core Trend Budget)
     if guardrails["bias_15m"] == "BULLISH":
-        long_pts += 14
+        long_pts += 12
     elif guardrails["bias_15m"] == "BEARISH":
-        short_pts += 14
+        short_pts += 12
     if guardrails["bias_1h"] == "BULLISH":
-        long_pts += 10
+        long_pts += 8
     elif guardrails["bias_1h"] == "BEARISH":
-        short_pts += 10
+        short_pts += 8
 
     # 3m / 5m EMA(9/21) + Session VWAP alignment (avoid double-counting & allow healthy 5m pullbacks on 3m)
     is_single_tf = (tf_3m is tf_5m) or (tf_3m.get("timeframe") == tf_5m.get("timeframe"))
-    ema_stack_pts = 9 if is_single_tf else 11
+    ema_stack_pts = 8 if is_single_tf else 10
     if s3.get("ema_alignment") == "BULL" and s5.get("ema_alignment") == "BULL":
         long_pts += ema_stack_pts
         notes.append("5m EMA(9 > 21) bullish stack" if is_single_tf else "3m & 5m EMA(9 > 21) bullish momentum stack")
@@ -468,88 +474,89 @@ def generate_scalp_verdict(
         short_pts += ema_stack_pts
         notes.append("5m EMA(9 < 21) bearish stack" if is_single_tf else "3m & 5m EMA(9 < 21) bearish momentum stack")
     elif not is_single_tf and s5.get("ema_alignment") == "BULL":
-        long_pts += 6
+        long_pts += 5
         notes.append("5m EMA(9 > 21) bullish stack (3m pullback retest)")
     elif not is_single_tf and s5.get("ema_alignment") == "BEAR":
-        short_pts += 6
+        short_pts += 5
         notes.append("5m EMA(9 < 21) bearish stack (3m bounce retest)")
 
     vwap3 = s3.get("vwap")
     if vwap3:
         if price >= vwap3:
-            long_pts += 8
+            long_pts += 6
         else:
-            short_pts += 8
+            short_pts += 6
 
-    # CVD + OBI Microstructure
+    # CVD + OBI Microstructure (clamped inside disciplined [-18, +26] micro-overlay budget to prevent 97-98 saturation)
     if cvd_meta.get("divergence") == "BULL_ABSORPTION":
-        long_pts += 12
+        long_micro += 10
         notes.append("CVD Bullish Absorption (bids absorbing market sells)")
     elif cvd_meta.get("divergence") == "BEAR_EXHAUSTION":
-        short_pts += 12
+        short_micro += 10
         notes.append("CVD Bearish Exhaustion (buyers stalling at highs)")
     elif float(cvd_meta.get("delta_last_bar", 0.0)) > 0:
-        long_pts += 5
+        long_micro += 4
     elif float(cvd_meta.get("delta_last_bar", 0.0)) < 0:
-        short_pts += 5
+        short_micro += 4
 
     obi = float(ob_metrics.get("obi", 0.0) or 0.0)
     # v3.4: Do NOT reward extreme same-side Top-10 OBI (>=0.20 lost -12.23R due to spoof liquidity); only penalize opposing walls!
     if obi <= -0.20:
-        long_pts -= 8
+        long_micro -= 8
         notes.append(f"Top-10 Book Ask-Heavy Headwind ({100 - float(ob_metrics.get('bid_share_pct', 50)):.0f}% Asks)")
     elif obi >= 0.20:
-        short_pts -= 8
+        short_micro -= 8
         notes.append(f"Top-10 Book Bid-Heavy Headwind ({ob_metrics.get('bid_share_pct', 50):.0f}% Bids)")
 
     sweeps3 = st3.get("sweeps", [])
     if sweeps3:
         ls = sweeps3[-1]
         if ls["direction"] == "LONG":
-            long_pts += 10
+            long_micro += 9
             notes.append(f"3m {ls['label']}")
         else:
-            short_pts += 10
+            short_micro += 9
             notes.append(f"3m {ls['label']}")
 
-    obs3 = st3.get("order_blocks", [])
+    obs3 = [b for b in st3.get("order_blocks", []) if b.get("status") != "EXHAUSTED"]
     for b in obs3[:2]:
         if b.get("direction") == "BULL" and b["bottom"] <= price <= b["top"] + 0.50 * atr3:
-            long_pts += 7
+            long_micro += 6
             notes.append(f"3m {b['label']} hold")
             break
         if b.get("direction") == "BEAR" and b["bottom"] - 0.50 * atr3 <= price <= b["top"]:
-            short_pts += 7
+            short_micro += 6
             notes.append(f"3m {b['label']} rejection")
             break
 
     vp3 = st3.get("volume_profile") or {}
     if vp3.get("price_position") in ("ABOVE_VAH", "UPPER_VA"):
-        long_pts += 4
+        long_micro += 3
     elif vp3.get("price_position") in ("BELOW_VAL", "LOWER_VA"):
-        short_pts += 4
+        short_micro += 3
 
     # v3.5 Micro Whale Top & Bottom Reversal Engine (5m preferred if fresh, else 3m)
     wr3 = st3.get("whale_reversals") or {}
     wr5 = st5.get("whale_reversals") or {}
     base_sc_wr = wr5 if (wr5.get("signal") in ("TOP_REVERSAL", "BOTTOM_REVERSAL") and int(wr5.get("bars_ago", 99)) <= 5) else wr3
+    vwap_z_sc = float(s5.get("vwap_zscore", s3.get("vwap_zscore", 0.0)) or 0.0)
     sc_whale_rev = enrich_whale_reversal_with_intel(
         base_sc_wr,
         price=price,
         atr=max(atr5, atr3),
         funding_rate_pct=funding_rate_pct,
         ob_walls=ob_metrics,
-        vwap_z=float(s5.get("vwap_zscore", s3.get("vwap_zscore", 0.0)) or 0.0),
+        vwap_z=vwap_z_sc,
     )
     sc_wr_sig = sc_whale_rev.get("signal", "NONE")
     sc_wr_score = int(sc_whale_rev.get("score", 0) or 0)
-    if sc_wr_sig == "TOP_REVERSAL" and sc_wr_score >= 62:
-        short_pts += 13 if sc_wr_score >= 76 else 9
-        long_pts -= 8
+    if sc_wr_sig == "TOP_REVERSAL" and sc_wr_score >= 68:
+        short_micro += 8 if sc_wr_score >= 80 else 6
+        long_micro -= 8
         notes.insert(0, f"🐋 {sc_whale_rev.get('badge', 'WHALE TOP REVERSAL')} ({sc_wr_score})")
-    elif sc_wr_sig == "BOTTOM_REVERSAL" and sc_wr_score >= 62:
-        long_pts += 13 if sc_wr_score >= 76 else 9
-        short_pts -= 8
+    elif sc_wr_sig == "BOTTOM_REVERSAL" and sc_wr_score >= 68:
+        long_micro += 8 if sc_wr_score >= 80 else 6
+        short_micro -= 8
         notes.insert(0, f"🐋 {sc_whale_rev.get('badge', 'WHALE BOTTOM REVERSAL')} ({sc_wr_score})")
 
     # Micro Whale Short / Long Liquidity Pools (strictly closed-bar causal 3m + 5m EQH/EQL + Liquidation Pockets)
@@ -566,23 +573,35 @@ def generate_scalp_verdict(
 
     sc_draw_pts = int(liq_3m.get("draw_bias_pts", 0))
     if sc_draw_pts > 0:
-        long_pts += min(8, sc_draw_pts)
+        long_micro += min(6, sc_draw_pts)
         if not is_single_tf and liq_5m.get("liquidity_draw") == "SHORT_LIQ_MAGNET_UP":
-            long_pts += 3
+            long_micro += 2
         notes.append(liq_3m["draw_summary"])
     elif sc_draw_pts < 0:
-        short_pts += min(8, abs(sc_draw_pts))
+        short_micro += min(6, abs(sc_draw_pts))
         if not is_single_tf and liq_5m.get("liquidity_draw") == "LONG_LIQ_MAGNET_DOWN":
-            short_pts += 3
+            short_micro += 2
         notes.append(liq_3m["draw_summary"])
+
+    long_pts += max(-18, min(26, long_micro))
+    short_pts += max(-18, min(26, short_micro))
+
+    # v4.2 5m Anti-Climax / Overextension Guard: penalize chasing stretched RSI / EMA21 / VWAP sigma extremes
+    rsi_sc = float(s5.get("rsi14", s3.get("rsi14", 50.0)) or 50.0)
+    if (rsi_sc >= 68.5 or (price - e21) > 1.45 * stop_atr or vwap_z_sc >= 1.90) and sc_wr_sig != "BOTTOM_REVERSAL":
+        long_pts -= 12
+        notes.append(f"5m Climax Extension Guard (RSI {rsi_sc:.0f} • Z {vwap_z_sc:+.1f}σ)")
+    if (rsi_sc <= 31.5 or (e21 - price) > 1.45 * stop_atr or vwap_z_sc <= -1.90) and sc_wr_sig != "TOP_REVERSAL":
+        short_pts -= 12
+        notes.append(f"5m Climax Oversold Guard (RSI {rsi_sc:.0f} • Z {vwap_z_sc:+.1f}σ)")
 
     if ob_metrics.get("spread_warning"):
         long_pts -= 20
         short_pts -= 20
         notes.append(f"SPREAD GUARD ACTIVE ({ob_metrics['spread_pct']:.3f}% > 0.04%)")
 
-    long_pts = int(max(5, min(98, long_pts)))
-    short_pts = int(max(5, min(98, short_pts)))
+    long_pts = int(max(5, min(90, long_pts)))
+    short_pts = int(max(5, min(90, short_pts)))
 
     short_pools = liq_3m.get("short_liq_pools", []) or liq_5m.get("short_liq_pools", [])
     long_pools = liq_3m.get("long_liq_pools", []) or liq_5m.get("long_liq_pools", [])
@@ -590,19 +609,49 @@ def generate_scalp_verdict(
     near_l_liq = liq_3m.get("nearest_long_liq") or liq_5m.get("nearest_long_liq")
 
     # Build Scalp Play A (Long) & Scalp Play B (Short) with Decoupled Stop-Hunt Guard & Realistic Magnet Targets
-    # v3.1: Anchor stops to max(atr5, 1.15*atr3) so 5m scalps never get wicked out by tight 3m-ATR noise stops
-    stop_atr = max(atr5, 1.15 * atr3, tick_size)
-    e9 = float(s3.get("ema9") or price)
-    e21 = float(s3.get("ema21") or price)
-    # v3.4: Anchor pullback to structural EMA pocket (never min(price, ...) into an active counter-move breakdown!)
+    # v4.2: Never place a blind `price - 0.12*ATR` instant fill into an active drop below EMA pocket unless backed by real OB/FVG/HTF floor!
     ema_pocket_a = (e9 * 0.6 + e21 * 0.4) - 0.08 * stop_atr
-    has_bull_swp = bool(sweeps3 and sweeps3[-1]["direction"] == "LONG")
-    a_knife_falling = (price < e21 - 0.22 * stop_atr) and not has_bull_swp
-    pullback_long = ema_pocket_a if price >= ema_pocket_a else (price - 0.12 * stop_atr)
+    has_bull_swp = bool(
+        (sweeps3 and sweeps3[-1]["direction"] == "LONG")
+        or (sc_wr_sig == "BOTTOM_REVERSAL" and sc_wr_score >= 68)
+    )
+    fvgs3 = [f for f in st3.get("fvgs", []) if not f.get("mitigated")]
+    bull_struct_anchors = [
+        float(b.get("mid", (b["bottom"] + b["top"]) * 0.5))
+        for b in obs3
+        if b.get("direction") == "BULL" and (b["bottom"] - 0.15 * stop_atr) <= price <= (b["top"] + 0.40 * stop_atr)
+    ] + [
+        float(f.get("mid", (f["bottom"] + f["top"]) * 0.5))
+        for f in fvgs3
+        if f.get("direction") == "BULL" and (f["bottom"] - 0.10 * stop_atr) <= price <= (f["top"] + 0.30 * stop_atr)
+    ]
+    near_htf_flr = guardrails.get("nearest_floor")
+    if near_htf_flr and 0 < float(near_htf_flr.get("top", 0.0)) <= price + 0.20 * stop_atr and (price - float(near_htf_flr.get("top", 0.0))) <= 0.85 * stop_atr:
+        bull_struct_anchors.append(float(near_htf_flr["top"]))
+
+    if price >= ema_pocket_a:
+        pullback_long = ema_pocket_a
+        a_knife_falling = False
+    elif bull_struct_anchors:
+        best_bull_anchor = min(bull_struct_anchors, key=lambda lv: abs(price - lv))
+        pullback_long = min(price - 0.18 * stop_atr, best_bull_anchor)
+        a_knife_falling = (price < e21 - 0.55 * stop_atr) and not has_bull_swp
+    elif has_bull_swp:
+        pullback_long = price - 0.20 * stop_atr
+        a_knife_falling = False
+    else:
+        pullback_long = min(e21 - 0.22 * stop_atr, price - 0.25 * stop_atr)
+        a_knife_falling = True
     base_unit_a = max(1.05 * stop_atr, tick_size)
     sl_long = pullback_long - 1.08 * stop_atr
     a_sl_protected = False
     a_sl_guard = "Micro 1.08x ATR Invalidation"
+    if sc_wr_sig == "BOTTOM_REVERSAL" and sc_wr_score >= 62 and sc_whale_rev.get("invalidation_px"):
+        sc_inv_a = float(sc_whale_rev["invalidation_px"])
+        if 0 < sc_inv_a < pullback_long and (pullback_long - sc_inv_a) <= 2.20 * stop_atr:
+            sl_long = min(sl_long, sc_inv_a)
+            a_sl_protected = True
+            a_sl_guard = f"Protected below {sc_whale_rev.get('badge', 'Whale Spring')} Wick ({_rt(sc_inv_a)})"
     for lp in long_pools:
         lp_low = float(lp["band_low"])
         if lp_low > pullback_long:
@@ -723,13 +772,46 @@ def generate_scalp_verdict(
     }
 
     ema_pocket_b = (e9 * 0.6 + e21 * 0.4) + 0.08 * stop_atr
-    has_bear_swp = bool(sweeps3 and sweeps3[-1]["direction"] == "SHORT")
-    b_knife_ripping = (price > e21 + 0.22 * stop_atr) and not has_bear_swp
-    pullback_short = ema_pocket_b if price <= ema_pocket_b else (price + 0.12 * stop_atr)
+    has_bear_swp = bool(
+        (sweeps3 and sweeps3[-1]["direction"] == "SHORT")
+        or (sc_wr_sig == "TOP_REVERSAL" and sc_wr_score >= 68)
+    )
+    bear_struct_anchors = [
+        float(b.get("mid", (b["bottom"] + b["top"]) * 0.5))
+        for b in obs3
+        if b.get("direction") == "BEAR" and (b["bottom"] - 0.40 * stop_atr) <= price <= (b["top"] + 0.15 * stop_atr)
+    ] + [
+        float(f.get("mid", (f["bottom"] + f["top"]) * 0.5))
+        for f in fvgs3
+        if f.get("direction") == "BEAR" and (f["bottom"] - 0.30 * stop_atr) <= price <= (f["top"] + 0.10 * stop_atr)
+    ]
+    near_htf_ceil = guardrails.get("nearest_ceiling")
+    if near_htf_ceil and float(near_htf_ceil.get("bottom", 0.0)) >= price - 0.20 * stop_atr and (float(near_htf_ceil.get("bottom", 0.0)) - price) <= 0.85 * stop_atr:
+        bear_struct_anchors.append(float(near_htf_ceil["bottom"]))
+
+    if price <= ema_pocket_b:
+        pullback_short = ema_pocket_b
+        b_knife_ripping = False
+    elif bear_struct_anchors:
+        best_bear_anchor = min(bear_struct_anchors, key=lambda lv: abs(price - lv))
+        pullback_short = max(price + 0.18 * stop_atr, best_bear_anchor)
+        b_knife_ripping = (price > e21 + 0.55 * stop_atr) and not has_bear_swp
+    elif has_bear_swp:
+        pullback_short = price + 0.20 * stop_atr
+        b_knife_ripping = False
+    else:
+        pullback_short = max(e21 + 0.22 * stop_atr, price + 0.25 * stop_atr)
+        b_knife_ripping = True
     base_unit_b = max(1.05 * stop_atr, tick_size)
     sl_short = pullback_short + 1.08 * stop_atr
     b_sl_protected = False
     b_sl_guard = "Micro 1.08x ATR Invalidation"
+    if sc_wr_sig == "TOP_REVERSAL" and sc_wr_score >= 62 and sc_whale_rev.get("invalidation_px"):
+        sc_inv_b = float(sc_whale_rev["invalidation_px"])
+        if sc_inv_b > pullback_short and (sc_inv_b - pullback_short) <= 2.20 * stop_atr:
+            sl_short = max(sl_short, sc_inv_b)
+            b_sl_protected = True
+            b_sl_guard = f"Protected above {sc_whale_rev.get('badge', 'Whale UTAD')} Wick ({_rt(sc_inv_b)})"
     for sp in short_pools:
         sp_high = float(sp["band_high"])
         if sp_high < pullback_short:
@@ -849,7 +931,7 @@ def generate_scalp_verdict(
     # Walk-Forward Bayesian Calibration on 3m/5m Scalp Plays
     from backend.signal_predictor import calibrate_setup_prediction, walk_forward_backtest
 
-    wf_src = c5_raw if len(c5_raw) >= 55 else c3_raw
+    wf_src = c5_closed if len(c5_closed) >= 55 else c3_closed
     wf_a = walk_forward_backtest(wf_src, side="LONG", horizon_bars=16)
     wf_b = walk_forward_backtest(wf_src, side="SHORT", horizon_bars=16)
     rvol3 = float(s3.get("rvol", 1.0) or 1.0)

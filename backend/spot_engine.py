@@ -810,58 +810,60 @@ class BinanceSpotEngine:
         bnb_discount: bool = True,
     ) -> Dict[str, Any]:
         sym = symbol.upper()
-        pos = self.holdings.get(sym)
-        if not pos or float(pos.get("qty", 0.0)) <= 0:
-            raise ValueError(f"No active Spot holding for {sym}.")
+        async with self._portfolio_lock:
+            pos = self.holdings.get(sym)
+            if not pos or float(pos.get("qty", 0.0)) <= 0:
+                raise ValueError(f"No active Spot holding for {sym}.")
 
-        pct = max(10.0, min(100.0, float(sell_pct)))
-        ob = await self.get_spot_orderbook(sym, limit=5)
-        tickers = await self.get_all_spot_tickers_cached()
-        exit_px = float(ob["best_bid"] or (tickers.get(sym) or {}).get("lastPrice") or pos["avg_entry"])
+            pct = max(10.0, min(100.0, float(sell_pct)))
+            ob = await self.get_spot_orderbook(sym, limit=5)
+            tickers = await self.get_all_spot_tickers_cached()
+            exit_px = float(ob["best_bid"] or (tickers.get(sym) or {}).get("lastPrice") or pos["avg_entry"])
 
-        total_qty = float(pos["qty"])
-        sell_qty = total_qty * (pct / 100.0)
-        rem_qty = total_qty - sell_qty
-        # Liquidate residual dust (<$1) into proceeds instead of destroying portfolio equity!
-        if pct >= 99.9 or rem_qty * exit_px < 1.0:
-            sell_qty = total_qty
-            rem_qty = 0.0
-            pct = 100.0
+            total_qty = float(pos["qty"])
+            sell_qty = total_qty * (pct / 100.0)
+            rem_qty = total_qty - sell_qty
+            # Liquidate residual dust (<$1) into proceeds instead of destroying portfolio equity!
+            if pct >= 99.9 or rem_qty * exit_px < 1.0:
+                sell_qty = total_qty
+                rem_qty = 0.0
+                pct = 100.0
 
-        gross_usdt = sell_qty * exit_px
-        fee_pct = SPOT_BNB_FEE_PCT if bnb_discount else SPOT_STANDARD_FEE_PCT
-        fee_usd = gross_usdt * (fee_pct / 100.0)
-        net_proceeds = gross_usdt - fee_usd
+            gross_usdt = sell_qty * exit_px
+            fee_pct = SPOT_BNB_FEE_PCT if bnb_discount else SPOT_STANDARD_FEE_PCT
+            fee_usd = gross_usdt * (fee_pct / 100.0)
+            net_proceeds = gross_usdt - fee_usd
 
-        cost_basis = sell_qty * float(pos["avg_entry"])
-        realized_pnl = net_proceeds - cost_basis
-        self.cash_usdt += net_proceeds
+            cost_basis = sell_qty * float(pos["avg_entry"])
+            realized_pnl = net_proceeds - cost_basis
+            self.cash_usdt += net_proceeds
 
-        if rem_qty <= 0.0:
-            self.holdings.pop(sym, None)
-        else:
-            pos["qty"] = rem_qty
+            if rem_qty <= 0.0:
+                self.holdings.pop(sym, None)
+            else:
+                pos["qty"] = rem_qty
 
-        self.closed_trades.insert(
-            0,
-            {
-                "symbol": sym,
-                "sold_pct": round(pct, 0),
-                "avg_entry": round(float(pos["avg_entry"]), 6),
-                "exit_price": round(exit_px, 6),
-                "proceeds_usdt": round(net_proceeds, 2),
-                "realized_pnl_usd": round(realized_pnl, 2),
-                "closed_ms": int(time.time() * 1000),
-            },
-        )
-        self._save_portfolio()
-        return self._build_portfolio_payload(tickers)
+            self.closed_trades.insert(
+                0,
+                {
+                    "symbol": sym,
+                    "sold_pct": round(pct, 0),
+                    "avg_entry": round(float(pos["avg_entry"]), 6),
+                    "exit_price": round(exit_px, 6),
+                    "proceeds_usdt": round(net_proceeds, 2),
+                    "realized_pnl_usd": round(realized_pnl, 2),
+                    "closed_ms": int(time.time() * 1000),
+                },
+            )
+            self._save_portfolio()
+            return self._build_portfolio_payload(tickers)
 
     async def reset_spot_paper(self, starting_cash: float = 1000.0) -> Dict[str, Any]:
-        self.starting_cash_usdt = max(50.0, float(starting_cash))
-        self.cash_usdt = self.starting_cash_usdt
-        self.holdings.clear()
-        self.closed_trades.clear()
-        self._save_portfolio()
-        tickers = await self.get_all_spot_tickers_cached()
-        return self._build_portfolio_payload(tickers)
+        async with self._portfolio_lock:
+            self.starting_cash_usdt = max(50.0, float(starting_cash))
+            self.cash_usdt = self.starting_cash_usdt
+            self.holdings.clear()
+            self.closed_trades.clear()
+            self._save_portfolio()
+            tickers = await self.get_all_spot_tickers_cached()
+            return self._build_portfolio_payload(tickers)

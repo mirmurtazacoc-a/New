@@ -491,7 +491,10 @@
       const eStr = Number(s.entry_price).toFixed(p);
       const lad = s.entry_ladder || null;
       const e1Str = lad && lad.e1_price ? Number(lad.e1_price).toFixed(p) : null;
-      const showLadder = e1Str && e1Str !== eStr;
+      const e2DeepStr = lad && lad.e2_price ? Number(lad.e2_price).toFixed(p) : null;
+      const hasDeepE2 = Boolean(e2DeepStr && e2DeepStr !== eStr);
+      const hasLegacyE1 = Boolean(!hasDeepE2 && e1Str && e1Str !== eStr);
+      const showLadder = hasDeepE2 || hasLegacyE1;
       const slStr = Number(s.active_stop_loss || s.stop_loss).toFixed(p);
       const tp1Str = Number(s.tp1).toFixed(p);
       const tp2Str = Number(s.tp2).toFixed(p);
@@ -507,7 +510,11 @@
       const tpTicketPart = hasRunner
         ? `TP1 (50%): ${tp1Str} | TP2 (25%): ${tp2Str} | TP3 Runner (25%): ${tp3Str}`
         : `TP1 (50%): ${tp1Str} | TP2: ${tp2Str}`;
-      const fullCopyTicket = `${s.symbol} ${s.side} (${s.timeframe}) | Qty: ${sz.total_qty || 0} ${baseCoin} (40% E1: ${sz.e1_qty || 0} @ ${e1Str || eStr}, 60% E2: ${sz.e2_qty || 0} @ ${eStr}) | Mark SL: ${slStr} | ${tpTicketPart} | Risk $${sz.risk_usd || 10} (${sz.leverage || s.max_leverage}x Iso)`;
+      const ladderTicketPart = hasDeepE2
+        ? `60% E1: ${sz.e1_qty || 0} @ ${eStr}, 40% E2 Deep: ${sz.e2_qty || 0} @ ${e2DeepStr}`
+        : `40% E1: ${sz.e1_qty || 0} @ ${e1Str || eStr}, 60% E2: ${sz.e2_qty || 0} @ ${eStr}`;
+      const rawCopyTicket = `${s.symbol} ${s.side} (${s.timeframe}) | Qty: ${sz.total_qty || 0} ${baseCoin} (${ladderTicketPart}) | Mark SL: ${slStr} | ${tpTicketPart} | Risk $${sz.risk_usd || 10} (${sz.leverage || s.max_leverage}x Iso)`;
+      const fullCopyTicket = rawCopyTicket.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
       const sizingHtml =
         sz.total_qty > 0
           ? `<div class="pred-sizing-strip mono">

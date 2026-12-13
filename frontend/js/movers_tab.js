@@ -15,7 +15,7 @@
       this.payload = null;
       this.filter = 'ALL';
       this.searchQuery = '';
-      this.minVol = 1500000;
+      this.minVol = 0;
       this.onOpenSetup = null;
     }
 
@@ -39,7 +39,7 @@
 
       const volSel = document.getElementById('mov-tab-minvol');
       volSel?.addEventListener('change', async () => {
-        this.minVol = Number(volSel.value || 1500000);
+        this.minVol = Number(volSel.value ?? 0);
         await this.fetchLatest();
       });
 
@@ -89,7 +89,7 @@
       setTxt('mov-kpi-long', sum.going_long_count ?? 0);
       setTxt('mov-kpi-short', sum.going_short_count ?? 0);
       setTxt('mov-kpi-igniting', sum.igniting_now_count ?? 0);
-      setTxt('mov-kpi-coiling', sum.coiling_ready_count ?? 0);
+      setTxt('mov-kpi-coiling', `${sum.pre_pump_count ?? 0} / ${sum.coiling_ready_count ?? 0}`);
 
       this._renderRecentAlerts(data.recent_ignitions || []);
       this.render();
@@ -136,7 +136,8 @@
 
     _matchesFilter(r) {
       if (this.searchQuery && !r.symbol.includes(this.searchQuery)) return false;
-      if (Number(r.quote_volume_24h || 0) > 0 && Number(r.quote_volume_24h || 0) < this.minVol) return false;
+      if (this.minVol > 0 && Number(r.quote_volume_24h || 0) > 0 && Number(r.quote_volume_24h || 0) < this.minVol) return false;
+      if (this.filter === 'PRE_PUMP') return Boolean(r.is_pre_pump);
       if (this.filter === 'IGNITING_NOW') return r.stage === 'IGNITING_NOW';
       if (this.filter === 'GETTING_READY') return r.stage === 'GETTING_READY';
       if (this.filter === 'GOING_LONG') return r.direction === 'LONG';
@@ -196,6 +197,9 @@
       const c5 = Number(r.change_5m_pct || 0);
       const c15 = Number(r.change_15m_pct || 0);
       const tb = Math.max(5, Math.min(95, Number(r.taker_buy_pct || 50)));
+      const oi1h = Number(r.oi_delta_1h_pct || r.oi_delta_15m_pct || 0);
+      const oiDeltaTxt = Math.abs(oi1h) >= 0.1 ? ` (${oi1h >= 0 ? '+' : ''}${oi1h.toFixed(1)}% OI)` : '';
+      const preTag = r.is_pre_pump ? '<span class="tf-badge" style="color:#00f5d4;border-color:rgba(0,245,212,0.5)">🐋 EARLY PRE-PUMP</span>' : '';
       const microTag = Number(r.min_notional || 5) <= 6 ? '<span class="tf-badge" style="color:#0ecb81">$10-SLOT OK</span>' : '';
 
       return `<article class="sqz-board-card ${isLong ? 'long-card' : 'short-card'} ${stgClass}">
@@ -204,6 +208,7 @@
             <span class="sqz-score-badge ${isLong ? 'long' : 'short'}">${r.score}</span>
             <strong class="mono" style="font-size:13.5px">${r.symbol}</strong>
             <span class="side-tag ${isLong ? 'bull' : 'bear'}">${isLong ? '🟢 WILL GO LONG' : '🔴 WILL GO SHORT'}</span>
+            ${preTag}
             ${microTag}
           </div>
           <span class="sqz-stage-tag ${stgClass}">${r.badge}</span>
@@ -223,14 +228,14 @@
             <span class="v bull-txt">${Number(r.tp1).toFixed(p)}</span>
           </div>
           <div class="pp-cell">
-            <span class="k">TP2 (2.35R)</span>
+            <span class="k">TP2 (${Number(r.rr_ratio || 2.35).toFixed(2)}R)</span>
             <span class="v bull-txt">${Number(r.tp2).toFixed(p)}</span>
           </div>
         </div>
 
         <div class="sqz-metrics-grid mono">
           <div><span class="k">1m / 5m / 15m Velocity</span><strong class="v ${c5 >= 0 ? 'bull-txt' : 'bear-txt'}">${c1 >= 0 ? '+' : ''}${c1}% / ${c5 >= 0 ? '+' : ''}${c5}% / ${c15 >= 0 ? '+' : ''}${c15}%</strong></div>
-          <div><span class="k">Vol Surge / 24h Vol / OI</span><strong class="v accent-txt">${Number(r.vol_surge_mult || 1).toFixed(1)}x • ${fmtUsdShort(r.quote_volume_24h)}${r.open_interest_usdt > 0 ? ' • OI ' + fmtUsdShort(r.open_interest_usdt) : ''}</strong></div>
+          <div><span class="k">Vol Surge / 24h Vol / OI</span><strong class="v accent-txt">${Number(r.vol_surge_mult || 1).toFixed(1)}x • ${fmtUsdShort(r.quote_volume_24h)}${r.open_interest_usdt > 0 ? ' • OI ' + fmtUsdShort(r.open_interest_usdt) + oiDeltaTxt : oiDeltaTxt}</strong></div>
           <div><span class="k">Taker Tape Flow</span><strong class="v ${tb >= 52 ? 'bull-txt' : tb <= 48 ? 'bear-txt' : ''}">${tb.toFixed(0)}% Buy / ${(100 - tb).toFixed(0)}% Sell</strong></div>
           <div><span class="k">AI Win Prob • E[R]</span><strong class="v bull-txt">${r.win_prob_pct}% • ${r.expected_r >= 0 ? '+' : ''}${r.expected_r}R</strong></div>
         </div>

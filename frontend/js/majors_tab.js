@@ -157,23 +157,20 @@
       const f = Number(r.funding_rate_pct || 0);
       const pos = Math.max(0, Math.min(100, Number(r.pos_24h_pct || 50)));
 
-      return `<article class="sqz-card ${isLong ? 'long-card' : 'short-card'}">
-        <div class="sqz-card-top">
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+      return `<article class="sqz-board-card ${isLong ? 'long-card' : 'short-card'}">
+        <div class="sqz-card-hdr">
+          <div class="sqz-sym-row" style="flex-wrap:wrap">
             <strong class="mono" style="font-size:13.5px">${r.symbol}</strong>
             <span class="sqz-pill ${isLong ? 'go-long' : 'go-short'}">${r.badge}</span>
           </div>
-          <span class="mono accent-txt" style="font-size:12px;font-weight:700">${r.score}/100</span>
+          <span class="sqz-score-badge accent-txt" style="font-weight:700">${r.score}/100</span>
         </div>
 
-        <div class="sqz-metrics-row mono">
-          <span>Px <strong>${fmtP(r.last_price)}</strong></span>
-          <span class="${c5 >= 0 ? 'bull-txt' : 'bear-txt'}">5m ${c5 >= 0 ? '+' : ''}${c5.toFixed(2)}%</span>
-          <span class="${c15 >= 0 ? 'bull-txt' : 'bear-txt'}">15m ${c15 >= 0 ? '+' : ''}${c15.toFixed(2)}%</span>
-          <span class="${c24 >= 0 ? 'bull-txt' : 'bear-txt'}">24h ${c24 >= 0 ? '+' : ''}${c24.toFixed(1)}%</span>
-          <span>Vol <strong>${fmtUsdShort(r.quote_volume_24h)}</strong></span>
-          <span>Buy <strong>${tb.toFixed(0)}%</strong></span>
-          <span>Fund <strong class="${f < 0 ? 'bull-txt' : f > 0.02 ? 'bear-txt' : ''}">${f >= 0 ? '+' : ''}${f.toFixed(3)}%</strong></span>
+        <div class="sqz-metrics-grid mono">
+          <div class="sqz-m-cell"><span class="k">Price</span><span class="v">${fmtP(r.last_price)}</span></div>
+          <div class="sqz-m-cell"><span class="k">5m / 15m</span><span class="v ${c15 >= 0 ? 'bull-txt' : 'bear-txt'}">${c5 >= 0 ? '+' : ''}${c5.toFixed(2)}% / ${c15 >= 0 ? '+' : ''}${c15.toFixed(2)}%</span></div>
+          <div class="sqz-m-cell"><span class="k">24h / Vol</span><span class="v ${c24 >= 0 ? 'bull-txt' : 'bear-txt'}">${c24 >= 0 ? '+' : ''}${c24.toFixed(1)}% • ${fmtUsdShort(r.quote_volume_24h)}</span></div>
+          <div class="sqz-m-cell"><span class="k">Buy% / Fund</span><span class="v">${tb.toFixed(0)}% • <span class="${f < 0 ? 'bull-txt' : f > 0.02 ? 'bear-txt' : ''}">${f >= 0 ? '+' : ''}${f.toFixed(3)}%</span></span></div>
         </div>
 
         <div class="sqz-range-wrap">

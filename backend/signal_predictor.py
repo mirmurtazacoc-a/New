@@ -65,6 +65,8 @@ def walk_forward_backtest(
     Strictly uses candles[:t+1] for signal detection and candles[t+1:t+1+horizon_bars]
     for outcome evaluation (conservative SL-first rule if both hit on same bar).
     """
+    if candles and not bool(candles[-1].get("is_closed", True)):
+        candles = candles[:-1]
     n = len(candles)
     if n < 50:
         return {
@@ -117,7 +119,7 @@ def walk_forward_backtest(
                 and lows[t] <= fast_ma[t] * 1.003
                 and closes[t] > opens[t]
                 and closes[t] >= fast_ma[t] * 0.997
-                and (np.isnan(rsi_arr[t]) or 34 <= rsi_arr[t] <= 78)
+                and (np.isnan(rsi_arr[t]) or 34 <= rsi_arr[t] <= 68)
             )
             breakout_ok = closes[t] > prior_high_12 and rvol >= 1.65
             triggered = bool(sweep_ok or pullback_ok or breakout_ok)
@@ -129,7 +131,7 @@ def walk_forward_backtest(
                 and highs[t] >= fast_ma[t] * 0.997
                 and closes[t] < opens[t]
                 and closes[t] <= fast_ma[t] * 1.003
-                and (np.isnan(rsi_arr[t]) or 22 <= rsi_arr[t] <= 66)
+                and (np.isnan(rsi_arr[t]) or 32 <= rsi_arr[t] <= 66)
             )
             breakout_ok = closes[t] < prior_low_12 and rvol >= 1.65
             triggered = bool(sweep_ok or pullback_ok or breakout_ok)
@@ -213,8 +215,8 @@ def walk_forward_backtest(
             trade_r = (0.5 * 1.45 + 0.5 * max(0.0, raw_r)) if tp1_hit else max(-1.0, min(1.8, raw_r))
             cooldown_until = min(n, t + horizon_bars + 1)
 
-        # Deduct realistic Binance USD-M round-trip fee drag (0.075% maker/taker blend) in R-multiples
-        fee_r = min(0.45, (entry * 0.00075) / max(risk, 1e-12))
+        # Deduct realistic Binance USD-M round-trip fee drag (0.09% maker/taker blend) in R-multiples
+        fee_r = min(0.45, (entry * 0.0009) / max(risk, 1e-12))
         outcomes_r.append(trade_r - fee_r)
 
     total = len(outcomes_r)
@@ -295,10 +297,10 @@ def calibrate_setup_prediction(
     elif rr_ratio < rr_pen_thr:
         base_logit -= 0.35
 
-    # Entry proximity: reward setups within 1.1 ATR of live price (fillable without stale drift)
-    if entry_distance_atr <= 0.45:
-        base_logit += 0.18
-    elif entry_distance_atr > 2.2:
+    # Entry proximity (v4.2): reward resting limit pullbacks (0.18..1.15 ATR); do NOT inflate <0.18 ATR immediate fills!
+    if 0.18 <= entry_distance_atr <= 1.15:
+        base_logit += 0.16
+    elif entry_distance_atr > 2.1:
         base_logit -= 0.25
 
     # Volatility sweet spot
@@ -331,11 +333,15 @@ def calibrate_setup_prediction(
     # Blend 58% live structural/order-flow model + 42% multi-horizon (intraday + 90D 3-month) walk-forward posterior
     blended_prob = max(0.32, min(0.89, 0.58 * structural_prob + 0.42 * wf_prob))
 
-    # Anti-Bleed Guard: block genuinely negative historical expectancy without starving normal 54-60% WR setups
+    # Anti-Bleed Guard (v4.2): block negative or noisy walk-forward expectancy across both 5m & 15m
     if timeframe == "5m":
-        negative_wf_edge = (wf_n >= 10 and (wf_pf < 0.98 or wf_prob_intra < 0.515)) or (wf_n >= 6 and wf_pf < 0.88)
+        negative_wf_edge = (wf_n >= 8 and (wf_pf < 1.12 or wf_prob_intra < 0.52)) or (wf_n >= 4 and wf_pf < 0.98)
     else:
-        negative_wf_edge = (wf_n >= 6 and wf_pf < 0.94) or (wf_90d_n >= 12 and wf_90d_pf < 0.90 and wf_pf < 1.02)
+        negative_wf_edge = (
+            (wf_n >= 5 and wf_pf < 1.06)
+            or (wf_n >= 3 and wf_pf < 0.95)
+            or (wf_90d_n >= 10 and wf_90d_pf < 0.92 and wf_pf < 1.10)
+        )
     if negative_wf_edge:
         blended_prob = min(blended_prob, 0.58)
 
@@ -811,12 +817,15 @@ class MarketSignalPredictor:
         if not roster_syms:
             roster_syms = list(config.DEFAULT_PINNED_WATCHLIST)
 
-        # Prioritize Next-Long/Next-Short Ignition Movers + Squeeze leaders + Stratified 60-Coin Roster
+        # Prioritize Pre-Pump Whale Accumulation + Next-Long/Short Movers (ALL coins, min_vol=0!) + Squeezes + Roster
+        pre_pump_syms: List[str] = []
         mover_syms: List[str] = []
         if self.mover_engine is not None:
             try:
-                mv_snap = self.mover_engine.get_session_snapshot(min_vol_usdt=1_500_000.0)
-                mover_syms = [r["symbol"] for r in mv_snap.get("rows", [])[:16]]
+                mv_snap = self.mover_engine.get_session_snapshot(min_vol_usdt=0.0)
+                mv_rows = mv_snap.get("rows", [])
+                pre_pump_syms = [r["symbol"] for r in mv_rows if r.get("is_pre_pump")][:12]
+                mover_syms = [r["symbol"] for r in mv_rows[:18]]
             except Exception:
                 mover_syms = []
 
@@ -825,13 +834,34 @@ class MarketSignalPredictor:
                 st["symbol"]
                 for st in self.radar.market_state.values()
                 if st.get("squeeze_intel", {}).get("phase", "NEUTRAL") != "NEUTRAL"
-                and float(st.get("quote_volume_24h", 0.0) or 0.0) >= max(4_000_000.0, self.radar.min_volume_usdt * 0.5)
             ],
             key=lambda sym_k: int(self.radar.market_state[sym_k].get("squeeze_intel", {}).get("score", 0)),
             reverse=True,
         )[:12]
-        merged_syms = list(dict.fromkeys(mover_syms + market_sqz + roster_syms))
-        candidates = merged_syms[:max_symbols]
+
+        # Whole-Market Rotating Discovery Slice: guarantees ZERO coins out of all 530+ USDT Perps are ever ignored!
+        all_universe = sorted(
+            sym_u
+            for sym_u, st_u in self.radar.market_state.items()
+            if float(st_u.get("last_price", 0.0) or 0.0) > 0
+        )
+        priority_core = list(dict.fromkeys(pre_pump_syms + mover_syms + market_sqz + roster_syms))
+        rot_slice: List[str] = []
+        if all_universe:
+            cur_u = int(getattr(self, "_universe_scan_cursor", 0) or 0) % len(all_universe)
+            core_set = set(priority_core)
+            checked_u = 0
+            while checked_u < len(all_universe) and len(rot_slice) < 14:
+                cand_u = all_universe[cur_u]
+                cur_u = (cur_u + 1) % len(all_universe)
+                checked_u += 1
+                if cand_u not in core_set:
+                    rot_slice.append(cand_u)
+            self._universe_scan_cursor = cur_u
+
+        # Reserve 14 slots for rotating universe discovery so every coin on Binance gets evaluated continuously
+        core_budget = max(24, max_symbols - len(rot_slice))
+        candidates = (priority_core[:core_budget] + rot_slice)[:max_symbols]
         btc_1h_klines = await self._get_cached_klines("BTCUSDT", "1h", limit=35, ttl_sec=90.0)
         btc_1h_closes = [float(c["close"]) for c in btc_1h_klines]
         btc_regime = "NEUTRAL"
@@ -849,7 +879,7 @@ class MarketSignalPredictor:
             elif b_arr[-1] < b_m7 <= b_m20 and b_chg3h <= -0.45:
                 btc_regime = "DOWNTREND"
 
-        mover_set = set(mover_syms[:16] + market_sqz[:10])
+        mover_set = set(pre_pump_syms + mover_syms[:18] + market_sqz[:10] + rot_slice[:6])
         for idx_c, sym in enumerate(candidates):
             if self._stop_evt.is_set() or self.client.is_weight_high():
                 break
@@ -914,12 +944,22 @@ class MarketSignalPredictor:
         tick_size = float(meta.get("tickSize", 0.01) or 0.01)
         price_prec = int(meta.get("pricePrecision", 4))
 
-        # Reuse Tier-2 WS 15m buffer if deep enough, otherwise fetch & cache 180 bars of 15m for walk-forward precision
+        # Reuse Tier-2 WS 15m buffer ONLY if deep (>=110 bars), fresh (<=20m old), and gap-free across recent bars!
         k15 = self.radar.kline_15m_buffers.get(symbol, [])
-        if len(k15) < 110:
-            k15 = await self._get_cached_klines(symbol, "15m", limit=180, ttl_sec=65.0)
-            if k15:
-                self.radar.kline_15m_buffers[symbol] = k15
+        now_k15_s = int(time.time())
+        k15_stale_or_gapped = (
+            len(k15) < 110
+            or (now_k15_s - int(k15[-1].get("time", 0) or 0)) > 20 * 60
+            or any(
+                (int(k15[idx]["time"]) - int(k15[idx - 1]["time"])) > 1800
+                for idx in range(max(1, len(k15) - 32), len(k15))
+            )
+        )
+        if k15_stale_or_gapped:
+            fresh_k15 = await self._get_cached_klines(symbol, "15m", limit=180, ttl_sec=65.0)
+            if fresh_k15:
+                k15 = fresh_k15
+                self.radar.kline_15m_buffers[symbol] = list(fresh_k15)
 
         k1h = await self._get_cached_klines(symbol, "1h", limit=110, ttl_sec=120.0)
         k4h, k1d = await self.client.get_macro_klines_cached(symbol)
@@ -1042,7 +1082,9 @@ class MarketSignalPredictor:
         has_15m_edge = abs(int(verdict15.get("long_score", 50)) - int(verdict15.get("short_score", 50))) >= 10
         has_open_5m = self._has_open_signal(symbol, "5m") is not None
         if (priority_5m or has_15m_edge or has_open_5m) and not self.client.is_weight_high():
-            k5m = await self._get_cached_klines(symbol, "5m", limit=180, ttl_sec=45.0)
+            k5m = self.mover_engine.get_5m_klines(symbol, min_bars=55) if self.mover_engine is not None else []
+            if len(k5m) < 55:
+                k5m = await self._get_cached_klines(symbol, "5m", limit=180, ttl_sec=45.0)
             if len(k5m) >= 55:
                 def _compute_5m_eval() -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
                     tf5_loc = analyze_scalp_timeframe(k5m, "5m")
@@ -1226,8 +1268,8 @@ class MarketSignalPredictor:
             self._step_single_signal(existing, live_price, now_chk)
             return
 
-        # Anti-Chop Filter: reject indecisive coins where LONG and SHORT confluence are nearly tied!
-        if abs(long_sc - short_sc) < 12:
+        # Anti-Chop & Two-Sided Conflict Filter (v4.2): require >=16pt spread and counter_score < 50
+        if abs(long_sc - short_sc) < 16 or min(long_sc, short_sc) >= 50:
             return
         play = verdict_pkg["play_a"] if long_sc >= short_sc else verdict_pkg["play_b"]
         if not play.get("valid"):
@@ -1335,9 +1377,20 @@ class MarketSignalPredictor:
         if archetype == "BOS STRUCTURE CONTINUATION":
             if dist_atr > 0.35 or (side == "LONG" and rsi_15_chk >= 62.0) or (side == "SHORT" and rsi_15_chk <= 38.0):
                 return
-        # v3.4/v3.5: Block counter-trend SHORTs when BTC is in UPTREND unless confirmed sweep or Whale Top Reversal (UTAD/Blow-Off)
+        # v4.1: Hard Reversal-Conflict Veto + Stop-Distance Sweet-Spot Gate (0.68%..3.20% on 15m)
         wr_inst_15 = (verdict_pkg.get("institutional_intel") or {}).get("whale_reversal") or {}
-        has_whale_top_15 = wr_inst_15.get("signal") == "TOP_REVERSAL" and int(wr_inst_15.get("score", 0) or 0) >= 66
+        wr_loc_15 = struct_15.get("whale_reversals") or {}
+        wr_sig_15 = str(wr_inst_15.get("signal") or wr_loc_15.get("signal") or "NONE")
+        wr_sc_15 = max(int(wr_inst_15.get("score", 0) or 0), int(wr_loc_15.get("score", 0) or 0))
+        if side == "LONG" and wr_sig_15 == "TOP_REVERSAL" and wr_sc_15 >= 68:
+            return
+        if side == "SHORT" and wr_sig_15 == "BOTTOM_REVERSAL" and wr_sc_15 >= 68:
+            return
+        stop_dist_15_pct = (abs(entry_px - sl_px) / max(entry_px, 1e-12)) * 100.0
+        if stop_dist_15_pct < 0.68 or stop_dist_15_pct > 3.20:
+            return
+        # Block counter-trend SHORTs when BTC is in UPTREND unless elite confirmed Whale Top Reversal (>=78) or sweep
+        has_whale_top_15 = wr_inst_15.get("signal") == "TOP_REVERSAL" and int(wr_inst_15.get("score", 0) or 0) >= 78
         if side == "SHORT" and symbol != "BTCUSDT":
             btc_sync_15 = str((macro or {}).get("btc_sync", "SYNCED"))
             has_bear_swp_15 = any(x.get("direction") == "SHORT" for x in struct_15.get("sweeps", [])[-2:])
@@ -1440,6 +1493,14 @@ class MarketSignalPredictor:
             eff_win_r = 0.5 * max(1.15, eff_rr * 0.55) + 0.5 * eff_rr
             prob_r = round(p_dec * eff_win_r - (1.0 - p_dec), 2)
             exp_r = min(exp_r, prob_r) if prob_r < exp_r else round(0.5 * exp_r + 0.5 * prob_r, 2)
+        # v4.0 Multi-Interval Funding Carry Drag: deduct expected funding cost over hold window from Expected R
+        fund_iv_15 = max(1, int(self.client.get_symbol_funding_interval(symbol) or 8))
+        paid_fund_pct = funding_pct if (side == "LONG" and funding_pct > 0) else (abs(funding_pct) if (side == "SHORT" and funding_pct < 0) else 0.0)
+        if paid_fund_pct > 0.0:
+            stop_pct_15 = max(0.15, (abs(entry_px - sl_px) / max(entry_px, 1e-12)) * 100.0)
+            hold_hrs = 3.0 if timeframe == "15m" else 1.0
+            carry_drag_r = min(0.25, (hold_hrs / float(fund_iv_15)) * (paid_fund_pct / stop_pct_15))
+            exp_r = round(exp_r - carry_drag_r, 2)
         if not existing and self._has_opposite_open_signal(symbol, side):
             return
         wf_st = pred.get("walk_forward", {})
@@ -1447,7 +1508,11 @@ class MarketSignalPredictor:
         wf_pf_15 = float(wf_st.get("profit_factor", 1.2) or 1.2)
         wf_90_n = int((wf_90d_15 or {}).get("sample_trades", 0) or 0)
         wf_90_pf = float((wf_90d_15 or {}).get("profit_factor", 1.2) or 1.2)
-        neg_wf = (wf_n_15 >= 6 and wf_pf_15 < 0.95) or (wf_90_n >= 12 and wf_90_pf < 0.92 and wf_pf_15 < 1.05)
+        neg_wf = (
+            (wf_n_15 >= 5 and wf_pf_15 < 1.08)
+            or (wf_n_15 >= 3 and wf_pf_15 < 0.95)
+            or (wf_90_n >= 10 and wf_90_pf < 0.94 and wf_pf_15 < 1.10)
+        )
         if neg_wf:
             return
         play_chk = play.get("checklist") or {}
@@ -1515,7 +1580,7 @@ class MarketSignalPredictor:
 
         record = {
             "id": sig_id,
-            "engine_version": "3.5",
+            "engine_version": "4.2",
             "symbol": symbol,
             "timeframe": timeframe,
             "tab_target": tab_target,
@@ -1627,8 +1692,8 @@ class MarketSignalPredictor:
             self._step_single_signal(existing, live_price, now_5m_chk)
             return
 
-        # Anti-Chop Filter on 5m: require clear directional dominance (>=10pt spread & >=56 score)
-        if abs(long_sc - short_sc) < 10 or max(long_sc, short_sc) < 56:
+        # Anti-Chop & Conflict Filter on 5m (v4.2): require >=16pt spread, >=58 dominant score, and <48 opposing score
+        if abs(long_sc - short_sc) < 16 or max(long_sc, short_sc) < 58 or min(long_sc, short_sc) >= 48:
             return
         play = verdict5["play_a"] if long_sc >= short_sc else verdict5["play_b"]
         if not play.get("valid"):
@@ -1646,9 +1711,9 @@ class MarketSignalPredictor:
         wf = walk_forward_backtest(k5m, side=side, horizon_bars=16)
         wf_samples = int(wf.get("sample_trades", 0) or 0)
         wf_post = float(wf.get("posterior_win_prob", 0.54))
-        wf_pf_5m = float(wf.get("profit_factor", 1.15) or 1.15)
-        # Balanced WF Gate: block negative historical edge (<0.98 PF or <51.5% posterior) without requiring 70% WR!
-        if (wf_samples >= 10 and (wf_post < 0.515 or wf_pf_5m < 0.98)) or (6 <= wf_samples < 10 and wf_post < 0.495):
+        wf_pf_5m = float(wf.get("profit_factor", 1.18) or 1.18)
+        # v4.2 5m Walk-Forward Quality Floor: require genuine historical profit factor >= 1.16 (blocks pf=1.12 chop)
+        if (wf_samples >= 8 and (wf_post < 0.525 or wf_pf_5m < 1.16)) or (wf_samples >= 4 and wf_pf_5m < 1.02):
             return
 
         s5 = tf5.get("summary", {})
@@ -1670,14 +1735,39 @@ class MarketSignalPredictor:
         oi_d24_5m = float(dv_5m_pre.get("oi_delta_24h_pct", 0.0) or 0.0)
         btc_sync_5m = str((macro or {}).get("btc_sync", "SYNCED"))
 
-        # Predictable-First 5m Safety Gates: Block tiny <0.45% fee-eaten stops, negative-funding squeezes & falling knives
-        min_5m_stop = max(0.0045, min(0.0058, (atr / max(entry_px, 1e-12)) * 0.90))
-        if abs(entry_px - sl_5m) / max(entry_px, 1e-12) < min_5m_stop or dist_atr > 1.35:
+        # v4.2 5m Safety Gates: Sweet-spot stop, reversal-conflict veto, mid-air instant-fill guard & OI-liquidation guard
+        stop_dist_5m_pct = (abs(entry_px - sl_5m) / max(entry_px, 1e-12)) * 100.0
+        if stop_dist_5m_pct < 0.65 or stop_dist_5m_pct > 2.65 or dist_atr > 1.35:
+            return
+        wr_5m_chk = verdict5.get("whale_reversal") or {}
+        wr_5m_sig = str(wr_5m_chk.get("signal", "NONE"))
+        wr_5m_sc = int(wr_5m_chk.get("score", 0) or 0)
+        if (side == "LONG" and wr_5m_sig == "TOP_REVERSAL" and wr_5m_sc >= 68) or (side == "SHORT" and wr_5m_sig == "BOTTOM_REVERSAL" and wr_5m_sc >= 68):
+            return
+        if dist_atr < 0.14 and not in_htf_zone and wr_5m_sc < 68 and sq_phase_5m not in ("FIRING_SHORT_SQUEEZE", "FIRING_LONG_SQUEEZE"):
             return
         if (side == "LONG" and live_price < entry_px * 0.998) or (side == "SHORT" and live_price > entry_px * 1.002):
             return
+        chg_1h_5m = (
+            ((float(s5.get("last_close", live_price)) - float(k5m[-12]["close"])) / max(float(k5m[-12]["close"]), 1e-12)) * 100.0
+            if len(k5m) >= 13
+            else 0.0
+        )
+        oi_q5_pre = classify_price_oi_quadrant(chg_1h_5m, float(dv_5m_pre.get("oi_delta_1h_pct", 0.0) or 0.0))
+        oi_quad_5m = str(oi_q5_pre.get("quadrant", "BALANCED_FLOW"))
+        oi_wash_5m = str(dv_5m_pre.get("oi_washout_regime", "NEUTRAL"))
+        rsi_5m_val = float(s5.get("rsi14", 50.0) or 50.0)
+        vwap_z5_val = float(s5.get("vwap_zscore", 0.0) or 0.0)
+        rs_5m_pre = str((macro or {}).get("rs_regime", "IN_LINE"))
         if side == "LONG":
-            if funding_pct >= 0.075:
+            if funding_pct >= 0.075 or rsi_5m_val >= 69.0 or vwap_z5_val >= 2.0:
+                return
+            if oi_quad_5m == "LONG_LIQUIDATION_FLUSH" and not (
+                (wr_5m_sig == "BOTTOM_REVERSAL" and wr_5m_sc >= 74)
+                or oi_wash_5m == "CAPITULATION_BOTTOM_CONFIRMED"
+            ):
+                return
+            if oi_wash_5m == "OI_STILL_INFLATING" and chg_1h_5m <= -0.60:
                 return
             if ("FUNDING_WHIPSAW" in trap_codes or "FUNDING_SETTLEMENT_TRAP" in trap_codes) and funding_pct <= -0.032:
                 return
@@ -1688,7 +1778,11 @@ class MarketSignalPredictor:
             if liq_draw == "LONG_LIQ_MAGNET_DOWN" and not sl_prot_5m and sq_phase_5m not in ("FIRING_SHORT_SQUEEZE", "GETTING_READY_LONG"):
                 return
         else:
-            if funding_pct <= -0.055 or oi_d24_5m >= 85.0:
+            if funding_pct <= -0.055 or oi_d24_5m >= 85.0 or rsi_5m_val <= 31.0 or vwap_z5_val <= -2.0:
+                return
+            if oi_quad_5m == "SHORT_COVERING_BOUNCE" and not (wr_5m_sig == "TOP_REVERSAL" and wr_5m_sc >= 74):
+                return
+            if rs_5m_pre == "ALPHA_LEADER" and not (wr_5m_sig == "TOP_REVERSAL" and wr_5m_sc >= 74):
                 return
             if ("FUNDING_WHIPSAW" in trap_codes or "FUNDING_SETTLEMENT_TRAP" in trap_codes) and funding_pct >= 0.040:
                 return
@@ -1938,7 +2032,7 @@ class MarketSignalPredictor:
         wr_5m_obj = verdict5.get("whale_reversal") or {}
         record = {
             "id": sig_id,
-            "engine_version": "3.5",
+            "engine_version": "4.2",
             "symbol": symbol,
             "timeframe": "5m",
             "tab_target": "scalp",
@@ -2030,9 +2124,19 @@ class MarketSignalPredictor:
         prec = int(sig.get("price_precision", 4))
         lc = sig["lifecycle"]
 
-        # Stage 1: Waiting for fill (ENTER_NOW / ARMED) with honest 2-Tranche E1 (40%) + E2 (60%) partial-fill accounting
+        # Stage 1: Waiting for fill (ENTER_NOW / ARMED) with honest 2-Tranche accounting:
+        #   - v3.4+ Inverted Ladder: E1 (60% Core @ entry) + E2 (40% Deep Discount between entry and SL)
+        #   - Legacy Ladder: E1 (40% Zone Edge front-run) + E2 (60% Core @ entry)
         ladder = sig.get("entry_ladder") if isinstance(sig.get("entry_ladder"), dict) else None
         e1_px = float(ladder["e1_price"]) if (ladder and ladder.get("e1_price")) else None
+        e2_px = float(ladder["e2_price"]) if (ladder and ladder.get("e2_price")) else None
+        has_deep_e2 = bool(
+            e2_px is not None
+            and (
+                (side == "LONG" and sl < e2_px < entry * 0.9995 and (e1_px is None or abs(e1_px - entry) <= entry * 0.0005))
+                or (side == "SHORT" and entry * 1.0005 < e2_px < sl and (e1_px is None or abs(e1_px - entry) <= entry * 0.0005))
+            )
+        )
         if lc in ("ENTER_NOW", "ARMED"):
             if side == "LONG":
                 if sl_px_chk <= sl:
@@ -2043,8 +2147,22 @@ class MarketSignalPredictor:
                     sig["lifecycle"] = "MISSED_RUN"
                     sig["resolved_ms"] = now_ms
                     return
-                # Full core fill (E2) at or below `entry_price`
-                if sl_px_chk > sl and live_px <= entry * 1.0002:
+                if has_deep_e2 and e2_px is not None:
+                    if sl_px_chk > sl and live_px <= e2_px * 1.0002:
+                        sig["lifecycle"] = "IN_TRADE"
+                        sig["filled_weight"] = 1.0
+                        sig["tranche_mode"] = "E1_E2_FULL"
+                        sig["e1_touched"] = True
+                        sig["fill_price"] = round(0.60 * entry + 0.40 * min(live_px, e2_px), prec + 1)
+                        sig["filled_ms"] = now_ms
+                    elif sl_px_chk > sl and live_px <= entry * 1.0002:
+                        sig["lifecycle"] = "IN_TRADE"
+                        sig["filled_weight"] = 0.60
+                        sig["tranche_mode"] = "E1_60PCT_CORE"
+                        sig["e1_touched"] = True
+                        sig["fill_price"] = min(live_px, entry)
+                        sig["filled_ms"] = now_ms
+                elif sl_px_chk > sl and live_px <= entry * 1.0002:
                     sig["lifecycle"] = "IN_TRADE"
                     sig["filled_weight"] = 1.0
                     sig["tranche_mode"] = "E1_E2_FULL"
@@ -2056,7 +2174,6 @@ class MarketSignalPredictor:
                     )
                     sig["fill_price"] = blended
                     sig["filled_ms"] = now_ms
-                # Honest partial E1 (40%) fill: immediately enters IN_TRADE (tracks both wins AND losses with 0.40x weight!)
                 elif e1_px is not None and e1_px > entry * 1.0002 and sl_px_chk > sl and live_px <= e1_px * 1.0002:
                     sig["lifecycle"] = "IN_TRADE"
                     sig["e1_touched"] = True
@@ -2073,7 +2190,22 @@ class MarketSignalPredictor:
                     sig["lifecycle"] = "MISSED_RUN"
                     sig["resolved_ms"] = now_ms
                     return
-                if sl_px_chk < sl and live_px >= entry * 0.9998:
+                if has_deep_e2 and e2_px is not None:
+                    if sl_px_chk < sl and live_px >= e2_px * 0.9998:
+                        sig["lifecycle"] = "IN_TRADE"
+                        sig["filled_weight"] = 1.0
+                        sig["tranche_mode"] = "E1_E2_FULL"
+                        sig["e1_touched"] = True
+                        sig["fill_price"] = round(0.60 * entry + 0.40 * max(live_px, e2_px), prec + 1)
+                        sig["filled_ms"] = now_ms
+                    elif sl_px_chk < sl and live_px >= entry * 0.9998:
+                        sig["lifecycle"] = "IN_TRADE"
+                        sig["filled_weight"] = 0.60
+                        sig["tranche_mode"] = "E1_60PCT_CORE"
+                        sig["e1_touched"] = True
+                        sig["fill_price"] = max(live_px, entry)
+                        sig["filled_ms"] = now_ms
+                elif sl_px_chk < sl and live_px >= entry * 0.9998:
                     sig["lifecycle"] = "IN_TRADE"
                     sig["filled_weight"] = 1.0
                     sig["tranche_mode"] = "E1_E2_FULL"
@@ -2099,18 +2231,33 @@ class MarketSignalPredictor:
             self._queue_tracked_alert_if_changed(sig)
             return
 
-        # If currently in IN_TRADE on 40% E1 only and price pulls back to E2 core anchor, scale up to 100% blended fill!
+        # Scale partial fills up to 100% blended fill when price reaches the deeper tranche!
         if lc == "IN_TRADE" and float(sig.get("filled_weight", 1.0)) < 0.99:
-            if side == "LONG" and sl_px_chk > sl and live_px <= entry * 1.0002:
-                prev_f = float(sig.get("fill_price") or entry)
-                sig["fill_price"] = round(0.40 * prev_f + 0.60 * min(live_px, entry), prec + 1)
-                sig["filled_weight"] = 1.0
-                sig["tranche_mode"] = "E1_E2_FULL"
-            elif side == "SHORT" and sl_px_chk < sl and live_px >= entry * 0.9998:
-                prev_f = float(sig.get("fill_price") or entry)
-                sig["fill_price"] = round(0.40 * prev_f + 0.60 * max(live_px, entry), prec + 1)
-                sig["filled_weight"] = 1.0
-                sig["tranche_mode"] = "E1_E2_FULL"
+            t_mode = str(sig.get("tranche_mode", ""))
+            if t_mode == "E1_60PCT_CORE" and has_deep_e2 and e2_px is not None:
+                if side == "LONG" and (live_px <= e2_px * 1.0002 or sl_px_chk <= sl):
+                    prev_f = float(sig.get("fill_price") or entry)
+                    e2_fill = min(live_px, e2_px) if sl_px_chk > sl else e2_px
+                    sig["fill_price"] = round(0.60 * prev_f + 0.40 * e2_fill, prec + 1)
+                    sig["filled_weight"] = 1.0
+                    sig["tranche_mode"] = "E1_E2_FULL"
+                elif side == "SHORT" and (live_px >= e2_px * 0.9998 or sl_px_chk >= sl):
+                    prev_f = float(sig.get("fill_price") or entry)
+                    e2_fill = max(live_px, e2_px) if sl_px_chk < sl else e2_px
+                    sig["fill_price"] = round(0.60 * prev_f + 0.40 * e2_fill, prec + 1)
+                    sig["filled_weight"] = 1.0
+                    sig["tranche_mode"] = "E1_E2_FULL"
+            else:
+                if side == "LONG" and sl_px_chk > sl and live_px <= entry * 1.0002:
+                    prev_f = float(sig.get("fill_price") or entry)
+                    sig["fill_price"] = round(0.40 * prev_f + 0.60 * min(live_px, entry), prec + 1)
+                    sig["filled_weight"] = 1.0
+                    sig["tranche_mode"] = "E1_E2_FULL"
+                elif side == "SHORT" and sl_px_chk < sl and live_px >= entry * 0.9998:
+                    prev_f = float(sig.get("fill_price") or entry)
+                    sig["fill_price"] = round(0.40 * prev_f + 0.60 * max(live_px, entry), prec + 1)
+                    sig["filled_weight"] = 1.0
+                    sig["tranche_mode"] = "E1_E2_FULL"
 
         # Stage 2: Filled & Active (IN_TRADE or TP1_LOCKED) — weighted by `filled_weight` (0.40 or 1.0)
         w = max(0.1, min(1.0, float(sig.get("filled_weight", 1.0))))
@@ -2429,9 +2576,30 @@ class MarketSignalPredictor:
         )
         open_heat_usd = round(equity * (open_heat_pct / 100.0), 2)
 
+        # v4.0 BTC-Beta-Weighted Net Portfolio Heat (captures hidden single-factor BTC tail risk on correlated alts!)
+        def _btc_beta(sym_s: str) -> float:
+            if sym_s == "BTCUSDT":
+                return 1.0
+            if sym_s in ("ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"):
+                return 1.25
+            return 1.55
+
+        net_beta_heat_pct = round(
+            sum(
+                float((s.get("sizing") or {}).get("risk_pct_eff", risk_pct))
+                * _btc_beta(str(s.get("symbol", "")))
+                * (1.0 if s.get("side") == "LONG" else -1.0)
+                for s in at_risk
+            ),
+            2,
+        )
+
         warning = ""
         if open_heat_pct > max_heat:
             warning = f"⚠️ Portfolio Heat {open_heat_pct:.1f}% exceeds {max_heat:.1f}% cap — wait for TP1 BE lock before adding!"
+        elif abs(net_beta_heat_pct) > max_heat * 1.25:
+            dom_b = "LONG" if net_beta_heat_pct > 0 else "SHORT"
+            warning = f"⚠️ Net BTC-Beta Heat {net_beta_heat_pct:+.1f}% ({dom_b}) — heavy correlated BTC tail risk!"
         elif max(long_risk_cnt, short_risk_cnt) >= 3:
             dom_s = "SHORT" if short_risk_cnt >= 3 else "LONG"
             warning = f"⚠️ {max(long_risk_cnt, short_risk_cnt)} correlated {dom_s} trades at risk — beware BTC beta snapback!"
@@ -2445,6 +2613,7 @@ class MarketSignalPredictor:
             "risk_free_locked_count": len(tracked_open) - len(at_risk),
             "open_heat_pct": open_heat_pct,
             "open_heat_usd": open_heat_usd,
+            "net_beta_heat_pct": net_beta_heat_pct,
             "long_at_risk": long_risk_cnt,
             "short_at_risk": short_risk_cnt,
             "warning": warning,
@@ -2540,7 +2709,7 @@ class MarketSignalPredictor:
             or (
                 str(s.get("engine_version", "")) not in ("2.9", "3.0")
                 and (
-                    str(s.get("engine_version", "")) in ("2.8", "3.1", "3.2", "3.3", "3.4", "3.5")
+                    str(s.get("engine_version", "")) in ("2.8", "3.1", "3.2", "3.3", "3.4", "3.5", "3.9", "4.0", "4.1", "4.2")
                     or int(s.get("created_ms") or 0) >= v28_epoch_ms
                 )
             )

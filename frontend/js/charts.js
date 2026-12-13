@@ -297,6 +297,40 @@
         ctx.restore();
       }
     },
+
+    drawWhaleWalls(ctx, series, wallsObj, plotW, plotH, prec = 4) {
+      if (!wallsObj) return;
+      const bids = (wallsObj.bid_walls || wallsObj.significant_bid_walls || []).slice(0, 3);
+      const asks = (wallsObj.ask_walls || wallsObj.significant_ask_walls || []).slice(0, 3);
+      const all = [
+        ...bids.map((w) => ({ ...w, side: 'BID' })),
+        ...asks.map((w) => ({ ...w, side: 'ASK' })),
+      ];
+      if (!all.length) return;
+      const maxU = Math.max(...all.map((w) => Number(w.usd || 0)), 1);
+      const fmtU = (u) => (u >= 1e6 ? `$${(u / 1e6).toFixed(2)}M` : `$${Math.round(u / 1e3)}K`);
+      ctx.save();
+      ctx.font = '700 8.5px JetBrains Mono, monospace';
+      for (const w of all) {
+        const px = Number(w.price || 0);
+        const usd = Number(w.usd || 0);
+        if (px <= 0 || usd <= 0) continue;
+        const y = series.priceToCoordinate(px);
+        if (y === null || y < 10 || y > plotH - 8) continue;
+        const isBid = w.side === 'BID';
+        const barW = Math.max(24, Math.min(88, (usd / maxU) * 84));
+        ctx.fillStyle = isBid ? 'rgba(14, 203, 129, 0.24)' : 'rgba(246, 70, 93, 0.24)';
+        ctx.fillRect(plotW - barW, y - 3, barW, 6);
+        const tag = `🧱 ${isBid ? 'BID' : 'ASK'} ${fmtU(usd)}`;
+        const tw = cachedTextWidth(ctx, '700 8.5px JetBrains Mono, monospace', tag);
+        const bx = Math.max(4, plotW - tw - 8);
+        ctx.fillStyle = 'rgba(11, 14, 20, 0.85)';
+        ctx.fillRect(bx - 3, y - 9.5, tw + 6, 10.5);
+        ctx.fillStyle = isBid ? '#2aff9e' : '#ff8093';
+        ctx.fillText(tag, bx, y - 1);
+      }
+      ctx.restore();
+    },
   };
 
   window.PerpPulseSmcVpRenderer = SmcVpRenderer;
@@ -444,6 +478,29 @@
       const redraw = () => this._scheduleRedraw(panel);
       chart.timeScale().subscribeVisibleLogicalRangeChange(redraw);
 
+      // v4.0 Dynamic OHLCV Crosshair Legend
+      const statsElId = tf === '15m' ? 'hdr-15m-stats' : 'hdr-1h-stats';
+      chart.subscribeCrosshairMove((param) => {
+        const el = document.getElementById(statsElId);
+        if (!el || !panel.tfData) return;
+        const bar = param?.seriesData?.get(candleSeries);
+        if (!bar || bar.open === undefined) {
+          if (panel._defaultStatsHtml) el.innerHTML = panel._defaultStatsHtml;
+          return;
+        }
+        if (!panel._defaultStatsHtml) panel._defaultStatsHtml = el.innerHTML;
+        const prec = this.snapshot?.meta?.pricePrecision ?? 4;
+        const chg = bar.open > 0 ? ((bar.close - bar.open) / bar.open) * 100.0 : 0;
+        const cls = chg >= 0 ? 'bull-txt' : 'bear-txt';
+        const volObj = param?.seriesData?.get(volumeSeries);
+        const vTxt = volObj?.value ? ` • V ${Number(volObj.value).toLocaleString(undefined, { maximumFractionDigits: 0 })}` : '';
+        el.innerHTML = `O ${bar.open.toFixed(prec)} H ${bar.high.toFixed(prec)} L ${bar.low.toFixed(prec)} C <strong class="${cls}">${bar.close.toFixed(prec)} (${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%)</strong>${vTxt}`;
+      });
+
+      // Double-click chart stage to Reset / Jump to Real-Time & Auto-Scale
+      stage?.addEventListener('dblclick', () => this.resetView(tf));
+      document.getElementById(tf === '15m' ? 'btn-reset-15m' : 'btn-reset-1h')?.addEventListener('click', () => this.resetView(tf));
+
       const ro = new ResizeObserver((entries) => {
         for (const entry of entries) {
           const { width, height } = entry.contentRect;
@@ -577,6 +634,22 @@
       } else {
         arr.push(candle);
       }
+      // Trim or retire live FVGs as forming wicks fill >=75% of the gap
+      const fvgs = panel.tfData.structure?.fvgs;
+      if (Array.isArray(fvgs) && fvgs.length) {
+        panel.tfData.structure.fvgs = fvgs.filter((f) => {
+          const orig = Number(f._origSize || (f.top - f.bottom) || 1e-9);
+          f._origSize = orig;
+          if (f.direction === 'BULL') {
+            if (candle.low <= f.bottom) return false;
+            if (candle.low < f.top) f.top = candle.low;
+          } else {
+            if (candle.high >= f.top) return false;
+            if (candle.high > f.bottom) f.bottom = candle.high;
+          }
+          return (f.top - f.bottom) >= 0.25 * orig;
+        });
+      }
       if (!this._isPanelVisible(panel)) return;
       const now = performance.now();
       if (now - (panel._lastLiveOverlayMs || 0) >= 320) {
@@ -633,6 +706,16 @@
     setPinnedSignal(sig) {
       this.pinnedSignal = sig || null;
       this._refreshMarkersAndPlayLines();
+    }
+
+    resetView(tf) {
+      const targets = tf ? [this.panels[tf]] : Object.values(this.panels);
+      for (const p of targets) {
+        if (!p?.chart) continue;
+        p.chart.priceScale('right').applyOptions({ autoScale: true });
+        p.chart.timeScale().scrollToRealTime();
+        this._scheduleRedraw(p);
+      }
     }
 
     _refreshMarkersAndPlayLines() {
@@ -960,10 +1043,12 @@
         { px: Number(inst.weekly_levels?.pwl || inst.pwl || macRef.pwl || 0), lbl: 'PWL', col: 'rgba(168, 85, 247, 0.75)' },
         { px: Number(sum.vwap_upper_2sd || 0), lbl: 'VWAP +2σ', col: 'rgba(56, 189, 248, 0.50)' },
         { px: Number(sum.vwap_lower_2sd || 0), lbl: 'VWAP -2σ', col: 'rgba(56, 189, 248, 0.50)' },
+        { px: Number(inst.avwap || sum.avwap || 0), lbl: '⚓ AVWAP', col: 'rgba(45, 212, 191, 0.80)' },
         { px: Number(inst.trapped_oi_price || 0), lbl: '🪤 TRAPPED OI', col: 'rgba(251, 146, 60, 0.88)' },
       ];
       ctx.save();
       ctx.font = '600 9px JetBrains Mono, monospace';
+      const usedRefYs = [];
       for (const rl of refLines) {
         if (!rl.px || rl.px <= 0) continue;
         const ry = series.priceToCoordinate(rl.px);
@@ -977,12 +1062,26 @@
         ctx.stroke();
         const tag = `${rl.lbl} ${rl.px.toFixed(prec)}`;
         const tw = ctx.measureText(tag).width;
-        ctx.fillStyle = 'rgba(13, 17, 24, 0.78)';
-        ctx.fillRect(6, ry - 10, tw + 6, 11);
+        let lblY = ry;
+        let xOff = 6;
+        if (usedRefYs.some((uy) => Math.abs(uy - lblY) < 12)) {
+          xOff = 98;
+          if (usedRefYs.some((uy) => Math.abs(uy - (lblY + 0.1)) < 12 && xOff === 98)) {
+            lblY = Math.min(plotH - 6, ry + 11);
+          }
+        }
+        usedRefYs.push(lblY);
+        ctx.fillStyle = 'rgba(13, 17, 24, 0.82)';
+        ctx.fillRect(xOff, lblY - 10, tw + 6, 11);
         ctx.fillStyle = rl.col;
-        ctx.fillText(tag, 9, ry - 1);
+        ctx.fillText(tag, xOff + 3, lblY - 1);
       }
       ctx.restore();
+
+      // 6. Top-50 Resting Whale Orderbook Bid/Ask Walls
+      if (this.toggles.liq && this.snapshot.orderbook_walls) {
+        SmcVpRenderer.drawWhaleWalls(ctx, series, this.snapshot.orderbook_walls, plotW, plotH, prec);
+      }
 
       ctx.restore();
     }

@@ -673,11 +673,21 @@ class MarketRadar:
                     dt5 = now_s - t5 if t5 > 0 else 0.0
                     if p5 > 0 and dt5 >= 180.0:
                         st["change_5m_pct"] = round(((px - p5) / p5) * 100.0, 3)
-                    # Rolling 24h volume delta + expected 24h-ago slice baseline (decays cleanly back to 1.0x!)
+                    # Rolling 24h volume delta + step-wise 24h-ago roll-off immunity (prevents a 24h-old spike exit from blinding a live 5m surge!)
                     if qvol_now > 0 and v5 > 0 and dt5 >= 60.0:
                         expected_slice = qvol_now * (dt5 / 86400.0)
                         if expected_slice > 0:
-                            est_actual_slice = max(0.0, (qvol_now - v5) + expected_slice)
+                            win_pts = [(ts, v) for ts, _, v in ring if ts >= t5 and v > 0]
+                            if len(win_pts) >= 3:
+                                est_actual_slice = 0.0
+                                for idx_w in range(1, len(win_pts)):
+                                    dt_w = max(0.0, win_pts[idx_w][0] - win_pts[idx_w - 1][0])
+                                    exp_w = win_pts[idx_w][1] * (dt_w / 86400.0)
+                                    dv_w = win_pts[idx_w][1] - win_pts[idx_w - 1][1]
+                                    # Clamp single-step negative roll-off anomalies to 0 instead of erasing later real volume steps
+                                    est_actual_slice += max(0.0, dv_w + exp_w)
+                            else:
+                                est_actual_slice = max(0.0, (qvol_now - v5) + expected_slice)
                             pace = est_actual_slice / expected_slice
                             st["vol_pace_5m_mult"] = round(float(min(12.0, max(1.0, pace))), 2)
                     # Rolling 15m return once ring has >= 8m of history (no :00/:15/:30/:45 reset cliff)
@@ -1130,12 +1140,22 @@ class MarketRadar:
             return
         candle = parse_ws_kline(data.get("k", {}))
         buf = self.kline_15m_buffers.setdefault(sym, [])
-        if buf and buf[-1]["time"] == candle["time"]:
-            buf[-1] = candle
+        c_time = int(candle["time"])
+        if buf:
+            last_t = int(buf[-1]["time"])
+            if c_time < last_t:
+                return
+            if c_time == last_t:
+                buf[-1] = candle
+            else:
+                # Guard against multi-hour missing-candle gaps if a rotated-out symbol re-subscribes later
+                if (c_time - last_t) > 1800:
+                    buf.clear()
+                buf.append(candle)
+                if len(buf) > 180:
+                    del buf[:-180]
         else:
             buf.append(candle)
-            if len(buf) > 120:
-                del buf[:-120]
 
         self.frame_counts["kline_15m"] += 1
         now_s = time.time()
@@ -1174,8 +1194,12 @@ class MarketRadar:
             sweeps = struct.get("sweeps", [])
             bos = struct.get("bos_choch", [])
             fvgs = struct.get("fvgs", [])
+            wh_rev = struct.get("whale_reversals") or {}
+            has_wh_rev = wh_rev.get("signal") in ("TOP_REVERSAL", "BOTTOM_REVERSAL") and int(wh_rev.get("bars_ago", 99)) <= 3
             recent_cutoff = int(buf[-3]["time"])
-            st["has_15m_sweep"] = any(int(s["time"]) >= recent_cutoff for s in sweeps)
+            st["has_15m_whale_reversal"] = bool(has_wh_rev)
+            st["whale_reversal_15m"] = wh_rev.get("signal", "NONE") if has_wh_rev else "NONE"
+            st["has_15m_sweep"] = bool(has_wh_rev or any(int(s["time"]) >= recent_cutoff for s in sweeps))
             st["has_15m_bos_fvg"] = bool(
                 any(int(b["to_time"]) >= recent_cutoff for b in bos) and len(fvgs) > 0
             )

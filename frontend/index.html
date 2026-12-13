@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/css/styles.css?v=3.7" />
+  <link rel="stylesheet" href="/css/styles.css?v=3.9" />
   <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
@@ -166,7 +166,10 @@
               <span id="hdr-15m-symbol" class="chart-sym mono">BTCUSDT</span>
               <span id="hdr-15m-stats" class="chart-legend mono">MA7 • MA25 • MA99 • Session VWAP</span>
             </div>
-            <div id="hdr-15m-smc" class="chart-smc-tags"></div>
+            <div style="display:flex;align-items:center;gap:6px">
+              <div id="hdr-15m-smc" class="chart-smc-tags"></div>
+              <button id="btn-reset-15m" class="icon-pill mono" style="padding:1px 6px;font-size:10px" title="Reset Zoom &amp; Jump to Live">⟳ Live</button>
+            </div>
           </div>
           <div class="chart-stage" id="stage-15m">
             <div id="chart-15m" class="tv-chart-box"></div>
@@ -181,7 +184,10 @@
               <span id="hdr-1h-symbol" class="chart-sym mono">BTCUSDT</span>
               <span id="hdr-1h-stats" class="chart-legend mono">RSI(14): — | RVOL: —</span>
             </div>
-            <div id="hdr-1h-smc" class="chart-smc-tags"></div>
+            <div style="display:flex;align-items:center;gap:6px">
+              <div id="hdr-1h-smc" class="chart-smc-tags"></div>
+              <button id="btn-reset-1h" class="icon-pill mono" style="padding:1px 6px;font-size:10px" title="Reset Zoom &amp; Jump to Live">⟳ Live</button>
+            </div>
           </div>
           <div class="chart-stage" id="stage-1h">
             <div id="chart-1h" class="tv-chart-box"></div>
@@ -1259,23 +1265,25 @@
             <span id="mov-kpi-igniting" class="chip-v mono accent-txt">0</span>
           </div>
           <div class="macro-chip">
-            <span class="chip-k">🔋 Stealth Coiling</span>
+            <span class="chip-k">🐋 Pre-Pump / Coiling</span>
             <span id="mov-kpi-coiling" class="chip-v mono" style="color:#00f5d4">0</span>
           </div>
         </div>
 
         <div class="overlay-toggles">
-          <input id="mov-tab-search" type="text" placeholder="Search coin (e.g. TAG, IDOL)..." class="mono sqz-search-input" />
+          <input id="mov-tab-search" type="text" placeholder="Search ANY coin (e.g. DYM, TAG, IDOL)..." class="mono sqz-search-input" />
           <select id="mov-tab-minvol" class="calc-select mono" style="height:28px;font-size:11.5px">
-            <option value="1500000" selected>Vol: $1.5M+ (All Gems)</option>
+            <option value="0" selected>Vol: All Coins ($0+ • None Ignored)</option>
+            <option value="1500000">Vol: $1.5M+</option>
             <option value="5000000">Vol: $5M+</option>
             <option value="15000000">Vol: $15M+</option>
             <option value="50000000">Vol: $50M+</option>
           </select>
           <div class="pred-filter-bar" id="mov-tab-filter-bar">
             <button class="pf-btn active" data-mf="ALL">All</button>
+            <button class="pf-btn" data-mf="PRE_PUMP">🐋 Pre-Pump (Early)</button>
+            <button class="pf-btn" data-mf="GETTING_READY">🔋 Coiling / Ready</button>
             <button class="pf-btn" data-mf="IGNITING_NOW">⚡ Igniting NOW</button>
-            <button class="pf-btn" data-mf="GETTING_READY">🔋 Coiling / Bull-Flag</button>
             <button class="pf-btn" data-mf="GOING_LONG">🟢 Going LONG</button>
             <button class="pf-btn" data-mf="GOING_SHORT">🔴 Going SHORT</button>
             <button class="pf-btn" data-mf="MICRO_SAFE">$10-Slot Safe</button>
@@ -1369,22 +1377,23 @@
     <button class="mbn-btn active" data-mbn-tab="tf15m"><span class="mbn-ico">📊</span><span class="mbn-lbl">Charts</span></button>
     <button class="mbn-btn" data-mbn-tab="tf5m"><span class="mbn-ico">⚡</span><span class="mbn-lbl">Scalp</span></button>
     <button class="mbn-btn" data-mbn-tab="predictions"><span class="mbn-ico">🎯</span><span class="mbn-lbl">Setups</span><span id="mbn-pred-cnt" class="mbn-badge hidden">0</span></button>
+    <button class="mbn-btn" data-mbn-tab="majors"><span class="mbn-ico">🏛️</span><span class="mbn-lbl">Majors</span><span id="mbn-maj-cnt" class="mbn-badge hidden">0</span></button>
     <button class="mbn-btn" data-mbn-tab="squeezes"><span class="mbn-ico">🔥</span><span class="mbn-lbl">Squeeze</span><span id="mbn-sqz-cnt" class="mbn-badge hidden">0</span></button>
     <button class="mbn-btn" id="mbn-radar-btn" data-mbn-action="radar"><span class="mbn-ico">📡</span><span class="mbn-lbl">Radar</span></button>
   </nav>
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script src="/js/charts.js?v=3.5"></script>
+  <script src="/js/charts.js?v=4.0"></script>
   <script src="/js/risk_calc.js?v=3.5"></script>
-  <script src="/js/scalp_tab.js?v=3.5"></script>
-  <script src="/js/predictions_tab.js?v=3.5"></script>
-  <script src="/js/majors_tab.js?v=3.8"></script>
-  <script src="/js/movers_tab.js?v=3.5"></script>
+  <script src="/js/scalp_tab.js?v=4.0"></script>
+  <script src="/js/predictions_tab.js?v=3.9"></script>
+  <script src="/js/majors_tab.js?v=3.9"></script>
+  <script src="/js/movers_tab.js?v=4.3"></script>
   <script src="/js/squeezes_tab.js?v=3.5"></script>
   <script src="/js/autobot_tab.js?v=3.5"></script>
   <script src="/js/radar_drawer.js?v=3.5"></script>
-  <script src="/js/app.js?v=3.8"></script>
-  <script src="/js/mobile_ui.js?v=3.7"></script>
+  <script src="/js/app.js?v=4.3"></script>
+  <script src="/js/mobile_ui.js?v=3.9"></script>
 </body>
 </html>

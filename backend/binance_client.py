@@ -428,6 +428,14 @@ class BinanceFuturesClient:
             "low_24h": float(data.get("lowPrice", 0.0) or 0.0),
         }
 
+    async def get_open_interest_fast(self, symbol: str) -> float:
+        """Lightweight 1-weight /fapi/v1/openInterest poll (zero /futures/data/ quota usage) for whole-market OI rings."""
+        sym = symbol.upper()
+        data = await self._get("/fapi/v1/openInterest", params={"symbol": sym})
+        if isinstance(data, dict):
+            return float(data.get("openInterest", 0.0) or 0.0)
+        return 0.0
+
     async def get_derivatives_positioning(
         self, symbol: str, force: bool = False, include_deep_capital: bool = False
     ) -> Dict[str, Any]:
@@ -936,7 +944,9 @@ class BinanceFuturesClient:
         ask_notionals = _bucket_levels(asks_all)
         all_u = sorted([u for _, u in (bid_notionals + ask_notionals)])
         med_u = all_u[len(all_u) // 2] if all_u else 0.0
-        wall_thr = max(50_000.0, med_u * 2.8)
+        tot_side_u = max(sum(u for _, u in bid_notionals), sum(u for _, u in ask_notionals), 1.0)
+        # Dynamic book-relative whale wall threshold: detects real $20K-$45K walls on mid-caps while ignoring $50K noise on BTC!
+        wall_thr = max(15_000.0, med_u * 3.8, tot_side_u * 0.14)
         sig_bid_walls = [{"price": round(p, 8), "usd": round(u, 2)} for p, u in bid_notionals if u >= wall_thr]
         sig_ask_walls = [{"price": round(p, 8), "usd": round(u, 2)} for p, u in ask_notionals if u >= wall_thr]
         max_bid_pair = max(bid_notionals, key=lambda x: x[1]) if bid_notionals else None

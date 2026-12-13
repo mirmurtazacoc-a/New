@@ -746,10 +746,8 @@ class OnlineTradingModelLearner:
                 1 for s in samples if float(s["features"].get("has_obi", 0.0)) < 0.5
             )
 
-            # Always update Empirical-Bayes slice posteriors even with < 12 samples
-            self._update_empirical_bayes_slices(samples)
-
             if n_total < 12:
+                self._update_empirical_bayes_slices(samples)
                 self.model_version += 1
                 self.last_trained_ms = now_ms
                 self.promoted_linear = False
@@ -834,15 +832,26 @@ class OnlineTradingModelLearner:
             y_iva = y_train[inner_cut:] if has_inner else y_val
             r_iva = r_train[inner_cut:] if has_inner else r_val
 
+            # Permanent Monotonic Domain Sign Guardrail:
+            # Because only pre-selected A+/A setups enter the ledger (truncation/collider bias), enforce
+            # non-inverted weights on positive domain predictors at ALL sample sizes (even n_mod >= 150).
+            _POSITIVE_DOMAIN_FLOORS = {
+                "wf_posterior": 0.0,
+                "wf_pf_clipped": 0.0,
+                "confluence_norm": 0.0,
+                "edge_spread_norm": -0.02,
+                "liq_magnet_aligned": -0.02,
+                "squeeze_aligned": -0.02,
+                "sl_protected": -0.02,
+            }
+
             def _apply_sign_guard(w_vec: np.ndarray) -> np.ndarray:
-                if n_mod < 150:
-                    w_out = w_vec.copy()
-                    for pos_feat in ("wf_posterior", "confluence_norm", "edge_spread_norm"):
-                        if pos_feat in FEATURE_NAMES:
-                            fi = FEATURE_NAMES.index(pos_feat)
-                            w_out[fi] = max(-0.04, float(w_out[fi]))
-                    return w_out
-                return w_vec
+                w_out = w_vec.copy()
+                for pos_feat, flr in _POSITIVE_DOMAIN_FLOORS.items():
+                    if pos_feat in FEATURE_NAMES:
+                        fi = FEATURE_NAMES.index(pos_feat)
+                        w_out[fi] = max(flr, float(w_out[fi]))
+                return w_out
 
             best_inner_brier = 999.0
             best_l2 = 2.5
@@ -902,20 +911,32 @@ class OnlineTradingModelLearner:
             top_mask = best_val_probs >= med_p
             top_wr = float(np.mean(y_val[top_mask]) * 100.0) if np.any(top_mask) else val_acc
             top_avg_r = float(np.mean(r_val[top_mask])) if np.any(top_mask) else 0.0
+            base_val_wr = float(np.mean(y_val) * 100.0)
+            base_val_avg_r = float(np.mean(r_val))
 
             brier_ci = self._bootstrap_brier_ci(best_val_probs, y_val)
 
-            # 6. STRICT SAFETY PROMOTION GATE & REFIT ON RICH MODEL SAMPLES
-            # Promote when strictly better than min(naive, heuristic), OR when substantially more calibrated
-            # than the live heuristic (by >= 0.015 Brier) without exceeding naive base-rate noise (+0.008).
+            # 6. STRICT SAFETY PROMOTION GATE (Calibration + Positive Out-of-Sample Ranking Discrimination!)
+            # Never promote a model whose top-half predictions underperform the validation base win rate or avg R!
+            has_positive_ranking = (top_wr >= base_val_wr) and (top_avg_r >= base_val_avg_r - 0.02)
             promote_linear = bool(
                 len(val_rows) >= 6
+                and has_positive_ranking
                 and (
                     best_brier <= (baseline_brier - 0.002)
                     or (best_brier <= (heur_brier - 0.015) and best_brier <= (naive_brier + 0.008))
                 )
             )
-            promote_ridge = bool(len(val_rows) >= 6 and best_r_mae <= (baseline_r_mae - 0.01))
+            top_r_mask = best_val_r >= float(np.median(best_val_r))
+            top_r_avg = float(np.mean(r_val[top_r_mask])) if np.any(top_r_mask) else base_val_avg_r
+            promote_ridge = bool(
+                len(val_rows) >= 6
+                and top_r_avg >= base_val_avg_r
+                and best_r_mae <= (baseline_r_mae - 0.01)
+            )
+
+            # Refit deployment Empirical-Bayes slice posteriors strictly AFTER out-of-sample validation gate
+            self._update_empirical_bayes_slices(samples)
 
             X_all_raw = np.vstack([features_dict_to_vector(r["features"]) for r in model_samples])
             y_all = np.array([float(r["win"]) for r in model_samples], dtype=np.float64)
@@ -933,13 +954,8 @@ class OnlineTradingModelLearner:
             )
             final_w, final_b = fit_l2_logistic_irls(X_all_std, y_all, l2_reg=best_l2, sample_weights=sw_all)
             final_rw, final_rb = fit_l2_ridge(X_all_std, r_all, l2_reg=best_ridge_l2, sample_weights=sw_all)
-            # Domain sign guardrail on small/medium samples: prevent noisy inversion of walk-forward or confluence
-            if n_mod < 150:
-                for pos_feat in ("wf_posterior", "confluence_norm", "edge_spread_norm"):
-                    if pos_feat in FEATURE_NAMES:
-                        fi = FEATURE_NAMES.index(pos_feat)
-                        final_w[fi] = max(-0.04, float(final_w[fi]))
-                        final_rw[fi] = max(-0.04, float(final_rw[fi]))
+            final_w = _apply_sign_guard(final_w)
+            final_rw = _apply_sign_guard(final_rw)
 
             self.scaler_mean = full_mean
             self.scaler_std = full_std

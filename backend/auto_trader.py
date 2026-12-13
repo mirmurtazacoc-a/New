@@ -84,7 +84,7 @@ def size_micro_account_trade(
 
     side = "LONG" if entry_price > stop_loss else "SHORT"
     stop_dist = abs(entry_price - stop_loss)
-    min_safe_stop = max(entry_price * 0.0052, 20.0 * tick_size)
+    min_safe_stop = max(entry_price * 0.0062, 20.0 * tick_size)
     if stop_dist < min_safe_stop:
         return {
             "eligible": False,
@@ -888,7 +888,14 @@ class MicroAutoScalpBot:
             vol_mult = max(float(sig.get("rvol", 1.0) or 1.0), float(sym_st.get("vol_pace_5m_mult", 1.0) or 1.0))
             is_decoupled_mover = vol_mult >= 2.2
             sig_wr = sig.get("whale_reversal") or {}
-            has_whale_top_rev = sig_wr.get("signal") == "TOP_REVERSAL" and int(sig_wr.get("score", 0) or 0) >= 68
+            has_whale_top_rev = sig_wr.get("signal") == "TOP_REVERSAL" and int(sig_wr.get("score", 0) or 0) >= 78
+            # v4.1 Auto-Bot 5m Spring Guard: 5m WHALE BOTTOM SPRING went 23.5% WR (-$4.58) — require strong volume & >=65% win prob!
+            if (
+                str(sig.get("timeframe", "")) == "5m"
+                and "WHALE" in str(sig.get("archetype", "")).upper()
+                and (vol_mult < 1.65 or float(sig.get("win_prob_pct", 0.0) or 0.0) < 65.0)
+            ):
+                continue
 
             # BTC Market-Regime Guard: block fighting active BTC uptrend/impulse on correlated beta altcoins unless confirmed Whale Top Reversal
             sig_side = str(sig.get("side", "LONG")).upper()
@@ -1426,7 +1433,8 @@ class MicroAutoScalpBot:
             "closed_ms": now_ms,
         }
         self.trade_history.insert(0, rec)
-        if reason != "KILL_SWITCH_FLATTEN":
+        # Keep $10 3m/5m bot exits isolated from the 15m/5m Predicted Trades ML calibration ledger unless explicitly enabled
+        if reason != "KILL_SWITCH_FLATTEN" and bool(self.settings.get("feed_shared_ml_ledger", False)):
             try:
                 self.learner.record_bot_trade(ot, final_leg_net_pnl_usd=net_pnl, closed_ms=now_ms, auto_retrain=True)
             except Exception as exc:

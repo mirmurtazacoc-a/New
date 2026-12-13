@@ -162,7 +162,22 @@
         }
       });
 
-      // Overlay checkboxes
+      // Overlay checkboxes + localStorage persistence
+      const savedPrefs = (() => {
+        try {
+          return JSON.parse(localStorage.getItem('perppulse_prefs_v4') || '{}') || {};
+        } catch (_e) {
+          return {};
+        }
+      })();
+      const savePref = (k, v) => {
+        try {
+          savedPrefs[k] = v;
+          localStorage.setItem('perppulse_prefs_v4', JSON.stringify(savedPrefs));
+        } catch (_e) {}
+      };
+      this._savePref = savePref;
+
       const map = {
         'tog-vp': 'vp',
         'tog-ob': 'ob',
@@ -176,9 +191,54 @@
       for (const [id, key] of Object.entries(map)) {
         const el = document.getElementById(id);
         if (el) {
-          el.addEventListener('change', () => window.PerpPulseCharts.setToggle(key, el.checked));
+          if (typeof savedPrefs[id] === 'boolean') {
+            el.checked = savedPrefs[id];
+            window.PerpPulseCharts.setToggle(key, el.checked);
+          }
+          el.addEventListener('change', () => {
+            savePref(id, el.checked);
+            window.PerpPulseCharts.setToggle(key, el.checked);
+          });
         }
       }
+
+      // Restore & persist Equity / Risk % sizer inputs across reloads
+      for (const id of ['calc-equity', 'calc-risk-pct', 'sc-equity', 'sc-risk-pct']) {
+        const inp = document.getElementById(id);
+        if (inp) {
+          if (savedPrefs[id] !== undefined && savedPrefs[id] !== '') inp.value = savedPrefs[id];
+          inp.addEventListener('change', () => savePref(id, inp.value));
+        }
+      }
+
+      // Power-Trader Keyboard Shortcuts (ignored while typing in form inputs)
+      document.addEventListener('keydown', (ev) => {
+        const tag = (ev.target?.tagName || '').toUpperCase();
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || ev.ctrlKey || ev.metaKey || ev.altKey) {
+          if (ev.key === 'Escape') {
+            document.getElementById('symbol-dropdown')?.classList.add('hidden');
+            ev.target?.blur?.();
+          }
+          return;
+        }
+        if (ev.key === '/') {
+          ev.preventDefault();
+          const sInp = document.getElementById('symbol-search-input');
+          sInp?.focus();
+          sInp?.select();
+        } else if (ev.key === '1') {
+          this.switchWorkspaceTab('tf1h');
+        } else if (ev.key === '2') {
+          this.switchWorkspaceTab('tf15m');
+        } else if (ev.key === '3') {
+          this.switchWorkspaceTab('tf5m');
+        } else if (ev.key === '4') {
+          this.switchWorkspaceTab('tf3m');
+        } else if (ev.key === 'Escape') {
+          document.getElementById('symbol-dropdown')?.classList.add('hidden');
+          document.getElementById('radar-drawer')?.classList.remove('mobile-radar-open');
+        }
+      });
 
       // Play A / Play B tabs + Live Dollar Payoff Preview + Global 1-Click Copy
       document.getElementById('tab-play-a')?.addEventListener('click', () => this.selectPlay('A', true));
@@ -339,15 +399,15 @@
       const prec = this.snapshot?.meta?.pricePrecision ?? sig.price_precision ?? 4;
       const fmtS = (v) => (Number.isFinite(Number(v)) ? Number(v).toFixed(prec) : '');
       if (this._isScalpActive()) {
-        window.PerpPulseScalpTab.setPinnedSignal(sig);
         window.PerpPulseScalpTab.selectPlay(playKey, false);
+        window.PerpPulseScalpTab.setPinnedSignal(sig);
         document.getElementById('sc-entry').value = fmtS(sig.entry_price);
         document.getElementById('sc-sl').value = fmtS(sig.active_stop_loss || sig.stop_loss);
         document.getElementById('sc-tp').value = fmtS(sig.tp2);
         window.PerpPulseScalpTab.recalculateSizer();
       } else {
-        window.PerpPulseCharts.setPinnedSignal(sig);
         this.selectPlay(playKey, false);
+        window.PerpPulseCharts.setPinnedSignal(sig);
         document.getElementById('calc-entry').value = fmtS(sig.entry_price);
         document.getElementById('calc-sl').value = fmtS(sig.active_stop_loss || sig.stop_loss);
         window.PerpPulseRiskCalc.recalculate();
@@ -1403,7 +1463,11 @@
       const text = `${alert.symbol} — ${alert.alert_type.replace(/_/g, ' ')}${detail}`;
       this._showToast(text, alert.symbol);
       if (this.audioEnabled) {
-        const toneType = alert.alert_type === 'IGNITING_LONG' ? 'SHORT_SQUEEZE' : alert.alert_type === 'DUMPING_SHORT' ? 'LONG_SQUEEZE' : alert.alert_type;
+        const toneType = (alert.alert_type === 'IGNITING_LONG' || alert.alert_type === 'PRE_PUMP_LONG')
+          ? 'SHORT_SQUEEZE'
+          : (alert.alert_type === 'DUMPING_SHORT' || alert.alert_type === 'PRE_DUMP_SHORT')
+            ? 'LONG_SQUEEZE'
+            : alert.alert_type;
         this._playTone(toneType);
       }
       if (this.notifEnabled && 'Notification' in window && Notification.permission === 'granted') {

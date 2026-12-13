@@ -1246,6 +1246,9 @@
       if (this.toggles.smc && renderer && panel.tfData.structure?.whale_reversals) {
         renderer.drawWhaleReversals(ctx, series, timeScale, panel.tfData.structure.whale_reversals, plotW, plotH);
       }
+      if (this.toggles.liq && renderer?.drawWhaleWalls && this.snapshot?.microstructure) {
+        renderer.drawWhaleWalls(ctx, series, this.snapshot.microstructure, plotW, plotH, this.snapshot?.meta?.pricePrecision ?? 4);
+      }
       if (this.toggles.smc && panel.tfData.structure?.bos_choch) {
         for (const ev of panel.tfData.structure.bos_choch) {
           const y = series.priceToCoordinate(ev.price);

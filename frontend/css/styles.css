@@ -1354,7 +1354,19 @@ body {
 .main-nav-tab.active[data-tab="predictions"] {
   background: #0ecb81;
   color: #0b0e11;
-  border-color: #0ecb81;
+  border-color: #0ecb81 !important;
+}
+
+.main-nav-tab.active[data-tab="majors"] {
+  background: #38bdf8;
+  color: #0b0e11;
+  border-color: #38bdf8 !important;
+}
+
+.main-nav-tab.active[data-tab="movers"] {
+  background: #2aff9e;
+  color: #0b0e11;
+  border-color: #2aff9e !important;
 }
 
 .main-nav-tab.active[data-tab="squeezes"] {
@@ -3183,7 +3195,8 @@ body {
 
   /* 5. Touch-Friendly Controls, Narrow-Phone Cards & Grids (360px-430px safe!) */
   .pred-cards-grid,
-  .bot-slots-grid {
+  .bot-slots-grid,
+  .sqz-cards-scroll {
     grid-template-columns: 1fr !important;
   }
 

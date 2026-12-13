@@ -1,7 +1,7 @@
-/* PerpPulse v3.7 Minimal Network-First Service Worker (Enables Android/iOS PWA Install without caching stale market data) */
-const SW_VERSION = 'perppulse-v3.7';
+/* PerpPulse v4.2 Safe Same-Origin Pass-Through Service Worker */
+const SW_VERSION = 'perppulse-v4.2';
 
-self.addEventListener('install', (event) => {
+self.addEventListener('install', () => {
   self.skipWaiting();
 });
 
@@ -10,7 +10,26 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  // Strictly pass through all requests to live network so prices, signals, and WebSockets are never stale.
-  if (event.request.method !== 'GET') return;
-  event.respondWith(fetch(event.request));
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  if (req.cache === 'only-if-cached' && req.mode !== 'same-origin') return;
+  if (req.headers.has('range')) return;
+
+  let url;
+  try {
+    url = new URL(req.url);
+  } catch (_err) {
+    return;
+  }
+  // Never intercept cross-origin CDNs/fonts (unpkg, Google Fonts) or WebSocket upgrades
+  if (url.origin !== self.location.origin || url.pathname === '/ws') return;
+
+  event.respondWith(
+    fetch(req).catch(() =>
+      new Response(JSON.stringify({ offline: true, error: 'Network unavailable' }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    )
+  );
 });

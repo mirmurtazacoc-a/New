@@ -301,6 +301,10 @@ class PerpPulseHub:
             "pinned": sym in self.radar.pinned_symbols,
             "squeeze_intel": squeeze_intel,
             "coin_intel": coin_intel,
+            "orderbook_walls": {
+                "bid_walls": (ob_snap.get("significant_bid_walls") or [])[:4],
+                "ask_walls": (ob_snap.get("significant_ask_walls") or [])[:4],
+            },
             "ticker": {
                 "last_price": current_price,
                 "change_24h_pct": float(t24.get("change_24h_pct", radar_st.get("change_24h_pct", 0.0))),
@@ -647,12 +651,14 @@ def create_app() -> web.Application:
         return web.FileResponse(config.FRONTEND_DIR / "movers.html")
 
     async def handle_movers_api(request: web.Request) -> web.Response:
-        mv = float(request.query.get("min_vol", "1500000") or 1_500_000.0)
+        raw_mv = request.query.get("min_vol")
+        mv = float(raw_mv) if raw_mv not in (None, "") else 0.0
         return web.json_response(hub.movers.get_session_snapshot(min_vol_usdt=mv))
 
     async def handle_movers_scan(request: web.Request) -> web.Response:
-        mv = float(request.query.get("min_vol", "1500000") or 1_500_000.0)
-        await hub.movers.refresh_top_candidates_once(max_fetch=24)
+        raw_mv = request.query.get("min_vol")
+        mv = float(raw_mv) if raw_mv not in (None, "") else 0.0
+        await hub.movers.refresh_top_candidates_once(max_fetch=28)
         return web.json_response(hub.movers.get_session_snapshot(min_vol_usdt=mv))
 
     async def handle_majors_api(request: web.Request) -> web.Response:
@@ -751,6 +757,8 @@ def create_app() -> web.Application:
                     "tracked_market_symbols": len(hub.radar.market_state),
                     "active_roster_count": len(hub.radar.active_roster),
                     "subscribed_15m_count": len(hub.radar.subscribed_15m),
+                    "movers_5m_buffers_count": len(hub.movers.kline_5m_buffers),
+                    "movers_oi_rings_count": len(hub.movers.oi_rings),
                     "frame_counts": hub.radar.frame_counts,
                     "tier1_url": hub.radar.tier1_connected_url,
                     "tier2_url": hub.radar.tier2_connected_url,
@@ -1023,7 +1031,7 @@ def create_app() -> web.Application:
                     elif action == "set_active_tab":
                         tab = str(payload.get("tab", "swing")).lower()
                         hub.ws_client_tabs[ws] = (
-                            tab if tab in ("swing", "scalp", "predictions", "movers", "squeezes", "autobot") else "swing"
+                            tab if tab in ("swing", "scalp", "predictions", "majors", "movers", "squeezes", "autobot") else "swing"
                         )
                         await hub.sync_scalp_stream_state()
                         await ws.send_json(

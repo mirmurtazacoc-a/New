@@ -153,6 +153,102 @@ def compute_session_vwap_bands(candles: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def equiv_8h_funding(funding_rate_pct: float, funding_interval_hours: int = 8) -> float:
+    """Normalize 1h / 4h / 8h funding rate percentage to an 8h-equivalent carry intensity."""
+    iv = max(1, int(funding_interval_hours or 8))
+    return round(float(funding_rate_pct or 0.0) * (8.0 / float(iv)), 5)
+
+
+def compute_adx_and_chop(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    period: int = 14,
+) -> Dict[str, Any]:
+    """Compute Wilder's ADX(14) and Choppiness Index CHOP(14) to classify TRENDING vs CHOPPY vs TRANSITION regimes."""
+    n = len(closes)
+    if n < period + 2:
+        return {"adx14": 20.0, "plus_di": 20.0, "minus_di": 20.0, "chop14": 50.0, "vol_regime": "TRANSITION"}
+
+    tr = np.zeros(n, dtype=float)
+    plus_dm = np.zeros(n, dtype=float)
+    minus_dm = np.zeros(n, dtype=float)
+    tr[0] = highs[0] - lows[0]
+    for i in range(1, n):
+        up_move = float(highs[i] - highs[i - 1])
+        dn_move = float(lows[i - 1] - lows[i])
+        plus_dm[i] = up_move if (up_move > dn_move and up_move > 0.0) else 0.0
+        minus_dm[i] = dn_move if (dn_move > up_move and dn_move > 0.0) else 0.0
+        tr[i] = max(
+            float(highs[i] - lows[i]),
+            abs(float(highs[i] - closes[i - 1])),
+            abs(float(lows[i] - closes[i - 1])),
+        )
+
+    # Wilder smoothing
+    atr_s = float(np.sum(tr[1 : period + 1]))
+    pdm_s = float(np.sum(plus_dm[1 : period + 1]))
+    mdm_s = float(np.sum(minus_dm[1 : period + 1]))
+    dx_vals: List[float] = []
+    p_di = 20.0
+    m_di = 20.0
+    for i in range(period + 1, n):
+        atr_s = atr_s - (atr_s / period) + float(tr[i])
+        pdm_s = pdm_s - (pdm_s / period) + float(plus_dm[i])
+        mdm_s = mdm_s - (mdm_s / period) + float(minus_dm[i])
+        if atr_s > 1e-12:
+            p_di = 100.0 * (pdm_s / atr_s)
+            m_di = 100.0 * (mdm_s / atr_s)
+            di_sum = p_di + m_di
+            dx_vals.append(100.0 * abs(p_di - m_di) / di_sum if di_sum > 1e-12 else 0.0)
+
+    adx_now = float(np.mean(dx_vals[-period:])) if dx_vals else 20.0
+    if len(dx_vals) >= period:
+        adx_val = float(np.mean(dx_vals[:period]))
+        for d in dx_vals[period:]:
+            adx_val = ((adx_val * (period - 1)) + d) / period
+        adx_now = adx_val
+
+    # Choppiness Index CHOP(14) = 100 * log10(sum(TR_14) / (HH_14 - LL_14)) / log10(14)
+    sum_tr14 = float(np.sum(tr[-period:]))
+    hh14 = float(np.max(highs[-period:]))
+    ll14 = float(np.min(lows[-period:]))
+    rng14 = hh14 - ll14
+    if rng14 > 1e-12 and sum_tr14 > 0:
+        chop_now = float(np.clip(100.0 * math.log10(max(sum_tr14 / rng14, 1.0)) / math.log10(period), 0.0, 100.0))
+    else:
+        chop_now = 65.0
+
+    if adx_now >= 24.0 and chop_now <= 52.0:
+        regime = "TRENDING"
+    elif adx_now <= 18.0 or chop_now >= 61.8:
+        regime = "CHOPPY"
+    else:
+        regime = "TRANSITION"
+
+    return {
+        "adx14": round(adx_now, 1),
+        "plus_di": round(p_di, 1),
+        "minus_di": round(m_di, 1),
+        "chop14": round(chop_now, 1),
+        "vol_regime": regime,
+    }
+
+
+def compute_anchored_vwap(candles: List[Dict[str, Any]], anchor_idx: int) -> Optional[float]:
+    """Compute Event-Anchored VWAP (AVWAP) starting from a structural swing/impulse bar index."""
+    if not candles or anchor_idx < 0 or anchor_idx >= len(candles):
+        return None
+    cum_pv = 0.0
+    cum_v = 0.0
+    for c in candles[anchor_idx:]:
+        tp = (float(c["high"]) + float(c["low"]) + float(c["close"])) / 3.0
+        vol = max(float(c.get("volume", 0.0) or 0.0), 0.0)
+        cum_pv += tp * vol
+        cum_v += vol
+    return (cum_pv / cum_v) if cum_v > 0 else float(candles[-1]["close"])
+
+
 def _series_points(candles: List[Dict[str, Any]], arr: np.ndarray) -> List[Dict[str, float]]:
     pts: List[Dict[str, float]] = []
     for c, val in zip(candles, arr):
@@ -649,11 +745,12 @@ def detect_whale_reversals(
                     for k in range(win_start, i + 1)
                 )
                 win_delta_sum = float(np.sum(deltas[win_start : i + 1]))
-                if win_hi > lvl * 1.0005 and cl < lvl:
+                sweep_depth_top = win_hi - lvl
+                if sweep_depth_top >= max(0.22 * atr_val, lvl * 0.0012) and cl < lvl and win_rvol >= 1.75:
                     trap_bars = (i - win_start) + 1
                     ask_absorption = (win_delta_sum <= 0.0) or (bar_delta < 0.0)
-                    has_rejection = (upper_wick_r >= 0.36) or bear_engulf or (cl < op and win_rvol >= 1.35)
-                    if ask_absorption or has_rejection:
+                    has_rejection = (upper_wick_r >= 0.36) or bear_engulf or (cl < op and (lvl - cl) >= 0.15 * atr_val)
+                    if ask_absorption and has_rejection:
                         sc = 56
                         confs: List[str] = []
                         if trap_bars >= 2:
@@ -756,11 +853,12 @@ def detect_whale_reversals(
                     for k in range(win_start, i + 1)
                 )
                 win_delta_sum = float(np.sum(deltas[win_start : i + 1]))
-                if win_lo < lvl * 0.9995 and cl > lvl:
+                sweep_depth_bot = lvl - win_lo
+                if sweep_depth_bot >= max(0.22 * atr_val, lvl * 0.0012) and cl > lvl and win_rvol >= 1.75:
                     trap_bars = (i - win_start) + 1
                     bid_absorption = (win_delta_sum >= 0.0) or (bar_delta > 0.0)
-                    has_reclaim = (lower_wick_r >= 0.36) or bull_engulf or (cl > op and win_rvol >= 1.35)
-                    if bid_absorption or has_reclaim:
+                    has_reclaim = (lower_wick_r >= 0.36) or bull_engulf or (cl > op and (cl - lvl) >= 0.15 * atr_val)
+                    if bid_absorption and has_reclaim:
                         sc = 56
                         confs = []
                         if trap_bars >= 2:
@@ -850,7 +948,7 @@ def detect_whale_reversals(
                 events.append(matched_bot)
 
     events = events[-6:]
-    recent_active = [ev for ev in events if ev["bars_ago"] <= 8 and ev["score"] >= 60]
+    recent_active = [ev for ev in events if ev["bars_ago"] <= 5 and ev["score"] >= 68]
     active = max(recent_active, key=lambda e: (e["index"], e["score"])) if recent_active else None
     if not active:
         return {**empty, "events": events}
@@ -1037,59 +1135,136 @@ def detect_fvgs(candles: List[Dict[str, Any]], max_zones: int = 6) -> List[Dict[
         c2_hi = float(c2["high"])
         c2_lo = float(c2["low"])
 
-        # Bullish FVG: candle[i].low > candle[i-2].high
+        # Bullish FVG: candle[i].low > candle[i-2].high (retire >=75% filled; track 50% CE + Inversion FVG on clean body break!)
         if c2_lo > c0_hi:
-            gap_bot = c0_hi
-            gap_top = c2_lo
+            orig_bot = c0_hi
+            orig_top = c2_lo
+            gap_bot = orig_bot
+            gap_top = orig_top
+            orig_gap = gap_top - gap_bot
+            ce_50 = (orig_bot + orig_top) / 2.0
+            ce_tested = False
             filled = False
+            broken_close_idx = -1
             for j in range(i + 1, n):
                 sub_lo = float(candles[j]["low"])
+                sub_cl = float(candles[j]["close"])
+                if sub_lo <= ce_50:
+                    ce_tested = True
+                if sub_cl < orig_bot:
+                    broken_close_idx = j
+                    filled = True
+                    break
                 if sub_lo <= gap_bot:
                     filled = True
                     break
                 if sub_lo < gap_top:
-                    gap_top = sub_lo  # Track remaining unmitigated imbalance
-            if not filled and (gap_top - gap_bot) > 0:
+                    gap_top = sub_lo
+                    if (gap_top - gap_bot) < 0.25 * orig_gap:
+                        filled = True
+                        break
+            if not filled and (gap_top - gap_bot) >= 0.25 * orig_gap:
                 active_fvgs.append(
                     {
                         "type": "BULL_FVG",
                         "direction": "BULL",
+                        "is_inversion": False,
                         "bottom": gap_bot,
                         "top": gap_top,
                         "mid": (gap_bot + gap_top) / 2.0,
+                        "ce_50": ce_50,
+                        "ce_tested": ce_tested,
                         "start_time": int(c1["time"]),
                         "end_time": int(candles[-1]["time"]),
                         "bars_ago": (n - 1) - i,
-                        "label": "Bull FVG",
+                        "label": "Bull FVG (CE)" if ce_tested else "Bull FVG",
                     }
                 )
+            elif broken_close_idx >= 0 and ((n - 1) - broken_close_idx) <= 16:
+                # Check if Bearish Inversion FVG (failed Bull FVG) is still respected (no close back above orig_top)
+                ifvg_alive = all(float(candles[k]["close"]) <= orig_top for k in range(broken_close_idx + 1, n))
+                if ifvg_alive and float(candles[-1]["close"]) <= orig_top:
+                    active_fvgs.append(
+                        {
+                            "type": "BEAR_IFVG",
+                            "direction": "BEAR",
+                            "is_inversion": True,
+                            "bottom": orig_bot,
+                            "top": orig_top,
+                            "mid": ce_50,
+                            "ce_50": ce_50,
+                            "ce_tested": True,
+                            "start_time": int(candles[broken_close_idx]["time"]),
+                            "end_time": int(candles[-1]["time"]),
+                            "bars_ago": (n - 1) - broken_close_idx,
+                            "label": "Bear IFVG ↓",
+                        }
+                    )
 
-        # Bearish FVG: candle[i].high < candle[i-2].low
+        # Bearish FVG: candle[i].high < candle[i-2].low (retire >=75% filled; track 50% CE + Bullish IFVG on clean body break!)
         elif c2_hi < c0_lo:
-            gap_bot = c2_hi
-            gap_top = c0_lo
+            orig_bot_b = c2_hi
+            orig_top_b = c0_lo
+            gap_bot = orig_bot_b
+            gap_top = orig_top_b
+            orig_gap_b = gap_top - gap_bot
+            ce_50_b = (orig_bot_b + orig_top_b) / 2.0
+            ce_tested_b = False
             filled = False
+            broken_close_idx_b = -1
             for j in range(i + 1, n):
                 sub_hi = float(candles[j]["high"])
+                sub_cl = float(candles[j]["close"])
+                if sub_hi >= ce_50_b:
+                    ce_tested_b = True
+                if sub_cl > orig_top_b:
+                    broken_close_idx_b = j
+                    filled = True
+                    break
                 if sub_hi >= gap_top:
                     filled = True
                     break
                 if sub_hi > gap_bot:
                     gap_bot = sub_hi
-            if not filled and (gap_top - gap_bot) > 0:
+                    if (gap_top - gap_bot) < 0.25 * orig_gap_b:
+                        filled = True
+                        break
+            if not filled and (gap_top - gap_bot) >= 0.25 * orig_gap_b:
                 active_fvgs.append(
                     {
                         "type": "BEAR_FVG",
                         "direction": "BEAR",
+                        "is_inversion": False,
                         "bottom": gap_bot,
                         "top": gap_top,
                         "mid": (gap_bot + gap_top) / 2.0,
+                        "ce_50": ce_50_b,
+                        "ce_tested": ce_tested_b,
                         "start_time": int(c1["time"]),
                         "end_time": int(candles[-1]["time"]),
                         "bars_ago": (n - 1) - i,
-                        "label": "Bear FVG",
+                        "label": "Bear FVG (CE)" if ce_tested_b else "Bear FVG",
                     }
                 )
+            elif broken_close_idx_b >= 0 and ((n - 1) - broken_close_idx_b) <= 16:
+                ifvg_alive_b = all(float(candles[k]["close"]) >= orig_bot_b for k in range(broken_close_idx_b + 1, n))
+                if ifvg_alive_b and float(candles[-1]["close"]) >= orig_bot_b:
+                    active_fvgs.append(
+                        {
+                            "type": "BULL_IFVG",
+                            "direction": "BULL",
+                            "is_inversion": True,
+                            "bottom": orig_bot_b,
+                            "top": orig_top_b,
+                            "mid": ce_50_b,
+                            "ce_50": ce_50_b,
+                            "ce_tested": True,
+                            "start_time": int(candles[broken_close_idx_b]["time"]),
+                            "end_time": int(candles[-1]["time"]),
+                            "bars_ago": (n - 1) - broken_close_idx_b,
+                            "label": "Bull IFVG ↑",
+                        }
+                    )
 
     return active_fvgs[-max_zones:]
 
@@ -1202,22 +1377,26 @@ def detect_order_blocks(
                     elif broken_down_idx < 0:
                         in_zone = bot <= last_close <= top
                         is_fresh = retests == 0 and mitigated_pct < 5.0
-                        status = "IN_ZONE" if in_zone else ("FRESH" if is_fresh else "MITIGATED")
+                        is_exhausted = mitigated_pct >= 72.0 or retests >= 3
+                        status = "EXHAUSTED" if is_exhausted else ("IN_ZONE" if in_zone else ("FRESH" if is_fresh else "MITIGATED"))
                         strength = int(
                             min(
                                 98,
-                                round(
-                                    62
-                                    + min(16.0, disp_mult * 5.5)
-                                    + (9 if has_fvg else 0)
-                                    + (7 if has_bos else 0)
-                                    + (6 if is_fresh else -min(10.0, mitigated_pct * 0.10))
-                                    + recency_bonus
+                                max(
+                                    35,
+                                    round(
+                                        62
+                                        + min(16.0, disp_mult * 5.5)
+                                        + (9 if has_fvg else 0)
+                                        + (7 if has_bos else 0)
+                                        + (6 if is_fresh else (-22.0 if is_exhausted else -min(12.0, mitigated_pct * 0.14)))
+                                        + recency_bonus
+                                    ),
                                 ),
                             )
                         )
                         tag_fvg = "+FVG " if has_fvg else ""
-                        st_txt = "Active" if in_zone else ("Fresh" if is_fresh else f"{mitigated_pct:.0f}% Mit")
+                        st_txt = "Spent" if is_exhausted else ("Active" if in_zone else ("Fresh" if is_fresh else f"{mitigated_pct:.0f}% Mit"))
                         raw_blocks.append(
                             {
                                 "type": "BULL_OB",
@@ -1308,22 +1487,26 @@ def detect_order_blocks(
                     elif broken_up_idx < 0:
                         in_zone_b = bot <= last_close <= top
                         is_fresh_b = retests_b == 0 and mitigated_pct_b < 5.0
-                        status_b = "IN_ZONE" if in_zone_b else ("FRESH" if is_fresh_b else "MITIGATED")
+                        is_exhausted_b = mitigated_pct_b >= 72.0 or retests_b >= 3
+                        status_b = "EXHAUSTED" if is_exhausted_b else ("IN_ZONE" if in_zone_b else ("FRESH" if is_fresh_b else "MITIGATED"))
                         strength_b = int(
                             min(
                                 98,
-                                round(
-                                    62
-                                    + min(16.0, disp_mult_b * 5.5)
-                                    + (9 if has_fvg_b else 0)
-                                    + (7 if has_bos_b else 0)
-                                    + (6 if is_fresh_b else -min(10.0, mitigated_pct_b * 0.10))
-                                    + recency_bonus_b
+                                max(
+                                    35,
+                                    round(
+                                        62
+                                        + min(16.0, disp_mult_b * 5.5)
+                                        + (9 if has_fvg_b else 0)
+                                        + (7 if has_bos_b else 0)
+                                        + (6 if is_fresh_b else (-22.0 if is_exhausted_b else -min(12.0, mitigated_pct_b * 0.14)))
+                                        + recency_bonus_b
+                                    ),
                                 ),
                             )
                         )
                         tag_fvg_b = "+FVG " if has_fvg_b else ""
-                        st_txt_b = "Active" if in_zone_b else ("Fresh" if is_fresh_b else f"{mitigated_pct_b:.0f}% Mit")
+                        st_txt_b = "Spent" if is_exhausted_b else ("Active" if in_zone_b else ("Fresh" if is_fresh_b else f"{mitigated_pct_b:.0f}% Mit"))
                         raw_blocks.append(
                             {
                                 "type": "BEAR_OB",
@@ -1723,7 +1906,15 @@ def analyze_liquidity_map(
     recent_hi_anchor = float(np.max(highs[-min(n, 20) :]))
     recent_lo_anchor = float(np.min(lows[-min(n, 20) :]))
 
-    if timeframe in ("3m", "5m"):
+    # Volatility-normalized leverage brackets: never fabricate 100x/50x pools on high-ATR alts capped at 20x–25x!
+    atr_liq_pct = (atr_val / max(current_price, 1e-12)) * 100.0 if current_price > 0 else 0.5
+    if atr_liq_pct >= 1.25:
+        lev_specs = [
+            ("25x", 0.0360, 74.0),
+            ("20x", 0.0450, 70.0),
+            ("10x", 0.0900, 62.0),
+        ]
+    elif timeframe in ("3m", "5m"):
         lev_specs = [
             ("100x", 0.0085, 68.0),
             ("50x", 0.0175, 74.0),
@@ -2008,20 +2199,22 @@ def analyze_timeframe(
         if lightweight
         else compute_session_vwap_bands(candles)
     )
-    whale_reversals = (
-        {"signal": "NONE", "kind": "NONE", "badge": "", "score": 0, "invalidation_px": None, "swept_level": None, "confirmations": [], "summary": "", "events": [], "active": None}
-        if lightweight
-        else detect_whale_reversals(
-            smc_candles,
-            sh,
-            sl,
-            vol_sma20[: len(smc_candles)],
-            rsi14[: len(smc_candles)],
-            atr_now,
-            vwap_bands=vwap_bands,
-            rsi_div=rsi_div,
-            cvd_div=cvd_div,
-        )
+    adx_chop = compute_adx_and_chop(highs, lows, closes, period=14)
+    # Event-Anchored VWAP (AVWAP) from the most recent major structural swing pivot
+    anchor_pivs = sorted(sh[-2:] + sl[-2:], key=lambda p: int(p["index"]))
+    avwap_val = compute_anchored_vwap(candles, int(anchor_pivs[-1]["index"])) if anchor_pivs else None
+    avwap_dist_pct = round(((last_close - avwap_val) / max(avwap_val, 1e-12)) * 100.0, 2) if avwap_val else 0.0
+    # Run detect_whale_reversals in BOTH full and lightweight modes (<0.2ms) so MarketRadar promotes UTAD/Spring coins!
+    whale_reversals = detect_whale_reversals(
+        smc_candles,
+        sh,
+        sl,
+        vol_sma20[: len(smc_candles)],
+        rsi14[: len(smc_candles)],
+        atr_now,
+        vwap_bands=vwap_bands,
+        rsi_div=rsi_div,
+        cvd_div=cvd_div,
     )
 
     return {
@@ -2053,6 +2246,11 @@ def analyze_timeframe(
             "last_close": last_close,
             "bar_change_pct": round(bar_change_pct, 3),
             "trend": structure_trend,
+            "adx14": adx_chop["adx14"],
+            "chop14": adx_chop["chop14"],
+            "vol_regime": adx_chop["vol_regime"],
+            "avwap": avwap_val,
+            "avwap_dist_pct": avwap_dist_pct,
             "ma7": None if np.isnan(ma7[-1]) else float(ma7[-1]),
             "ma25": None if np.isnan(ma25[-1]) else float(ma25[-1]),
             "ma99": None if np.isnan(ma99[-1]) else float(ma99[-1]),
@@ -3265,8 +3463,8 @@ def generate_master_verdict(
         short_pts += 8
         reasons.append(rsi_div["label"])
 
-    # 3b) Order Block (OB) & Volume Profile (POC / VAH / VAL) Confluence
-    obs_15m = st15.get("order_blocks", [])
+    # 3b) Order Block (OB) & Volume Profile (POC / VAH / VAL) Confluence (exclude EXHAUSTED >=72% mitigated / >=3-tap OBs!)
+    obs_15m = [b for b in st15.get("order_blocks", []) if b.get("status") != "EXHAUSTED"]
     bull_obs = [b for b in obs_15m if b.get("direction") == "BULL" and b.get("bottom", 0) <= price * 1.005]
     bear_obs = [b for b in obs_15m if b.get("direction") == "BEAR" and b.get("top", 0) >= price * 0.995]
     for b in bull_obs[:2]:
@@ -3588,16 +3786,36 @@ def generate_master_verdict(
     )
     wr_sig = whale_rev_intel.get("signal", "NONE")
     wr_score = int(whale_rev_intel.get("score", 0) or 0)
-    if wr_sig == "TOP_REVERSAL" and wr_score >= 62:
-        boost = 15 if wr_score >= 76 else 11
+    if wr_sig == "TOP_REVERSAL" and wr_score >= 68:
+        boost = 8 if wr_score >= 80 else 6
         short_pts += boost
         long_pts -= 10
         reasons.insert(0, f"🐋 {whale_rev_intel.get('badge', 'WHALE TOP REVERSAL')} ({wr_score}): {whale_rev_intel.get('summary', '')}")
-    elif wr_sig == "BOTTOM_REVERSAL" and wr_score >= 62:
-        boost = 15 if wr_score >= 76 else 11
+    elif wr_sig == "BOTTOM_REVERSAL" and wr_score >= 68:
+        boost = 8 if wr_score >= 80 else 6
         long_pts += boost
         short_pts -= 10
         reasons.insert(0, f"🐋 {whale_rev_intel.get('badge', 'WHALE BOTTOM REVERSAL')} ({wr_score}): {whale_rev_intel.get('summary', '')}")
+
+    # v4.0 ADX(14) + CHOP(14) Regime Routing:
+    # Penalize chasing trend continuations during sideways CHOP; boost confirmed reversals in CHOP and aligned trends in high-ADX!
+    vol_reg_15 = str(s15.get("vol_regime", "TRANSITION"))
+    adx_15 = float(s15.get("adx14", 20.0) or 20.0)
+    chop_15 = float(s15.get("chop14", 50.0) or 50.0)
+    if vol_reg_15 == "CHOPPY":
+        if wr_sig == "TOP_REVERSAL" and wr_score >= 62:
+            short_pts += 4
+        elif wr_sig == "BOTTOM_REVERSAL" and wr_score >= 62:
+            long_pts += 4
+        elif s15.get("local_breakout") != "NONE":
+            long_pts -= 5
+            short_pts -= 5
+            reasons.append(f"⚠️ Sideways Chop Regime (ADX {adx_15:.0f} / CHOP {chop_15:.0f}) — favor sweeps/reversals")
+    elif vol_reg_15 == "TRENDING" and adx_15 >= 26.0:
+        if s15.get("trend") == "UPTREND" and s1h.get("trend") == "UPTREND":
+            long_pts += 4
+        elif s15.get("trend") == "DOWNTREND" and s1h.get("trend") == "DOWNTREND":
+            short_pts += 4
 
     # v3.4 Anti-Climax Exhaustion Guard: conf >= 85 lost -11.63R because lagging indicators peak together at local tops/bottoms
     rsi15_now = float(s15.get("rsi14", 50.0) or 50.0)
@@ -3687,6 +3905,13 @@ def generate_master_verdict(
 
     a_sl_protected = False
     a_sl_guard = "Structural 15m ATR Invalidation Guard"
+    # v3.9: Wire Whale Bottom Reversal wick invalidation_px directly into Play A stop_loss so SL never sits inside Spring wick!
+    if wr_sig == "BOTTOM_REVERSAL" and wr_score >= 62 and whale_rev_intel.get("invalidation_px"):
+        wr_inv_a = float(whale_rev_intel["invalidation_px"])
+        if 0 < wr_inv_a < a_entry_mid and (a_entry_mid - wr_inv_a) <= max(2.25 * atr15, a_entry_mid * 0.020):
+            a_sl = min(a_sl, wr_inv_a)
+            a_sl_protected = True
+            a_sl_guard = f"Protected below {whale_rev_intel.get('badge', 'Whale Spring')} Wick ({_round_tick(wr_inv_a)})"
     for lp in long_liq_pools:
         lp_low = float(lp["band_low"])
         if lp_low > a_entry_low:
@@ -3911,6 +4136,13 @@ def generate_master_verdict(
 
     b_sl_protected = False
     b_sl_guard = "Structural 15m ATR Invalidation Guard"
+    # v3.9: Wire Whale Top Reversal wick invalidation_px directly into Play B stop_loss so SL never sits inside UTAD wick!
+    if wr_sig == "TOP_REVERSAL" and wr_score >= 62 and whale_rev_intel.get("invalidation_px"):
+        wr_inv_b = float(whale_rev_intel["invalidation_px"])
+        if wr_inv_b > b_entry_mid and (wr_inv_b - b_entry_mid) <= max(2.25 * atr15, b_entry_mid * 0.020):
+            b_sl = max(b_sl, wr_inv_b)
+            b_sl_protected = True
+            b_sl_guard = f"Protected above {whale_rev_intel.get('badge', 'Whale UTAD')} Wick ({_round_tick(wr_inv_b)})"
     for sp in short_liq_pools:
         sp_high = float(sp["band_high"])
         if sp_high < b_entry_high:
@@ -4089,8 +4321,13 @@ def generate_master_verdict(
     from backend.signal_predictor import calibrate_setup_prediction, walk_forward_backtest
 
     candles_15m = tf_15m.get("candles", [])
-    wf_long = walk_forward_backtest(candles_15m, side="LONG", horizon_bars=20)
-    wf_short = walk_forward_backtest(candles_15m, side="SHORT", horizon_bars=20)
+    candles_15m_closed = (
+        candles_15m[:-1]
+        if (len(candles_15m) >= 12 and not bool(candles_15m[-1].get("is_closed", True)))
+        else candles_15m
+    )
+    wf_long = walk_forward_backtest(candles_15m_closed, side="LONG", horizon_bars=20)
+    wf_short = walk_forward_backtest(candles_15m_closed, side="SHORT", horizon_bars=20)
     rvol15 = float(s15.get("effective_rvol", s15.get("rvol", 1.0)) or 1.0)
 
     sq_a_adj = (
@@ -4222,8 +4459,9 @@ def generate_master_verdict(
         edge_ok = (
             win_p >= 62.0
             and (not ml_promoted or ml_raw >= 48.0)
-            and not (wf_n_v >= 6 and wf_pf_v < 0.95)
-            and not (wf90_pf_v < 0.85 and wf_pf_v < 1.05)
+            and not (wf_n_v >= 5 and wf_pf_v < 1.08)
+            and not (wf_n_v >= 3 and wf_pf_v < 0.95)
+            and not (wf90_pf_v < 0.88 and wf_pf_v < 1.10)
         )
         edge_detail = f"Win Prob {win_p:.1f}% • 15m PF {wf_pf_v:.2f} • 90D PF {wf90_pf_v:.2f}"
 
@@ -4366,6 +4604,10 @@ def generate_master_verdict(
             "trapped_oi_label": trapped_oi_lbl,
             "oi_washout_regime": oi_washout_reg,
             "whale_reversal": whale_rev_intel,
+            "adx14": adx_15,
+            "chop14": chop_15,
+            "vol_regime": vol_reg_15,
+            "avwap": _round_tick(float(s15["avwap"])) if s15.get("avwap") else None,
         },
         "play_a": play_a,
         "play_b": play_b,

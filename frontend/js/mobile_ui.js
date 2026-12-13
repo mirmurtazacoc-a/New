@@ -33,7 +33,10 @@
   function closeMobileRadar() {
     const drawer = document.getElementById('radar-drawer');
     const radarBtn = document.getElementById('mbn-radar-btn');
-    if (drawer) drawer.classList.remove('mobile-radar-open');
+    if (drawer) {
+      drawer.classList.remove('mobile-radar-open');
+      drawer.classList.remove('collapsed');
+    }
     if (radarBtn) radarBtn.classList.remove('active');
   }
 
@@ -47,6 +50,7 @@
       let isMatch = false;
       if (target === 'tf15m') isMatch = tab === 'tf15m' || tab === 'tf1h';
       else if (target === 'tf5m') isMatch = tab === 'tf5m' || tab === 'tf3m';
+      else if (target === 'majors') isMatch = tab === 'majors' || tab === 'movers';
       else isMatch = target === tab;
       btn.classList.toggle('active', !drawerOpen && isMatch);
     });
@@ -55,6 +59,7 @@
   function syncBadges() {
     const map = [
       ['nav-pred-count', 'mbn-pred-cnt'],
+      ['nav-maj-count', 'mbn-maj-cnt'],
       ['nav-sqz-count', 'mbn-sqz-cnt'],
     ];
     for (const [srcId, dstId] of map) {
@@ -136,14 +141,15 @@
         });
       }
 
-      const toggleBtn = document.getElementById('drawer-toggle-btn');
+      const toggleBtn = document.getElementById('btn-drawer-collapse') || document.getElementById('drawer-toggle-btn');
       if (toggleBtn) {
-        toggleBtn.addEventListener('click', () => {
-          if (isMobile()) {
+        toggleBtn.addEventListener('click', (ev) => {
+          if (isMobile() && drawer.classList.contains('mobile-radar-open')) {
+            ev.stopImmediatePropagation();
             closeMobileRadar();
             syncBottomNavActive();
           }
-        });
+        }, true);
       }
     }
 
@@ -167,7 +173,7 @@
       syncBadges();
       syncBottomNavActive();
     });
-    for (const id of ['nav-pred-count', 'nav-sqz-count', 'main-nav-tabs']) {
+    for (const id of ['nav-pred-count', 'nav-maj-count', 'nav-sqz-count', 'main-nav-tabs']) {
       const el = document.getElementById(id);
       if (el) mo.observe(el, { childList: true, subtree: true, attributes: true, characterData: true });
     }
