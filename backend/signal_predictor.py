@@ -426,9 +426,9 @@ def classify_setup_archetype(
     wr_sig = str(wr.get("signal", "NONE"))
     wr_kind = str(wr.get("kind", "NONE"))
     wr_sc = int(wr.get("score", 0) or 0)
-    if side == "LONG" and wr_sig == "BOTTOM_REVERSAL" and wr_sc >= 62:
+    if side == "LONG" and wr_sig == "BOTTOM_REVERSAL" and wr_sc >= 74:
         return "🐋 CAPITULATION ABSORPTION LONG" if wr_kind == "CAPITULATION_BOTTOM" else "🐋 WHALE BOTTOM SPRING"
-    if side == "SHORT" and wr_sig == "TOP_REVERSAL" and wr_sc >= 62:
+    if side == "SHORT" and wr_sig == "TOP_REVERSAL" and wr_sc >= 76:
         return "🐋 BLOW-OFF TOP SHORT" if wr_kind == "BLOWOFF_TOP" else "🐋 WHALE TOP REVERSAL (UTAD)"
 
     if side == "LONG":
@@ -1082,8 +1082,8 @@ class MarketSignalPredictor:
         has_15m_edge = abs(int(verdict15.get("long_score", 50)) - int(verdict15.get("short_score", 50))) >= 10
         has_open_5m = self._has_open_signal(symbol, "5m") is not None
         if (priority_5m or has_15m_edge or has_open_5m) and not self.client.is_weight_high():
-            k5m = self.mover_engine.get_5m_klines(symbol, min_bars=55) if self.mover_engine is not None else []
-            if len(k5m) < 55:
+            k5m = self.mover_engine.get_5m_klines(symbol, min_bars=150) if self.mover_engine is not None else []
+            if len(k5m) < 150:
                 k5m = await self._get_cached_klines(symbol, "5m", limit=180, ttl_sec=45.0)
             if len(k5m) >= 55:
                 def _compute_5m_eval() -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
@@ -1364,20 +1364,30 @@ class MarketSignalPredictor:
             cycle_phase=str(cyc_90d.get("cycle_phase", "")),
         )
 
-        # Predictable-First Gate C: Require closed-candle BOS/CHoCH or Sweep before catching 90D/Capitulation bottoms,
-        # and stop chasing extended FIRING squeezes far from entry!
+        # Predictable-First Gate C (v4.4): Require closed-candle BOS/CHoCH on 90D/Top reversals & stop -16.72R counter-trend SHORT bleed!
         has_bull_confirm = any(x.get("direction") in ("LONG", "BULL") for x in (struct_15.get("sweeps", [])[-2:] + struct_15.get("bos_choch", [])[-2:]))
-        if archetype in ("💎 90D BOTTOM REVERSAL LONG", "🌱 CAPITULATION REVERSAL LONG"):
+        has_bull_bos_15 = any(x.get("direction") in ("LONG", "BULL") for x in struct_15.get("bos_choch", [])[-2:])
+        has_bear_bos_15 = any(x.get("direction") in ("SHORT", "BEAR") for x in struct_15.get("bos_choch", [])[-2:])
+        trend_4h_15 = str((macro or {}).get("trend_4h", "RANGE"))
+        bias_1d_15 = str((macro or {}).get("bias_1d", "NEUTRAL"))
+        oi_wash_15 = str(dv_15.get("oi_washout_regime", "NEUTRAL"))
+        if archetype == "🌱 CAPITULATION REVERSAL LONG":
             if not has_bull_confirm or summary.get("trend") == "DOWNTREND":
                 return
+        if archetype == "💎 90D BOTTOM REVERSAL LONG":
+            # 90D Bottom Reversal went 1W/3 (-1.15R; 0W/3 Auto-Bot): require actual closed BOS/CHoCH ↑ and non-downtrend 4H (or OI washout)!
+            if not has_bull_bos_15 or summary.get("trend") == "DOWNTREND" or (trend_4h_15 == "DOWNTREND" and oi_wash_15 != "OI_FLUSH_WASHOUT"):
+                return
         if archetype in ("🚀 SHORT SQUEEZE FIRING", "🩸 LONG FLUSH SQUEEZE") and dist_atr > 0.35:
+            return
+        if archetype == "🩸 LONG FLUSH SQUEEZE" and (not has_bear_bos_15 or trend_4h_15 == "UPTREND"):
             return
         # v3.4: Block climax BOS STRUCTURE CONTINUATION (2W/12 = 16.7% WR) unless pulling back near structural zone with calm RSI
         rsi_15_chk = float(summary.get("rsi14", 50.0) or 50.0)
         if archetype == "BOS STRUCTURE CONTINUATION":
-            if dist_atr > 0.35 or (side == "LONG" and rsi_15_chk >= 62.0) or (side == "SHORT" and rsi_15_chk <= 38.0):
+            if dist_atr > 0.30 or (side == "LONG" and rsi_15_chk >= 60.0) or (side == "SHORT" and (rsi_15_chk <= 40.0 or trend_4h_15 != "DOWNTREND")):
                 return
-        # v4.1: Hard Reversal-Conflict Veto + Stop-Distance Sweet-Spot Gate (0.68%..3.20% on 15m)
+        # v4.1+: Hard Reversal-Conflict Veto + Stop-Distance Sweet-Spot Gate (0.68%..3.20% on 15m)
         wr_inst_15 = (verdict_pkg.get("institutional_intel") or {}).get("whale_reversal") or {}
         wr_loc_15 = struct_15.get("whale_reversals") or {}
         wr_sig_15 = str(wr_inst_15.get("signal") or wr_loc_15.get("signal") or "NONE")
@@ -1389,13 +1399,20 @@ class MarketSignalPredictor:
         stop_dist_15_pct = (abs(entry_px - sl_px) / max(entry_px, 1e-12)) * 100.0
         if stop_dist_15_pct < 0.68 or stop_dist_15_pct > 3.20:
             return
-        # Block counter-trend SHORTs when BTC is in UPTREND unless elite confirmed Whale Top Reversal (>=78) or sweep
-        has_whale_top_15 = wr_inst_15.get("signal") == "TOP_REVERSAL" and int(wr_inst_15.get("score", 0) or 0) >= 78
-        if side == "SHORT" and symbol != "BTCUSDT":
-            btc_sync_15 = str((macro or {}).get("btc_sync", "SYNCED"))
-            has_bear_swp_15 = any(x.get("direction") == "SHORT" for x in struct_15.get("sweeps", [])[-2:])
-            if btc_regime in ("STRONG_UPTREND", "UPTREND") and btc_sync_15 != "IDIOSYNCRATIC DUMP" and not has_bear_swp_15 and not has_whale_top_15:
-                return
+        # v4.4 Anti-Top-Picking & Counter-Trend SHORT Shield (stops -16.72R SHORT / -9.60R UTAD / -4.19R EXHAUSTED_TOP bleed):
+        # 1) Never allow a single sweep wick to bypass BTC UPTREND protection!
+        # 2) Top-reversal archetypes (UTAD / EXHAUSTED_TOP / BLOWOFF_TOP) MUST have a closed 15m Bear BOS/CHoCH ↓ AND (4H DOWNTREND or >=82 score).
+        # 3) Counter-trend SHORTs against 4H UPTREND + 1D BULLISH are blocked unless confirmed Bear BOS ↓ + (>=84 reversal or IDIOSYNCRATIC DUMP).
+        if side == "SHORT":
+            if archetype in ("🥀 EXHAUSTED TOP REVERSAL SHORT", "🐋 WHALE TOP REVERSAL (UTAD)", "🐋 BLOW-OFF TOP SHORT"):
+                if not has_bear_bos_15 or (trend_4h_15 != "DOWNTREND" and wr_sc_15 < 82):
+                    return
+            if trend_4h_15 == "UPTREND" and bias_1d_15 == "BULLISH":
+                if not (has_bear_bos_15 and (wr_sc_15 >= 84 or btc_sync_15 == "IDIOSYNCRATIC DUMP")):
+                    return
+            if symbol != "BTCUSDT" and btc_regime in ("STRONG_UPTREND", "UPTREND") and btc_sync_15 != "IDIOSYNCRATIC DUMP":
+                if not (has_bear_bos_15 and wr_sig_15 == "TOP_REVERSAL" and wr_sc_15 >= 84):
+                    return
         # v3.4: Never register a limit signal if live_price has already sliced past entry_price toward stop_loss (falling knife)
         if (side == "LONG" and live_price < entry_px * 0.9975) or (side == "SHORT" and live_price > entry_px * 1.0025):
             return
@@ -1560,9 +1577,11 @@ class MarketSignalPredictor:
         sig_id = existing["id"] if existing else f"{symbol}_{timeframe}_{side}_{now_ms // 1000}"
         dist_entry_pct = round(((entry_px - live_price) / max(live_price, 1e-12)) * 100.0, 2)
         ladder_15 = play.get("entry_ladder") or {
-            "e1_label": "60% Core Entry",
+            "e1_label": "100% Core Entry",
+            "e1_weight": 1.0,
             "e1_price": entry_px,
-            "e2_label": "40% Deep Zone",
+            "e2_label": "Deep Reserve (0%)",
+            "e2_weight": 0.0,
             "e2_price": round(ez[0] if side == "LONG" else ez[1], price_precision),
         }
         risk_15_u = max(abs(entry_px - sl_px), 1e-12)
@@ -1580,7 +1599,7 @@ class MarketSignalPredictor:
 
         record = {
             "id": sig_id,
-            "engine_version": "4.2",
+            "engine_version": "4.4",
             "symbol": symbol,
             "timeframe": timeframe,
             "tab_target": tab_target,
@@ -1793,11 +1812,18 @@ class MarketSignalPredictor:
             if liq_draw == "SHORT_LIQ_MAGNET_UP" and not sl_prot_5m and sq_phase_5m not in ("FIRING_LONG_SQUEEZE", "GETTING_READY_SHORT"):
                 return
 
-        # Hygiene Gate 3: Require closed-candle Sweep or BOS/CHoCH before fading EXHAUSTED tops/bottoms
-        has_bear_struct = any(x.get("direction") in ("SHORT", "BEAR") for x in (st5_struct.get("sweeps", [])[-2:] + st5_struct.get("bos_choch", [])[-2:]))
+        # Hygiene Gate 3 (v4.4): Require closed-candle Bear BOS/CHoCH + HTF alignment on 5m SHORT top-fades
+        has_bear_bos_5m = any(x.get("direction") in ("SHORT", "BEAR") for x in st5_struct.get("bos_choch", [])[-2:])
         has_bull_struct = any(x.get("direction") in ("LONG", "BULL") for x in (st5_struct.get("sweeps", [])[-2:] + st5_struct.get("bos_choch", [])[-2:]))
-        if side == "SHORT" and sq_phase_5m == "EXHAUSTED_UP_SHORT_NEXT" and not has_bear_struct:
-            return
+        trend_4h_5m = str((macro or {}).get("trend_4h", "RANGE"))
+        bias_1d_5m = str((macro or {}).get("bias_1d", "NEUTRAL"))
+        if side == "SHORT":
+            if sq_phase_5m == "EXHAUSTED_UP_SHORT_NEXT" and (not has_bear_bos_5m or (trend_4h_5m != "DOWNTREND" and wr_5m_sc < 82)):
+                return
+            if wr_5m_sig == "TOP_REVERSAL" and not has_bear_bos_5m and trend_4h_5m != "DOWNTREND":
+                return
+            if trend_4h_5m == "UPTREND" and bias_1d_5m == "BULLISH" and not (has_bear_bos_5m and wr_5m_sc >= 84):
+                return
         if side == "LONG" and sq_phase_5m == "EXHAUSTED_DOWN_LONG_NEXT" and not has_bull_struct:
             return
 
@@ -1948,9 +1974,12 @@ class MarketSignalPredictor:
             return
         if archetype_5m in ("🚀 SHORT SQUEEZE FIRING", "🩸 LONG FLUSH SQUEEZE") and dist_atr > 0.35:
             return
+        if archetype_5m in ("🥀 EXHAUSTED TOP REVERSAL SHORT", "🐋 WHALE TOP REVERSAL (UTAD)", "🐋 BLOW-OFF TOP SHORT", "🩸 LONG FLUSH SQUEEZE"):
+            if not has_bear_bos_5m or (trend_4h_5m != "DOWNTREND" and wr_5m_sc < 82):
+                return
         if archetype_5m == "BOS STRUCTURE CONTINUATION":
             rsi_5m_chk = float(s5.get("rsi14", 50.0) or 50.0)
-            if dist_atr > 0.35 or (side == "LONG" and rsi_5m_chk >= 62.0) or (side == "SHORT" and rsi_5m_chk <= 38.0):
+            if dist_atr > 0.30 or (side == "LONG" and rsi_5m_chk >= 60.0) or (side == "SHORT" and (rsi_5m_chk <= 40.0 or trend_4h_5m != "DOWNTREND")):
                 return
         if not existing and self._has_opposite_open_signal(symbol, side):
             return
@@ -2010,9 +2039,11 @@ class MarketSignalPredictor:
         }
 
         ladder_5m = play.get("entry_ladder") or {
-            "e1_label": "60% Core Entry",
+            "e1_label": "100% Core Entry",
+            "e1_weight": 1.0,
             "e1_price": entry_px,
-            "e2_label": "40% Deep Discount",
+            "e2_label": "Deep Reserve (0%)",
+            "e2_weight": 0.0,
             "e2_price": round(ez[0] if side == "LONG" else ez[1], price_precision),
         }
         tp2_5m_v = float(play["tp2"])
@@ -2032,7 +2063,7 @@ class MarketSignalPredictor:
         wr_5m_obj = verdict5.get("whale_reversal") or {}
         record = {
             "id": sig_id,
-            "engine_version": "4.2",
+            "engine_version": "4.4",
             "symbol": symbol,
             "timeframe": "5m",
             "tab_target": "scalp",
@@ -2124,14 +2155,22 @@ class MarketSignalPredictor:
         prec = int(sig.get("price_precision", 4))
         lc = sig["lifecycle"]
 
-        # Stage 1: Waiting for fill (ENTER_NOW / ARMED) with honest 2-Tranche accounting:
-        #   - v3.4+ Inverted Ladder: E1 (60% Core @ entry) + E2 (40% Deep Discount between entry and SL)
-        #   - Legacy Ladder: E1 (40% Zone Edge front-run) + E2 (60% Core @ entry)
+        # Stage 1: Waiting for fill (ENTER_NOW / ARMED):
+        #   - v4.4 Single-Tranche Core (e1_weight=1.0): 100% fill at E1 (eliminates 0.60x winner penalty / 1.00x loser averaging!)
+        #   - Explicit 60%/40% Deep E2 Ladder: E1 (60% Core @ entry) + E2 (40% Deep Discount)
+        #   - Legacy 40%/60% Front-Run Ladder: E1 (40% Zone Edge) + E2 (60% Core @ entry)
         ladder = sig.get("entry_ladder") if isinstance(sig.get("entry_ladder"), dict) else None
         e1_px = float(ladder["e1_price"]) if (ladder and ladder.get("e1_price")) else None
         e2_px = float(ladder["e2_price"]) if (ladder and ladder.get("e2_price")) else None
+        e1_lbl_str = str((ladder or {}).get("e1_label", ""))
+        e1_weight_cfg = float(
+            ladder["e1_weight"]
+            if (ladder and ladder.get("e1_weight") is not None)
+            else (0.60 if "60%" in e1_lbl_str else (0.40 if "40%" in e1_lbl_str else 1.0))
+        )
         has_deep_e2 = bool(
-            e2_px is not None
+            e1_weight_cfg < 0.99
+            and e2_px is not None
             and (
                 (side == "LONG" and sl < e2_px < entry * 0.9995 and (e1_px is None or abs(e1_px - entry) <= entry * 0.0005))
                 or (side == "SHORT" and entry * 1.0005 < e2_px < sl and (e1_px is None or abs(e1_px - entry) <= entry * 0.0005))
@@ -2505,9 +2544,18 @@ class MarketSignalPredictor:
         ladder = sig.get("entry_ladder") if isinstance(sig.get("entry_ladder"), dict) else {}
         e1_p = float(ladder.get("e1_price") or entry)
         e2_p = float(ladder.get("e2_price") or entry)
-        # v3.5: Support inverted 60% Core (E1=entry) + 40% Deep Discount (E2 closer to SL) AND legacy 40% front-run (E1 farther from SL)
-        is_deep_e2 = abs(e1_p - entry) <= 1e-9 and abs(e2_p - sl) < abs(entry - sl) - 1e-12
-        if is_deep_e2:
+        e1_lbl_sz = str(ladder.get("e1_label", ""))
+        is_legacy_frontrun = ladder.get("e1_weight") is None and abs(e1_p - entry) > 1e-6
+        e1_w_sz = float(
+            ladder["e1_weight"]
+            if ladder.get("e1_weight") is not None
+            else (0.60 if "60%" in e1_lbl_sz else (0.40 if ("40%" in e1_lbl_sz or is_legacy_frontrun) else 1.0))
+        )
+        is_deep_e2 = e1_w_sz < 0.99 and abs(e1_p - entry) <= 1e-9 and abs(e2_p - sl) < abs(entry - sl) - 1e-12
+        if e1_w_sz >= 0.99:
+            weighted_stop = abs(entry - sl)
+            e1_share = 1.0
+        elif is_deep_e2:
             weighted_stop = 0.60 * abs(e1_p - sl) + 0.40 * abs(e2_p - sl)
             e1_share = 0.60
         else:
@@ -2709,7 +2757,7 @@ class MarketSignalPredictor:
             or (
                 str(s.get("engine_version", "")) not in ("2.9", "3.0")
                 and (
-                    str(s.get("engine_version", "")) in ("2.8", "3.1", "3.2", "3.3", "3.4", "3.5", "3.9", "4.0", "4.1", "4.2")
+                    str(s.get("engine_version", "")) in ("2.8", "3.1", "3.2", "3.3", "3.4", "3.5", "3.9", "4.0", "4.1", "4.2", "4.3", "4.4")
                     or int(s.get("created_ms") or 0) >= v28_epoch_ms
                 )
             )

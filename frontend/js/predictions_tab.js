@@ -490,10 +490,12 @@
         : '';
       const eStr = Number(s.entry_price).toFixed(p);
       const lad = s.entry_ladder || null;
+      const e1Weight = lad && lad.e1_weight !== undefined ? Number(lad.e1_weight) : (lad && String(lad.e1_label || '').includes('60%') ? 0.6 : (lad && String(lad.e1_label || '').includes('40%') ? 0.4 : 1.0));
+      const isSingleCore = e1Weight >= 0.99;
       const e1Str = lad && lad.e1_price ? Number(lad.e1_price).toFixed(p) : null;
       const e2DeepStr = lad && lad.e2_price ? Number(lad.e2_price).toFixed(p) : null;
-      const hasDeepE2 = Boolean(e2DeepStr && e2DeepStr !== eStr);
-      const hasLegacyE1 = Boolean(!hasDeepE2 && e1Str && e1Str !== eStr);
+      const hasDeepE2 = Boolean(!isSingleCore && e2DeepStr && e2DeepStr !== eStr);
+      const hasLegacyE1 = Boolean(!isSingleCore && !hasDeepE2 && e1Str && e1Str !== eStr);
       const showLadder = hasDeepE2 || hasLegacyE1;
       const slStr = Number(s.active_stop_loss || s.stop_loss).toFixed(p);
       const tp1Str = Number(s.tp1).toFixed(p);
@@ -510,9 +512,11 @@
       const tpTicketPart = hasRunner
         ? `TP1 (50%): ${tp1Str} | TP2 (25%): ${tp2Str} | TP3 Runner (25%): ${tp3Str}`
         : `TP1 (50%): ${tp1Str} | TP2: ${tp2Str}`;
-      const ladderTicketPart = hasDeepE2
-        ? `60% E1: ${sz.e1_qty || 0} @ ${eStr}, 40% E2 Deep: ${sz.e2_qty || 0} @ ${e2DeepStr}`
-        : `40% E1: ${sz.e1_qty || 0} @ ${e1Str || eStr}, 60% E2: ${sz.e2_qty || 0} @ ${eStr}`;
+      const ladderTicketPart = isSingleCore
+        ? `100% Core Limit @ ${eStr}`
+        : hasDeepE2
+          ? `60% E1: ${sz.e1_qty || 0} @ ${eStr}, 40% E2 Deep: ${sz.e2_qty || 0} @ ${e2DeepStr}`
+          : `40% E1: ${sz.e1_qty || 0} @ ${e1Str || eStr}, 60% E2: ${sz.e2_qty || 0} @ ${eStr}`;
       const rawCopyTicket = `${s.symbol} ${s.side} (${s.timeframe}) | Qty: ${sz.total_qty || 0} ${baseCoin} (${ladderTicketPart}) | Mark SL: ${slStr} | ${tpTicketPart} | Risk $${sz.risk_usd || 10} (${sz.leverage || s.max_leverage}x Iso)`;
       const fullCopyTicket = rawCopyTicket.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
       const sizingHtml =
@@ -550,7 +554,7 @@
           <div class="pp-cell">
             <div class="lvl-top-row"><span class="k">Entry (Live ${Number(s.live_price).toFixed(p)})</span><button type="button" class="copy-mini-btn" data-copy-val="${eStr}" data-copy-label="${s.symbol} Core Entry" title="Copy Core Entry">📋</button></div>
             <span class="v accent-txt">${eStr}</span>
-            ${showLadder ? `<div class="muted" style="font-size:9px;margin-top:1px">40% E1: <strong>${e1Str}</strong> • 60% E2: <strong>${eStr}</strong></div>` : ''}
+            ${showLadder ? `<div class="muted" style="font-size:9px;margin-top:1px">${hasDeepE2 ? `60% E1: <strong>${eStr}</strong> • 40% E2: <strong>${e2DeepStr}</strong>` : `40% E1: <strong>${e1Str}</strong> • 60% E2: <strong>${eStr}</strong>`}</div>` : ''}
           </div>
           <div class="pp-cell">
             <div class="lvl-top-row"><span class="k">Protected SL</span><button type="button" class="copy-mini-btn" data-copy-val="${slStr}" data-copy-label="${s.symbol} SL" title="Copy SL">📋</button></div>

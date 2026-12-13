@@ -845,7 +845,7 @@ class MarketDirectionalMoverEngine:
                         await asyncio.gather(*shard_tasks, return_exceptions=True)
                     shard_tasks.clear()
                     active_universe = syms
-                    chunk_sz = 150  # Well below Binance's 200-stream-per-WS limit
+                    chunk_sz = 80  # Safe ~1.7KB WS URL length (immune to HTTP 414) & well within Binance connection limits
                     for idx_s in range(0, len(active_universe), chunk_sz):
                         chunk = active_universe[idx_s : idx_s + chunk_sz]
                         shard_tasks.append(
@@ -908,7 +908,7 @@ class MarketDirectionalMoverEngine:
         candle = parse_ws_kline(k)
         buf = self.kline_5m_buffers.get(sym)
         if buf is None:
-            buf = deque(maxlen=64)
+            buf = deque(maxlen=192)
             self.kline_5m_buffers[sym] = buf
         if buf and int(buf[-1]["time"]) == int(candle["time"]):
             buf[-1] = candle
@@ -1127,10 +1127,10 @@ class MarketDirectionalMoverEngine:
         return snap
 
     async def _fetch_5m_micro(self, symbol: str) -> None:
-        klines = await self.client.get_klines(symbol, "5m", limit=60)
+        klines = await self.client.get_klines(symbol, "5m", limit=96)
         if len(klines) < 18:
             return
-        self.kline_5m_buffers[symbol.upper()] = deque(klines, maxlen=64)
+        self.kline_5m_buffers[symbol.upper()] = deque(klines, maxlen=192)
         self._update_micro_from_klines(symbol.upper(), klines)
 
     def _update_micro_from_klines(self, symbol: str, klines: List[Dict[str, Any]], now_s: Optional[float] = None) -> None:

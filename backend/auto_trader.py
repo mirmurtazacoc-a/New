@@ -757,43 +757,43 @@ class MicroAutoScalpBot:
             if (self.paper_equity - used_margin) < min(slot_usd * 0.4, 3.5):
                 return
 
-        # 2. PRIMARY ENGINE: Pull verified A+ & A setups from `⚡ Predicted Trades` (Walk-Forward + 15m/1H/4H Guardrails)!
+        # 2. PRIMARY ENGINE: Pull fresh unfilled A+ & A resting setups from `⚡ Predicted Trades` (never chase stale IN_TRADE fills!)
         pred_sigs = self.predictor.get_dashboard_payload().get("active_signals", [])
         max_mn = float(self.settings.get("max_min_notional", 6.0))
         eligible_pred = [
             ps for ps in pred_sigs
             if float((self.client.symbols_meta.get(ps["symbol"]) or {}).get("minNotional", 100.0)) <= max_mn
-            and ps.get("lifecycle") in ("ENTER_NOW", "IN_TRADE", "ARMED")
+            and ps.get("lifecycle") in ("ENTER_NOW", "ARMED")
         ]
         if len(eligible_pred) < 6 and (time.time() * 1000 - self.predictor.last_scan_ms) > 12_000:
             await self.predictor.scan_market_once(max_symbols=32)
             pred_sigs = self.predictor.get_dashboard_payload().get("active_signals", [])
 
-        # Secondary supplement: strictly max 1 open GPU slot, high-RVOL (>=2.0x) Walk-Forward verified only!
+        # Refresh GPU telemetry board; v4.4 gates off raw 3m GPU TENSOR SCALP execution by default (-$1.88 / 42% WR bleed)
         open_gpu_count = sum(1 for t in self.open_trades.values() if t.get("archetype") == "GPU TENSOR SCALP")
         gpu_candidates = await self._run_gpu_market_scan()
         verified_gpu: List[Dict[str, Any]] = []
-        if open_gpu_count < 1:
+        if bool(self.settings.get("enable_gpu_fallback_trades", False)) and open_gpu_count < 1:
             for gc in gpu_candidates:
-                if gc.get("grade") not in ("A+", "A") or float(gc.get("rvol", 1.0) or 1.0) < 2.0:
+                if gc.get("grade") not in ("A+", "A") or float(gc.get("rvol", 1.0) or 1.0) < 2.2:
                     continue
                 cached_k = self._kline_3m_cache.get(gc["symbol"])
                 if cached_k and len(cached_k[1]) >= 60:
                     wf_chk = walk_forward_backtest(cached_k[1], side=gc["side"], horizon_bars=16)
                     if (
-                        float(wf_chk.get("posterior_win_prob", 0.0)) >= 0.565
-                        and float(wf_chk.get("avg_r", 0.0)) >= 0.32
-                        and float(wf_chk.get("profit_factor", 1.0)) >= 1.18
+                        float(wf_chk.get("posterior_win_prob", 0.0)) >= 0.575
+                        and float(wf_chk.get("avg_r", 0.0)) >= 0.36
+                        and float(wf_chk.get("profit_factor", 1.0)) >= 1.25
                     ):
                         gc_copy = dict(gc)
                         gc_copy["walk_forward"] = wf_chk
                         verified_gpu.append(gc_copy)
 
-        # Score & rank ALL candidate setups via OnlineTradingModelLearner (Predicted Trades + Verified GPU A+)
+        # Score & rank candidate setups via OnlineTradingModelLearner (fresh Predicted Trades + optional GPU override)
         raw_pool: List[Dict[str, Any]] = []
         seen: set[str] = set()
         for ps in pred_sigs:
-            if ps.get("lifecycle") in ("ENTER_NOW", "IN_TRADE", "ARMED") and ps["symbol"] not in seen:
+            if ps.get("lifecycle") in ("ENTER_NOW", "ARMED") and ps["symbol"] not in seen:
                 raw_pool.append(ps)
                 seen.add(ps["symbol"])
         for vg in verified_gpu:
@@ -805,6 +805,12 @@ class MicroAutoScalpBot:
         for cand in raw_pool:
             c_sym = cand["symbol"]
             c_side = str(cand.get("side", "LONG")).upper()
+            c_arch = str(cand.get("archetype", ""))
+            # v4.4: Block 0%-WR Auto-Bot bleed archetypes & high two-sided conflict (counter_score >= 48)
+            if c_arch in ("🥀 EXHAUSTED TOP REVERSAL SHORT", "💎 90D BOTTOM REVERSAL LONG", "BOS STRUCTURE CONTINUATION"):
+                continue
+            if float(cand.get("counter_score", 30.0) or 30.0) >= 48.0:
+                continue
             radar_sq = (self.radar.market_state.get(c_sym, {}).get("squeeze_intel") or {})
             sq_ph = str(radar_sq.get("phase", "NEUTRAL"))
             # Block counter-squeeze suicide entries
@@ -983,7 +989,13 @@ class MicroAutoScalpBot:
                 entry_target = sig_entry
             new_sl = float(sig["stop_loss"])
             new_tp2 = float(sig["tp2"])
-            new_tp1 = float(sig.get("tp1") or (sig_entry + 0.56 * (new_tp2 - sig_entry)))
+            eff_r_dist = max(abs(entry_target - new_sl), tick)
+            raw_tp1 = float(sig.get("tp1") or (entry_target + 0.56 * (new_tp2 - entry_target)))
+            # v4.4: Ensure TP1 sits >= 1.35R away so partial scale + fees never yield a tiny 0.42R choke!
+            if sized["side"] == "LONG":
+                new_tp1 = min(max(entry_target + tick, new_tp2 - 0.35 * eff_r_dist), max(raw_tp1, entry_target + 1.35 * eff_r_dist))
+            else:
+                new_tp1 = max(min(entry_target - tick, new_tp2 + 0.35 * eff_r_dist), min(raw_tp1, entry_target - 1.35 * eff_r_dist))
 
             sized = size_micro_account_trade(
                 equity_usdt=slot_usd,
@@ -1217,12 +1229,12 @@ class MicroAutoScalpBot:
 
         slot_changed = False
 
-        # 2b. TP1 Stage: Bank 40% realized cash at Maker fee & lock 60% runner at +0.20R (BE + fees, plenty of room to hit TP2!)
+        # 2b. TP1 Stage (v4.4): Bank 35% realized cash at Maker fee & keep 65% runner for TP2 with breathing room at BE+0.08R!
         tp1_px = ot.get("tp1")
         if tp1_px and not ot.get("tp1_banked"):
             hit_tp1 = (side == "LONG" and live_px >= float(tp1_px)) or (side == "SHORT" and live_px <= float(tp1_px))
             if hit_tp1:
-                scale_qty = round(qty * 0.40, 8)
+                scale_qty = round(qty * 0.35, 8)
                 rem_qty = max(0.0, round(qty - scale_qty, 8))
                 if scale_qty > 0 and rem_qty > 0:
                     tp1_f = float(tp1_px)
@@ -1239,9 +1251,9 @@ class MicroAutoScalpBot:
                     p_prec = ot["price_precision"]
                     tick = ot["tick_size"]
                     plus_sl = (
-                        float(format_step(fill + 0.20 * init_risk_px, tick, p_prec, round_down=True))
+                        float(format_step(fill + 0.08 * init_risk_px, tick, p_prec, round_down=True))
                         if side == "LONG"
-                        else float(format_step(fill - 0.20 * init_risk_px, tick, p_prec, round_down=False))
+                        else float(format_step(fill - 0.08 * init_risk_px, tick, p_prec, round_down=False))
                     )
                     ot["stop_loss"] = max(float(ot["breakeven_price"]), plus_sl) if side == "LONG" else min(float(ot["breakeven_price"]), plus_sl)
                     ot["be_locked"] = True
@@ -1253,7 +1265,10 @@ class MicroAutoScalpBot:
                             "mode": "PAPER",
                             "symbol": sym,
                             "side": side,
-                            "slot_usd": round(float(ot.get("slot_usd", 10.0)) * 0.40, 2),
+                            "timeframe": ot.get("timeframe", "5m"),
+                            "archetype": ot.get("archetype", "PREDICTED_SETUP"),
+                            "is_partial_tp1": True,
+                            "slot_usd": round(float(ot.get("slot_usd", 10.0)) * 0.35, 2),
                             "grade": ot.get("grade", "A"),
                             "qty": scale_qty,
                             "leverage": ot["leverage"],
@@ -1261,7 +1276,7 @@ class MicroAutoScalpBot:
                             "exit_price": tp1_f,
                             "fees_usd": round(fee_part, 4),
                             "net_pnl_usd": net_part,
-                            "reason": "TP1_40PCT_BANKED",
+                            "reason": "TP1_35PCT_BANKED",
                             "closed_ms": now_ms,
                         },
                     )
@@ -1269,7 +1284,7 @@ class MicroAutoScalpBot:
                         self.consecutive_losses = 0
                     self._log(
                         "WIN",
-                        f"[TP1 BANKED 40%] {side} {sym} @ {tp1_f} | Banked +${net_part:.3f} | 60% Runner SL->+0.20R ({ot['stop_loss']})",
+                        f"[TP1 BANKED 35%] {side} {sym} @ {tp1_f} | Banked +${net_part:.3f} | 65% Runner SL->BE+0.08R ({ot['stop_loss']})",
                     )
                     slot_changed = True
 
