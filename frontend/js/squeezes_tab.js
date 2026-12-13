@@ -15,7 +15,7 @@
       this.payload = null;
       this.filter = 'ALL';
       this.searchQuery = '';
-      this.minVol = null;
+      this.minVol = 0;
       this.onOpenSymbol = null;
     }
 
@@ -39,15 +39,14 @@
 
       const volSel = document.getElementById('sqz-tab-minvol');
       volSel?.addEventListener('change', async () => {
-        this.minVol = Number(volSel.value || 5000000);
+        this.minVol = Number(volSel.value ?? 0);
         await this.fetchLatest();
       });
     }
 
     async fetchLatest() {
       try {
-        const q = this.minVol ? `?min_vol=${this.minVol}` : '';
-        const res = await fetch(`/api/squeezes${q}`);
+        const res = await fetch(`/api/squeezes?min_vol=${this.minVol}`);
         const data = await res.json();
         this.update(data);
       } catch (err) {
@@ -58,30 +57,21 @@
     update(data) {
       if (!data) return;
       this.payload = data;
-      const sum = data.summary || {};
-
+      const volRows = (data.rows || []).filter(
+        (r) => !this.minVol || Number(r.quote_volume_24h || 0) >= this.minVol
+      );
       const navCnt = document.getElementById('nav-sqz-count');
-      if (navCnt) navCnt.textContent = sum.total_setups ?? 0;
+      if (navCnt) navCnt.textContent = volRows.length;
 
       const view = document.getElementById('tab-squeezes-view');
       if (view && view.classList.contains('hidden')) return;
-
-      const setTxt = (id, v) => {
-        const el = document.getElementById(id);
-        if (el) el.textContent = v;
-      };
-      setTxt('sqz-kpi-total', sum.total_setups ?? 0);
-      setTxt('sqz-kpi-long', sum.going_long_count ?? 0);
-      setTxt('sqz-kpi-short', sum.going_short_count ?? 0);
-      setTxt('sqz-kpi-firing', sum.firing_count ?? 0);
-      setTxt('sqz-kpi-ready', sum.getting_ready_count ?? 0);
-      setTxt('sqz-kpi-exhausted', sum.exhausted_count ?? 0);
 
       this.render();
     }
 
     _matchesFilter(r) {
       if (this.searchQuery && !r.symbol.includes(this.searchQuery)) return false;
+      if (this.minVol > 0 && Number(r.quote_volume_24h || 0) > 0 && Number(r.quote_volume_24h || 0) < this.minVol) return false;
       const sq = r.squeeze_intel || {};
       if (this.filter === 'GOING_LONG') return sq.action_side === 'LONG';
       if (this.filter === 'GOING_SHORT') return sq.action_side === 'SHORT';
@@ -100,6 +90,17 @@
       const rows = (this.payload.rows || []).filter((r) => this._matchesFilter(r));
       const longs = rows.filter((r) => r.squeeze_intel?.action_side === 'LONG');
       const shorts = rows.filter((r) => r.squeeze_intel?.action_side === 'SHORT');
+
+      const setTxt = (id, v) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = v;
+      };
+      setTxt('sqz-kpi-total', rows.length);
+      setTxt('sqz-kpi-long', longs.length);
+      setTxt('sqz-kpi-short', shorts.length);
+      setTxt('sqz-kpi-firing', rows.filter((r) => r.squeeze_intel?.stage === 'FIRING').length);
+      setTxt('sqz-kpi-ready', rows.filter((r) => r.squeeze_intel?.stage === 'GETTING_READY').length);
+      setTxt('sqz-kpi-exhausted', rows.filter((r) => r.squeeze_intel?.stage === 'EXHAUSTED').length);
 
       const longColWrap = document.getElementById('sqz-col-long-wrap');
       const shortColWrap = document.getElementById('sqz-col-short-wrap');

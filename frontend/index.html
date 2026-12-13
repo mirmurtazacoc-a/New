@@ -1144,7 +1144,9 @@
         <div class="overlay-toggles">
           <input id="sqz-tab-search" type="text" placeholder="Search coin..." class="mono sqz-search-input" />
           <select id="sqz-tab-minvol" class="calc-select mono" style="height:28px;font-size:11.5px">
-            <option value="5000000" selected>Vol: $5M+</option>
+            <option value="0" selected>Vol: All Coins ($0+ • None Ignored)</option>
+            <option value="1500000">Vol: $1.5M+</option>
+            <option value="5000000">Vol: $5M+</option>
             <option value="10000000">Vol: $10M+</option>
             <option value="20000000">Vol: $20M+</option>
             <option value="50000000">Vol: $50M+</option>
@@ -1215,6 +1217,7 @@
           </select>
           <div class="pred-filter-bar" id="maj-tab-filter-bar">
             <button class="pf-btn active" data-mjf="ALL">All</button>
+            <button class="pf-btn" data-mjf="PRE_PUMP">🐋 Pre-Pump</button>
             <button class="pf-btn" data-mjf="IGNITING_NOW">⚡ Breakout</button>
             <button class="pf-btn" data-mjf="TREND_GRIND">🏛️ Whale Grind</button>
             <button class="pf-btn" data-mjf="REVERSAL_IGNITION">🐋 Reversal</button>
@@ -1387,10 +1390,10 @@
   <script src="/js/charts.js?v=4.0"></script>
   <script src="/js/risk_calc.js?v=3.5"></script>
   <script src="/js/scalp_tab.js?v=4.0"></script>
-  <script src="/js/predictions_tab.js?v=4.4"></script>
-  <script src="/js/majors_tab.js?v=3.9"></script>
-  <script src="/js/movers_tab.js?v=4.3"></script>
-  <script src="/js/squeezes_tab.js?v=3.5"></script>
+  <script src="/js/predictions_tab.js?v=4.5"></script>
+  <script src="/js/majors_tab.js?v=4.5"></script>
+  <script src="/js/movers_tab.js?v=4.5"></script>
+  <script src="/js/squeezes_tab.js?v=4.5"></script>
   <script src="/js/autobot_tab.js?v=3.5"></script>
   <script src="/js/radar_drawer.js?v=3.5"></script>
   <script src="/js/app.js?v=4.3"></script>

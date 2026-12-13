@@ -40,7 +40,7 @@
 
       const volSel = document.getElementById('maj-tab-minvol');
       volSel?.addEventListener('change', async () => {
-        this.minVol = Number(volSel.value || 30000000);
+        this.minVol = Number(volSel.value ?? 30000000);
         await this.fetchLatest();
       });
 
@@ -74,29 +74,22 @@
     update(data) {
       if (!data) return;
       this.payload = data;
-      const sum = data.summary || {};
-
+      const allVolRows = (data.rows || []).filter(
+        (r) => !this.minVol || Number(r.quote_volume_24h || 0) >= this.minVol
+      );
       const navCnt = document.getElementById('nav-maj-count');
-      if (navCnt) navCnt.textContent = sum.total_movers ?? 0;
+      if (navCnt) navCnt.textContent = allVolRows.length;
 
       const view = document.getElementById('tab-majors-view');
       if (view && view.classList.contains('hidden')) return;
-
-      const setTxt = (id, v) => {
-        const el = document.getElementById(id);
-        if (el) el.textContent = v;
-      };
-      setTxt('maj-kpi-total', sum.total_movers ?? 0);
-      setTxt('maj-kpi-long', sum.going_long_count ?? 0);
-      setTxt('maj-kpi-short', sum.going_short_count ?? 0);
-      setTxt('maj-kpi-grind', sum.grind_count ?? 0);
-      setTxt('maj-kpi-rev', sum.reversal_count ?? 0);
 
       this.render();
     }
 
     _passesFilter(r) {
       if (this.searchQuery && !r.symbol.includes(this.searchQuery)) return false;
+      if (this.minVol > 0 && Number(r.quote_volume_24h || 0) > 0 && Number(r.quote_volume_24h || 0) < this.minVol) return false;
+      if (this.filter === 'PRE_PUMP') return Boolean(r.is_pre_pump);
       if (this.filter === 'IGNITING_NOW') return r.stage === 'IGNITING_NOW';
       if (this.filter === 'TREND_GRIND') return r.stage === 'TREND_GRIND';
       if (this.filter === 'REVERSAL_IGNITION') return r.stage === 'REVERSAL_IGNITION';
@@ -113,6 +106,24 @@
 
       const longs = (this.payload.going_long || []).filter((r) => this._passesFilter(r));
       const shorts = (this.payload.going_short || []).filter((r) => this._passesFilter(r));
+      const combined = [...longs, ...shorts];
+
+      const setTxt = (id, v) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = v;
+      };
+      setTxt('maj-kpi-total', combined.length);
+      setTxt('maj-kpi-long', longs.length);
+      setTxt('maj-kpi-short', shorts.length);
+      setTxt('maj-kpi-grind', combined.filter((r) => r.stage === 'TREND_GRIND').length);
+      setTxt('maj-kpi-rev', combined.filter((r) => r.stage === 'REVERSAL_IGNITION' || r.is_pre_pump).length);
+
+      const longWrap = document.getElementById('maj-col-long-wrap');
+      const shortWrap = document.getElementById('maj-col-short-wrap');
+      if (longWrap && shortWrap) {
+        longWrap.classList.toggle('hidden', this.filter === 'GOING_SHORT');
+        shortWrap.classList.toggle('hidden', this.filter === 'GOING_LONG');
+      }
 
       longEl.innerHTML = longs.length
         ? longs.map((r) => this._cardHtml(r)).join('')
@@ -157,11 +168,16 @@
       const f = Number(r.funding_rate_pct || 0);
       const pos = Math.max(0, Math.min(100, Number(r.pos_24h_pct || 50)));
 
+      const oi1h = Number(r.oi_delta_1h_pct || r.oi_delta_15m_pct || 0);
+      const oiTag = Math.abs(oi1h) >= 0.1 ? ` • OI ${oi1h >= 0 ? '+' : ''}${oi1h.toFixed(1)}%` : '';
+      const prePill = r.is_pre_pump ? '<span class="tf-badge" style="color:#00f5d4;border-color:rgba(0,245,212,0.5)">🐋 PRE-PUMP</span>' : '';
+
       return `<article class="sqz-board-card ${isLong ? 'long-card' : 'short-card'}">
         <div class="sqz-card-hdr">
           <div class="sqz-sym-row" style="flex-wrap:wrap">
             <strong class="mono" style="font-size:13.5px">${r.symbol}</strong>
             <span class="sqz-pill ${isLong ? 'go-long' : 'go-short'}">${r.badge}</span>
+            ${prePill}
           </div>
           <span class="sqz-score-badge accent-txt" style="font-weight:700">${r.score}/100</span>
         </div>
@@ -169,7 +185,7 @@
         <div class="sqz-metrics-grid mono">
           <div class="sqz-m-cell"><span class="k">Price</span><span class="v">${fmtP(r.last_price)}</span></div>
           <div class="sqz-m-cell"><span class="k">5m / 15m</span><span class="v ${c15 >= 0 ? 'bull-txt' : 'bear-txt'}">${c5 >= 0 ? '+' : ''}${c5.toFixed(2)}% / ${c15 >= 0 ? '+' : ''}${c15.toFixed(2)}%</span></div>
-          <div class="sqz-m-cell"><span class="k">24h / Vol</span><span class="v ${c24 >= 0 ? 'bull-txt' : 'bear-txt'}">${c24 >= 0 ? '+' : ''}${c24.toFixed(1)}% • ${fmtUsdShort(r.quote_volume_24h)}</span></div>
+          <div class="sqz-m-cell"><span class="k">24h / Vol / OI</span><span class="v ${c24 >= 0 ? 'bull-txt' : 'bear-txt'}">${c24 >= 0 ? '+' : ''}${c24.toFixed(1)}% • ${fmtUsdShort(r.quote_volume_24h)}${oiTag}</span></div>
           <div class="sqz-m-cell"><span class="k">Buy% / Fund</span><span class="v">${tb.toFixed(0)}% • <span class="${f < 0 ? 'bull-txt' : f > 0.02 ? 'bear-txt' : ''}">${f >= 0 ? '+' : ''}${f.toFixed(3)}%</span></span></div>
         </div>
 

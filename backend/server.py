@@ -644,7 +644,7 @@ def create_app() -> web.Application:
 
     async def handle_squeezes_api(request: web.Request) -> web.Response:
         mv = request.query.get("min_vol")
-        min_vol = float(mv) if mv else None
+        min_vol = float(mv) if mv not in (None, "") else 0.0
         return web.json_response(hub.radar.get_squeeze_page_snapshot(min_vol_override=min_vol))
 
     async def handle_movers_page(request: web.Request) -> web.StreamResponse:

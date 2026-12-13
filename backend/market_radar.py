@@ -101,8 +101,12 @@ def evaluate_squeeze_lifecycle(
     }
 
     vol_24h = float(state.get("quote_volume_24h", 0.0) or 0.0)
-    # Require minimum tradable liquidity ($5M floor even on extreme funding; prevents dead illiquid micro-caps)
-    liq_floor_vol = max(5_000_000.0, min_volume_usdt * 0.25)
+    # v4.5: Respect explicit low/zero min_volume_usdt on Squeezes page (with $120K dead-tape guard) while preserving $5M floor for $20M+ roster
+    liq_floor_vol = (
+        max(120_000.0, float(min_volume_usdt))
+        if float(min_volume_usdt) < 5_000_000.0
+        else max(5_000_000.0, float(min_volume_usdt) * 0.25)
+    )
     if "quote_volume_24h" in state and vol_24h < liq_floor_vol:
         return neutral
 
@@ -1473,7 +1477,7 @@ class MarketRadar:
         """
         now_sec = time.time()
         now_ms = int(now_sec * 1000)
-        eff_min_vol = float(min_vol_override) if min_vol_override is not None else max(5_000_000.0, self.min_volume_usdt * 0.25)
+        eff_min_vol = float(min_vol_override) if min_vol_override is not None else 0.0
 
         playbooks = {
             "FIRING_SHORT_SQUEEZE": "GOING LONG • Buy 3m/5m EMA retest or local high break; ride forced short covering",
@@ -1487,7 +1491,7 @@ class MarketRadar:
         all_rows: List[Dict[str, Any]] = []
         for sym, st in list(self.market_state.items()):
             vol24 = float(st.get("quote_volume_24h", 0.0) or 0.0)
-            if 0.0 < vol24 < eff_min_vol:
+            if eff_min_vol > 0.0 and 0.0 < vol24 < eff_min_vol:
                 continue
             win_sq = self.liq_windows.get(sym)
             if win_sq is not None:
@@ -1495,7 +1499,8 @@ class MarketRadar:
                 st["short_liq_15m_usd"] = round(lt_sq["short_liq_15m_usd"], 2)
                 st["long_liq_15m_usd"] = round(lt_sq["long_liq_15m_usd"], 2)
             sq = evaluate_squeeze_lifecycle(st, min_volume_usdt=eff_min_vol, now_ms=now_ms)
-            st["squeeze_intel"] = sq
+            if eff_min_vol <= 0.0:
+                st["squeeze_intel"] = sq
             if sq["phase"] == "NEUTRAL":
                 continue
 

@@ -16,6 +16,8 @@
       this.filter = 'ALL';
       this.searchQuery = '';
       this.minVol = 0;
+      this.showAllLongs = false;
+      this.showAllShorts = false;
       this.onOpenSetup = null;
     }
 
@@ -85,12 +87,6 @@
         const el = document.getElementById(id);
         if (el) el.textContent = v;
       };
-      setTxt('mov-kpi-total', sum.total_movers ?? 0);
-      setTxt('mov-kpi-long', sum.going_long_count ?? 0);
-      setTxt('mov-kpi-short', sum.going_short_count ?? 0);
-      setTxt('mov-kpi-igniting', sum.igniting_now_count ?? 0);
-      setTxt('mov-kpi-coiling', `${sum.pre_pump_count ?? 0} / ${sum.coiling_ready_count ?? 0}`);
-
       this._renderRecentAlerts(data.recent_ignitions || []);
       this.render();
     }
@@ -154,6 +150,22 @@
 
       const longs = (this.payload.going_long || []).filter((r) => this._matchesFilter(r));
       const shorts = (this.payload.going_short || []).filter((r) => this._matchesFilter(r));
+      const combined = [...longs, ...shorts];
+
+      const setTxt = (id, v) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = v;
+      };
+      setTxt('mov-kpi-total', combined.length);
+      setTxt('mov-kpi-long', longs.length);
+      setTxt('mov-kpi-short', shorts.length);
+      setTxt('mov-kpi-igniting', combined.filter((r) => r.stage === 'IGNITING_NOW').length);
+      setTxt(
+        'mov-kpi-coiling',
+        `${combined.filter((r) => r.is_pre_pump).length} / ${combined.filter((r) => r.stage === 'GETTING_READY').length}`
+      );
+      const navCnt = document.getElementById('nav-mov-count');
+      if (navCnt) navCnt.textContent = combined.length;
 
       const longWrap = document.getElementById('mov-col-long-wrap');
       const shortWrap = document.getElementById('mov-col-short-wrap');
@@ -162,13 +174,38 @@
         shortWrap.classList.toggle('hidden', this.filter === 'GOING_LONG');
       }
 
-      longBox.innerHTML = longs.length
-        ? longs.map((r) => this._renderCard(r, true)).join('')
-        : `<div class="muted" style="padding:18px;text-align:center">Scanning 522 USDT Perps for Going-LONG breakouts &amp; stealth coils...</div>`;
+      const capDefault = !this.searchQuery && this.filter === 'ALL';
+      const visLongs = capDefault && !this.showAllLongs ? longs.slice(0, 20) : longs;
+      const visShorts = capDefault && !this.showAllShorts ? shorts.slice(0, 20) : shorts;
+      const moreLongBtn =
+        capDefault && longs.length > 20
+          ? `<button type="button" class="mini-action-btn secondary" id="btn-mov-toggle-longs" style="width:100%;margin-top:6px;padding:7px">${
+              this.showAllLongs ? '▴ Show Top 20 LONG Setups' : `▾ Show All ${longs.length} Going-LONG Setups (+${longs.length - 20} more)`
+            }</button>`
+          : '';
+      const moreShortBtn =
+        capDefault && shorts.length > 20
+          ? `<button type="button" class="mini-action-btn secondary" id="btn-mov-toggle-shorts" style="width:100%;margin-top:6px;padding:7px">${
+              this.showAllShorts ? '▴ Show Top 20 SHORT Setups' : `▾ Show All ${shorts.length} Going-SHORT Setups (+${shorts.length - 20} more)`
+            }</button>`
+          : '';
 
-      shortBox.innerHTML = shorts.length
-        ? shorts.map((r) => this._renderCard(r, false)).join('')
-        : `<div class="muted" style="padding:18px;text-align:center">Scanning 522 USDT Perps for Going-SHORT breakdowns &amp; weak coils...</div>`;
+      longBox.innerHTML = visLongs.length
+        ? visLongs.map((r) => this._renderCard(r, true)).join('') + moreLongBtn
+        : `<div class="muted" style="padding:18px;text-align:center">Scanning all USDT Perps for Going-LONG breakouts &amp; pre-pump coils...</div>`;
+
+      shortBox.innerHTML = visShorts.length
+        ? visShorts.map((r) => this._renderCard(r, false)).join('') + moreShortBtn
+        : `<div class="muted" style="padding:18px;text-align:center">Scanning all USDT Perps for Going-SHORT breakdowns &amp; distribution coils...</div>`;
+
+      document.getElementById('btn-mov-toggle-longs')?.addEventListener('click', () => {
+        this.showAllLongs = !this.showAllLongs;
+        this.render();
+      });
+      document.getElementById('btn-mov-toggle-shorts')?.addEventListener('click', () => {
+        this.showAllShorts = !this.showAllShorts;
+        this.render();
+      });
 
       document.querySelectorAll('#tab-movers-view [data-mov-open]').forEach((btn) => {
         btn.addEventListener('click', () => {

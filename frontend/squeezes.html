@@ -80,7 +80,9 @@
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
         <input id="page-search" type="text" placeholder="Filter symbol (e.g. ETH, MMT)..." class="mono" style="height:30px;padding:0 10px;background:#0b0e11;border:1px solid var(--border);color:var(--text-primary);border-radius:5px;font-size:12px;width:190px" />
         <select id="page-minvol" class="calc-select mono" style="height:30px;font-size:12px;padding:0 8px">
-          <option value="5000000" selected>Min 24h Vol: $5M+</option>
+          <option value="0" selected>Min 24h Vol: All Coins ($0+ • None Ignored)</option>
+          <option value="1500000">Min 24h Vol: $1.5M+</option>
+          <option value="5000000">Min 24h Vol: $5M+</option>
           <option value="10000000">Min 24h Vol: $10M+</option>
           <option value="20000000">Min 24h Vol: $20M+</option>
           <option value="50000000">Min 24h Vol: $50M+</option>
@@ -186,7 +188,7 @@
       let stateData = null;
       let activeFilter = 'ALL';
       let searchQ = '';
-      let minVol = 5000000;
+      let minVol = 0;
 
       async function loadApi() {
         try {
@@ -215,6 +217,7 @@
 
       function matches(r) {
         if (searchQ && !r.symbol.includes(searchQ)) return false;
+        if (minVol > 0 && Number(r.quote_volume_24h || 0) > 0 && Number(r.quote_volume_24h || 0) < minVol) return false;
         const sq = r.squeeze_intel || {};
         if (activeFilter === 'GOING_LONG') return sq.action_side === 'LONG';
         if (activeFilter === 'GOING_SHORT') return sq.action_side === 'SHORT';
@@ -328,7 +331,7 @@
       });
 
       document.getElementById('page-minvol').addEventListener('change', (e) => {
-        minVol = Number(e.target.value || 5000000);
+        minVol = Number(e.target.value ?? 0);
         loadApi();
       });
 
@@ -340,7 +343,7 @@
         ws.onmessage = (ev) => {
           try {
             const msg = JSON.parse(ev.data);
-            if (msg.type === 'squeezes_update' && minVol === 5000000) {
+            if (msg.type === 'squeezes_update') {
               applyData(msg.data);
             }
           } catch (_) {}
