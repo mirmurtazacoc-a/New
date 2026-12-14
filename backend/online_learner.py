@@ -1195,24 +1195,50 @@ class OnlineTradingModelLearner:
             h_p = float(np.clip(heuristic_prob, 0.25, 0.90))
             h_r = float(heuristic_expected_r)
 
-            # Empirical-Bayes slice shifts relative to neutral prior (~0.53)
+            # Empirical-Bayes centered slice shifts relative to empirical base win rate (~0.48-0.53 on 2.0R+ setups)
+            # Fixes scale-mismatch bug where averaging h_p (~0.70) directly with raw 2.2R base win rates (~0.47-0.51)
+            # penalized profitable experienced Majors/archetypes (+22.7R FVG, +37.0R 5m_SHORT, +17.0R SOL) vs 0-history micro-caps!
+            overall_wr = float(self.metrics.get("overall_win_rate_pct", 51.0) or 51.0) / 100.0
+            eb_base_p = float(np.clip(overall_wr, 0.47, 0.53)) if n_samples >= 25 else 0.53
+            now_eb_ms = int(time.time() * 1000)
+
             sym_st = self.symbol_posteriors.get(sym)
             arch_st = self.archetype_posteriors.get(archetype)
             tfs_st = self.tf_side_posteriors.get(tfs_key)
 
-            slice_probs = [h_p]
-            slice_weights = [1.0]
-            if sym_st and sym_st["trades"] >= 2:
-                slice_probs.append(float(sym_st["posterior_win_prob"]))
-                slice_weights.append(min(0.65, sym_st["trades"] * 0.14))
-            if arch_st and arch_st["trades"] >= 3:
-                slice_probs.append(float(arch_st["posterior_win_prob"]))
-                slice_weights.append(min(0.55, arch_st["trades"] * 0.10))
-            if tfs_st and tfs_st["trades"] >= 6:
-                slice_probs.append(float(tfs_st["posterior_win_prob"]))
-                slice_weights.append(0.35)
+            def _centered_slice_shift(st: Optional[Dict[str, Any]], *, decay_stale_hours: float = 0.0) -> float:
+                if not st:
+                    return 0.0
+                post_p = float(st.get("posterior_win_prob", eb_base_p))
+                cum_r = float(st.get("cumulative_r", 0.0) or 0.0)
+                exp_r_sl = float(st.get("posterior_expected_r", 0.0) or 0.0)
+                shift = post_p - eb_base_p
+                # Never penalize a slice that is net R-profitable in live execution!
+                if cum_r >= 1.50 and exp_r_sl >= -0.02 and shift < 0.0:
+                    shift = 0.0
+                elif cum_r >= 0.50 and shift < -0.015:
+                    shift = -0.015
+                # Wall-clock recovery for older non-quarantined symbol slumps so Majors never freeze in week-long purgatory
+                if decay_stale_hours > 0.0 and shift < 0.0:
+                    last_ms = int(st.get("last_resolved_ms", 0) or 0)
+                    if last_ms > 0 and now_eb_ms > last_ms + int(36 * 3600 * 1000):
+                        stale_hrs = (now_eb_ms - last_ms) / 3_600_000.0
+                        shift *= float(0.5 ** (stale_hrs / decay_stale_hours))
+                return float(np.clip(shift, -0.18, 0.16))
 
-            eb_prob = float(np.average(slice_probs, weights=slice_weights))
+            shift_terms = [0.0]
+            shift_weights = [1.0]
+            if sym_st and sym_st["trades"] >= 2:
+                shift_terms.append(_centered_slice_shift(sym_st, decay_stale_hours=48.0))
+                shift_weights.append(min(0.65, sym_st["trades"] * 0.14))
+            if arch_st and arch_st["trades"] >= 3:
+                shift_terms.append(_centered_slice_shift(arch_st))
+                shift_weights.append(min(0.55, arch_st["trades"] * 0.10))
+            if tfs_st and tfs_st["trades"] >= 6:
+                shift_terms.append(_centered_slice_shift(tfs_st))
+                shift_weights.append(0.35)
+
+            eb_prob = float(np.clip(h_p + float(np.average(shift_terms, weights=shift_weights)), 0.25, 0.90))
 
             # Linear ML model prediction
             x_vec = features_dict_to_vector(feats)
@@ -1225,7 +1251,8 @@ class OnlineTradingModelLearner:
             eff_count = max(n_rich, int(n_samples * 0.20))
             authority = min(0.48, eff_count / (eff_count + 28.0)) if eff_count >= 8 else 0.0
             if self.promoted_linear and eff_count >= 14:
-                model_component_p = 0.55 * eb_prob + 0.45 * ml_raw_prob
+                ml_centered_p = float(np.clip(h_p + (ml_raw_prob - eb_base_p), 0.25, 0.90))
+                model_component_p = 0.55 * eb_prob + 0.45 * ml_centered_p
             else:
                 model_component_p = eb_prob
 

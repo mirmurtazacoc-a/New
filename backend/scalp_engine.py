@@ -621,9 +621,12 @@ def generate_scalp_verdict(
         for b in obs3
         if b.get("direction") == "BULL" and (b["bottom"] - 0.15 * stop_atr) <= price <= (b["top"] + 0.40 * stop_atr)
     ] + [
-        float(f.get("mid", (f["bottom"] + f["top"]) * 0.5))
+        float(f.get("mid", (float(f.get("bottom", price)) + float(f.get("top", price))) * 0.5))
         for f in fvgs3
-        if f.get("direction") == "BULL" and (f["bottom"] - 0.10 * stop_atr) <= price <= (f["top"] + 0.30 * stop_atr)
+        if f.get("direction") == "BULL"
+        and "bottom" in f
+        and "top" in f
+        and (float(f["bottom"]) - 0.10 * stop_atr) <= price <= (float(f["top"]) + 0.30 * stop_atr)
     ]
     near_htf_flr = guardrails.get("nearest_floor")
     if near_htf_flr and 0 < float(near_htf_flr.get("top", 0.0)) <= price + 0.20 * stop_atr and (price - float(near_htf_flr.get("top", 0.0))) <= 0.85 * stop_atr:
@@ -631,6 +634,10 @@ def generate_scalp_verdict(
 
     if price >= ema_pocket_a:
         pullback_long = ema_pocket_a
+        a_knife_falling = False
+    elif s5.get("ema_alignment") == "BULL" and price >= e21:
+        # Healthy 5m pullback inside the EMA9..EMA21 value pocket (still holding above EMA21!)
+        pullback_long = min(ema_pocket_a, price - 0.08 * stop_atr)
         a_knife_falling = False
     elif bull_struct_anchors:
         best_bull_anchor = min(bull_struct_anchors, key=lambda lv: abs(price - lv))
@@ -783,9 +790,12 @@ def generate_scalp_verdict(
         for b in obs3
         if b.get("direction") == "BEAR" and (b["bottom"] - 0.40 * stop_atr) <= price <= (b["top"] + 0.15 * stop_atr)
     ] + [
-        float(f.get("mid", (f["bottom"] + f["top"]) * 0.5))
+        float(f.get("mid", (float(f.get("bottom", price)) + float(f.get("top", price))) * 0.5))
         for f in fvgs3
-        if f.get("direction") == "BEAR" and (f["bottom"] - 0.30 * stop_atr) <= price <= (f["top"] + 0.10 * stop_atr)
+        if f.get("direction") == "BEAR"
+        and "bottom" in f
+        and "top" in f
+        and (float(f["bottom"]) - 0.30 * stop_atr) <= price <= (float(f["top"]) + 0.10 * stop_atr)
     ]
     near_htf_ceil = guardrails.get("nearest_ceiling")
     if near_htf_ceil and float(near_htf_ceil.get("bottom", 0.0)) >= price - 0.20 * stop_atr and (float(near_htf_ceil.get("bottom", 0.0)) - price) <= 0.85 * stop_atr:
@@ -793,6 +803,10 @@ def generate_scalp_verdict(
 
     if price <= ema_pocket_b:
         pullback_short = ema_pocket_b
+        b_knife_ripping = False
+    elif s5.get("ema_alignment") == "BEAR" and price <= e21:
+        # Healthy 5m bounce inside the EMA9..EMA21 bearish value pocket (still holding below EMA21!)
+        pullback_short = max(ema_pocket_b, price + 0.08 * stop_atr)
         b_knife_ripping = False
     elif bear_struct_anchors:
         best_bear_anchor = min(bear_struct_anchors, key=lambda lv: abs(price - lv))

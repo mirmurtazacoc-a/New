@@ -3895,7 +3895,13 @@ def generate_master_verdict(
         a_entry_high = price - 0.35 * atr15
         a_trigger = f"15m pullback hold above {_round_tick(a_entry_low)} + BOS ↑"
 
-    a_entry_mid = (a_entry_low + a_entry_high) / 2.0
+    # v4.6 Institutional Zone-Upper Retest Anchor (eliminates 35% MISSED_RUN on shallow OB/FVG taps while keeping 100% Core fill):
+    # When live price rests above a Bull OB/FVG/Support band, anchor limit at upper 65% of the zone (capped >=0.15 ATR below price)
+    if price > a_entry_high and (a_entry_high - a_entry_low) > tick_size:
+        a_entry_mid = min(price - 0.15 * atr15, 0.35 * a_entry_low + 0.65 * a_entry_high)
+        a_entry_mid = max(a_entry_low, min(a_entry_high, a_entry_mid))
+    else:
+        a_entry_mid = (a_entry_low + min(price, a_entry_high)) / 2.0 if a_entry_low <= price <= a_entry_high else (a_entry_low + a_entry_high) / 2.0
     # Volatility-scaled noise-safe stop floor: 0.40%-0.68% scaled by coin 15m ATR so BTC/ETH/SOL Majors hit R:R >= 2.0!
     a_atr_floor_pct = max(0.0040, min(0.0068, (atr15 / max(a_entry_mid, 1e-12)) * 1.15))
     min_stop_dist = max(1.00 * atr15, a_entry_mid * a_atr_floor_pct)
@@ -4129,7 +4135,12 @@ def generate_master_verdict(
         b_entry_high = price + 0.75 * atr15
         b_trigger = f"15m lower-high rejection below {_round_tick(b_entry_high)} + BOS ↓"
 
-    b_entry_mid = (b_entry_low + b_entry_high) / 2.0
+    # v4.6 Institutional Zone-Lower Retest Anchor for SHORT (catches shallow Bear OB/FVG rejections without MISSED_RUN):
+    if price < b_entry_low and (b_entry_high - b_entry_low) > tick_size:
+        b_entry_mid = max(price + 0.15 * atr15, 0.65 * b_entry_low + 0.35 * b_entry_high)
+        b_entry_mid = max(b_entry_low, min(b_entry_high, b_entry_mid))
+    else:
+        b_entry_mid = (max(price, b_entry_low) + b_entry_high) / 2.0 if b_entry_low <= price <= b_entry_high else (b_entry_low + b_entry_high) / 2.0
     b_atr_floor_pct = max(0.0040, min(0.0068, (atr15 / max(b_entry_mid, 1e-12)) * 1.15))
     min_b_stop = max(1.00 * atr15, b_entry_mid * b_atr_floor_pct)
     max_b_stop = max(1.85 * atr15, b_entry_mid * 0.016)

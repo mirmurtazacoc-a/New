@@ -333,14 +333,14 @@ def calibrate_setup_prediction(
     # Blend 58% live structural/order-flow model + 42% multi-horizon (intraday + 90D 3-month) walk-forward posterior
     blended_prob = max(0.32, min(0.89, 0.58 * structural_prob + 0.42 * wf_prob))
 
-    # Anti-Bleed Guard (v4.2): block negative or noisy walk-forward expectancy across both 5m & 15m
+    # Anti-Bleed Guard (v4.6 Golden-Era Restoration): block negative walk-forward expectancy without starving 54-60% WR 5m/15m leaders
     if timeframe == "5m":
-        negative_wf_edge = (wf_n >= 8 and (wf_pf < 1.12 or wf_prob_intra < 0.52)) or (wf_n >= 4 and wf_pf < 0.98)
+        negative_wf_edge = (wf_n >= 9 and (wf_pf < 1.03 or wf_prob_intra < 0.515)) or (wf_n >= 5 and wf_pf < 0.94)
     else:
         negative_wf_edge = (
-            (wf_n >= 5 and wf_pf < 1.06)
-            or (wf_n >= 3 and wf_pf < 0.95)
-            or (wf_90d_n >= 10 and wf_90d_pf < 0.92 and wf_pf < 1.10)
+            (wf_n >= 6 and wf_pf < 1.00)
+            or (wf_n >= 3 and wf_pf < 0.92)
+            or (wf_90d_n >= 10 and wf_90d_pf < 0.91 and wf_pf < 1.05)
         )
     if negative_wf_edge:
         blended_prob = min(blended_prob, 0.58)
@@ -431,24 +431,6 @@ def classify_setup_archetype(
     if side == "SHORT" and wr_sig == "TOP_REVERSAL" and wr_sc >= 76:
         return "🐋 BLOW-OFF TOP SHORT" if wr_kind == "BLOWOFF_TOP" else "🐋 WHALE TOP REVERSAL (UTAD)"
 
-    if side == "LONG":
-        if squeeze_phase == "FIRING_SHORT_SQUEEZE":
-            return "🚀 SHORT SQUEEZE FIRING"
-        if cycle_phase == "REVERSING_UP_FROM_LOW":
-            return "💎 90D BOTTOM REVERSAL LONG"
-        if squeeze_phase == "GETTING_READY_LONG":
-            return "⏳ COILING SHORT SQUEEZE"
-        if squeeze_phase == "EXHAUSTED_DOWN_LONG_NEXT":
-            return "🌱 CAPITULATION REVERSAL LONG"
-        if cycle_phase == "MULTI_MONTH_BASE_BREAKOUT":
-            return "🚀 90D BASE BREAKOUT LONG"
-    else:
-        if squeeze_phase == "FIRING_LONG_SQUEEZE":
-            return "🩸 LONG FLUSH SQUEEZE"
-        if squeeze_phase == "GETTING_READY_SHORT":
-            return "⏳ CROWDED LONGS COILING"
-        if squeeze_phase == "EXHAUSTED_UP_SHORT_NEXT":
-            return "🥀 EXHAUSTED TOP REVERSAL SHORT"
     sweeps = structure.get("sweeps", [])
     fvgs = structure.get("fvgs", [])
     bos = structure.get("bos_choch", [])
@@ -456,14 +438,30 @@ def classify_setup_archetype(
     last_px = float(summary.get("last_close") or 0.0)
     dir_tag = "BULL" if side == "LONG" else "BEAR"
 
+    # 1) Immediate Squeeze / Capitulation / Coiling Catalysts
+    if side == "LONG":
+        if squeeze_phase == "FIRING_SHORT_SQUEEZE":
+            return "🚀 SHORT SQUEEZE FIRING"
+        if squeeze_phase == "GETTING_READY_LONG":
+            return "⏳ COILING SHORT SQUEEZE"
+        if squeeze_phase == "EXHAUSTED_DOWN_LONG_NEXT":
+            return "🌱 CAPITULATION REVERSAL LONG"
+    else:
+        if squeeze_phase == "FIRING_LONG_SQUEEZE":
+            return "🩸 LONG FLUSH SQUEEZE"
+        if squeeze_phase == "GETTING_READY_SHORT":
+            return "⏳ CROWDED LONGS COILING"
+        if squeeze_phase == "EXHAUSTED_UP_SHORT_NEXT":
+            return "🥀 EXHAUSTED TOP REVERSAL SHORT"
+
+    # 2) Golden-Era Concrete Intraday Execution Archetypes (Sweeps, Coils, Trend FVG Retests — +28.25R / 62.7% WR in v3.2!)
+    # Ranked ABOVE broad 90D cycle labels so `REVERSING_UP_FROM_LOW` never hijacks sharp 15m Sweep / FVG setups!
     if side == "LONG" and funding_rate_pct <= -0.05 and float(summary.get("bar_change_pct", 0.0)) > 0:
         return "SHORT SQUEEZE CONTINUATION"
     if side == "SHORT" and funding_rate_pct >= 0.06 and float(summary.get("bar_change_pct", 0.0)) < 0:
         return "LONG SQUEEZE FLUSH"
     if sweeps and sweeps[-1].get("direction") == side and int(sweeps[-1].get("bars_ago", 99)) <= 6:
         return "4H/1D ZONE LIQ SWEEP" if in_macro_zone else "LIQUIDITY SWEEP REVERSAL"
-    if str(summary.get("local_breakout", "NONE")).startswith(dir_tag):
-        return "VOLUME RANGE BREAKOUT"
     if bool(summary.get("coil_squeeze")) and any(e.get("direction") == dir_tag and int(e.get("bars_ago", 99)) <= 8 for e in bos):
         return "VOLATILITY COIL BREAKOUT"
     if fvgs and any(
@@ -472,6 +470,15 @@ def classify_setup_archetype(
         for f in fvgs
     ):
         return "TREND FVG RETEST"
+    if str(summary.get("local_breakout", "NONE")).startswith(dir_tag):
+        return "VOLUME RANGE BREAKOUT"
+
+    # 3) Macro 90D Cycle Base & Continuation Fallbacks
+    if side == "LONG":
+        if cycle_phase == "MULTI_MONTH_BASE_BREAKOUT":
+            return "🚀 90D BASE BREAKOUT LONG"
+        if cycle_phase == "REVERSING_UP_FROM_LOW":
+            return "💎 90D BOTTOM REVERSAL LONG"
     if bos and any(e.get("direction") == dir_tag and int(e.get("bars_ago", 99)) <= 10 for e in bos):
         return "BOS STRUCTURE CONTINUATION"
     return "MULTI-TF CONFLUENCE PULLBACK"
@@ -817,15 +824,31 @@ class MarketSignalPredictor:
         if not roster_syms:
             roster_syms = list(config.DEFAULT_PINNED_WATCHLIST)
 
-        # Prioritize Pre-Pump Whale Accumulation + Next-Long/Short Movers (ALL coins, min_vol=0!) + Squeezes + Roster
+        # v4.6 Golden-Era Universe Priority for Predicted Setups:
+        # Next Long/Short (`mover_radar`) still scans 100% of all 535+ coins (`min_vol=0`), while `Predicted Setups`
+        # evaluates Institutional Majors + Stratified Liquid Roster + Liquid Movers/Squeezes/Pre-Pumps FIRST so
+        # obscure $300K micro-caps (`FOGO`/`DOOD`) never crowd out BTC, ETH, SOL, DOGE, LINK, AVAX, SUI, ENA, XRP!
+        pinned_leaders = [
+            sym_p
+            for sym_p in config.DEFAULT_PINNED_WATCHLIST
+            if not self.radar.market_state or sym_p in self.radar.market_state
+        ]
         pre_pump_syms: List[str] = []
         mover_syms: List[str] = []
         if self.mover_engine is not None:
             try:
-                mv_snap = self.mover_engine.get_session_snapshot(min_vol_usdt=0.0)
+                mv_snap = self.mover_engine.get_session_snapshot(min_vol_usdt=1_500_000.0)
                 mv_rows = mv_snap.get("rows", [])
-                pre_pump_syms = [r["symbol"] for r in mv_rows if r.get("is_pre_pump")][:12]
-                mover_syms = [r["symbol"] for r in mv_rows[:18]]
+                pre_pump_syms = [
+                    r["symbol"]
+                    for r in mv_rows
+                    if r.get("is_pre_pump") and float(r.get("quote_volume_24h", 0.0) or 0.0) >= 1_200_000.0
+                ][:10]
+                mover_syms = [
+                    r["symbol"]
+                    for r in mv_rows
+                    if float(r.get("quote_volume_24h", 0.0) or 0.0) >= 2_500_000.0
+                ][:16]
             except Exception:
                 mover_syms = []
 
@@ -834,33 +857,34 @@ class MarketSignalPredictor:
                 st["symbol"]
                 for st in self.radar.market_state.values()
                 if st.get("squeeze_intel", {}).get("phase", "NEUTRAL") != "NEUTRAL"
+                and float(st.get("quote_volume_24h", 0.0) or 0.0) >= 3_000_000.0
             ],
             key=lambda sym_k: int(self.radar.market_state[sym_k].get("squeeze_intel", {}).get("score", 0)),
             reverse=True,
-        )[:12]
+        )[:10]
 
-        # Whole-Market Rotating Discovery Slice: guarantees ZERO coins out of all 530+ USDT Perps are ever ignored!
-        all_universe = sorted(
+        # Rotating Discovery Slice across tradable (>= $1.2M 24h vol) coins so emerging mid-caps are still discovered
+        tradable_universe = sorted(
             sym_u
             for sym_u, st_u in self.radar.market_state.items()
             if float(st_u.get("last_price", 0.0) or 0.0) > 0
+            and float(st_u.get("quote_volume_24h", 0.0) or 0.0) >= 1_200_000.0
         )
-        priority_core = list(dict.fromkeys(pre_pump_syms + mover_syms + market_sqz + roster_syms))
+        priority_core = list(dict.fromkeys(pinned_leaders + roster_syms[:28] + pre_pump_syms + mover_syms + market_sqz + roster_syms[28:]))
         rot_slice: List[str] = []
-        if all_universe:
-            cur_u = int(getattr(self, "_universe_scan_cursor", 0) or 0) % len(all_universe)
+        if tradable_universe:
+            cur_u = int(getattr(self, "_universe_scan_cursor", 0) or 0) % len(tradable_universe)
             core_set = set(priority_core)
             checked_u = 0
-            while checked_u < len(all_universe) and len(rot_slice) < 14:
-                cand_u = all_universe[cur_u]
-                cur_u = (cur_u + 1) % len(all_universe)
+            while checked_u < len(tradable_universe) and len(rot_slice) < 6:
+                cand_u = tradable_universe[cur_u]
+                cur_u = (cur_u + 1) % len(tradable_universe)
                 checked_u += 1
                 if cand_u not in core_set:
                     rot_slice.append(cand_u)
             self._universe_scan_cursor = cur_u
 
-        # Reserve 14 slots for rotating universe discovery so every coin on Binance gets evaluated continuously
-        core_budget = max(24, max_symbols - len(rot_slice))
+        core_budget = max(36, max_symbols - len(rot_slice))
         candidates = (priority_core[:core_budget] + rot_slice)[:max_symbols]
         btc_1h_klines = await self._get_cached_klines("BTCUSDT", "1h", limit=35, ttl_sec=90.0)
         btc_1h_closes = [float(c["close"]) for c in btc_1h_klines]
@@ -879,7 +903,7 @@ class MarketSignalPredictor:
             elif b_arr[-1] < b_m7 <= b_m20 and b_chg3h <= -0.45:
                 btc_regime = "DOWNTREND"
 
-        mover_set = set(pre_pump_syms + mover_syms[:18] + market_sqz[:10] + rot_slice[:6])
+        mover_set = set(pinned_leaders + pre_pump_syms + mover_syms[:16] + market_sqz[:10])
         for idx_c, sym in enumerate(candidates):
             if self._stop_evt.is_set() or self.client.is_weight_high():
                 break
@@ -888,7 +912,7 @@ class MarketSignalPredictor:
                     sym,
                     btc_1h_closes,
                     btc_regime=btc_regime,
-                    priority_5m=(idx_c < 28 or sym in mover_set),
+                    priority_5m=(idx_c < 38 or sym in mover_set),
                 )
             except Exception as exc:
                 logger.debug("Predictor skip %s: %s", sym, exc)
@@ -1268,8 +1292,8 @@ class MarketSignalPredictor:
             self._step_single_signal(existing, live_price, now_chk)
             return
 
-        # Anti-Chop & Two-Sided Conflict Filter (v4.2): require >=16pt spread and counter_score < 50
-        if abs(long_sc - short_sc) < 16 or min(long_sc, short_sc) >= 50:
+        # Anti-Chop & Two-Sided Conflict Filter (v4.6): require >=13pt spread and counter_score < 50
+        if abs(long_sc - short_sc) < 13 or min(long_sc, short_sc) >= 50:
             return
         play = verdict_pkg["play_a"] if long_sc >= short_sc else verdict_pkg["play_b"]
         if not play.get("valid"):
@@ -1375,8 +1399,11 @@ class MarketSignalPredictor:
             if not has_bull_confirm or summary.get("trend") == "DOWNTREND":
                 return
         if archetype == "💎 90D BOTTOM REVERSAL LONG":
-            # 90D Bottom Reversal went 1W/3 (-1.15R; 0W/3 Auto-Bot): require actual closed BOS/CHoCH ↑ and non-downtrend 4H (or OI washout)!
+            # Require actual closed BOS/CHoCH ↑ + non-downtrend 4H, AND cap concurrent 90D base signals to max 2 so slow bases never flood 7/10 slots!
             if not has_bull_bos_15 or summary.get("trend") == "DOWNTREND" or (trend_4h_15 == "DOWNTREND" and oi_wash_15 != "OI_FLUSH_WASHOUT"):
+                return
+            open_90d = [s for s in open_tf_sigs if s.get("archetype") == "💎 90D BOTTOM REVERSAL LONG" and s.get("symbol") != symbol]
+            if len(open_90d) >= 2:
                 return
         if archetype in ("🚀 SHORT SQUEEZE FIRING", "🩸 LONG FLUSH SQUEEZE") and dist_atr > 0.35:
             return
@@ -1385,9 +1412,9 @@ class MarketSignalPredictor:
         # v3.4: Block climax BOS STRUCTURE CONTINUATION (2W/12 = 16.7% WR) unless pulling back near structural zone with calm RSI
         rsi_15_chk = float(summary.get("rsi14", 50.0) or 50.0)
         if archetype == "BOS STRUCTURE CONTINUATION":
-            if dist_atr > 0.30 or (side == "LONG" and rsi_15_chk >= 60.0) or (side == "SHORT" and (rsi_15_chk <= 40.0 or trend_4h_15 != "DOWNTREND")):
+            if dist_atr > 0.35 or (side == "LONG" and rsi_15_chk >= 61.0) or (side == "SHORT" and (rsi_15_chk <= 39.0 or trend_4h_15 == "UPTREND")):
                 return
-        # v4.1+: Hard Reversal-Conflict Veto + Stop-Distance Sweet-Spot Gate (0.68%..3.20% on 15m)
+        # v4.6: Hard Reversal-Conflict Veto + Volatility-Scaled ATR Stop Floor (restores BTC/ETH/SOL Majors banned by v4.1's fixed 0.68% wall!)
         wr_inst_15 = (verdict_pkg.get("institutional_intel") or {}).get("whale_reversal") or {}
         wr_loc_15 = struct_15.get("whale_reversals") or {}
         wr_sig_15 = str(wr_inst_15.get("signal") or wr_loc_15.get("signal") or "NONE")
@@ -1397,21 +1424,28 @@ class MarketSignalPredictor:
         if side == "SHORT" and wr_sig_15 == "BOTTOM_REVERSAL" and wr_sc_15 >= 68:
             return
         stop_dist_15_pct = (abs(entry_px - sl_px) / max(entry_px, 1e-12)) * 100.0
-        if stop_dist_15_pct < 0.68 or stop_dist_15_pct > 3.20:
+        min_15m_stop_pct = max(0.38, min(0.64, (atr / max(entry_px, 1e-12)) * 100.0 * 0.90))
+        if stop_dist_15_pct < min_15m_stop_pct or stop_dist_15_pct > 3.20:
             return
-        # v4.4 Anti-Top-Picking & Counter-Trend SHORT Shield (stops -16.72R SHORT / -9.60R UTAD / -4.19R EXHAUSTED_TOP bleed):
-        # 1) Never allow a single sweep wick to bypass BTC UPTREND protection!
-        # 2) Top-reversal archetypes (UTAD / EXHAUSTED_TOP / BLOWOFF_TOP) MUST have a closed 15m Bear BOS/CHoCH ↓ AND (4H DOWNTREND or >=82 score).
-        # 3) Counter-trend SHORTs against 4H UPTREND + 1D BULLISH are blocked unless confirmed Bear BOS ↓ + (>=84 reversal or IDIOSYNCRATIC DUMP).
+        # v4.6 Anti-Top-Picking Shield + Golden-Era Trend-Aligned SHORT Restoration (+65.55R in v3.2):
+        # 1) Block top-picking counter-trend SHORTs (15m/4H UPTREND, UTAD, EXHAUSTED_TOP) without confirmed Bear BOS ↓ + >=84 score.
+        # 2) Allow clean trend-following SHORTs when the coin itself is in a genuine 15m DOWNTREND & 4H != UPTREND (unless BTC STRONG_UPTREND).
         if side == "SHORT":
-            if archetype in ("🥀 EXHAUSTED TOP REVERSAL SHORT", "🐋 WHALE TOP REVERSAL (UTAD)", "🐋 BLOW-OFF TOP SHORT"):
+            is_top_fade_15 = archetype in ("🥀 EXHAUSTED TOP REVERSAL SHORT", "🐋 WHALE TOP REVERSAL (UTAD)", "🐋 BLOW-OFF TOP SHORT")
+            coin_in_downtrend_15 = (
+                summary.get("trend") == "DOWNTREND"
+                and trend_4h_15 != "UPTREND"
+                and not is_top_fade_15
+                and str((macro or {}).get("rs_regime", "IN_LINE")) != "ALPHA_LEADER"
+            )
+            if is_top_fade_15:
                 if not has_bear_bos_15 or (trend_4h_15 != "DOWNTREND" and wr_sc_15 < 82):
                     return
             if trend_4h_15 == "UPTREND" and bias_1d_15 == "BULLISH":
                 if not (has_bear_bos_15 and (wr_sc_15 >= 84 or btc_sync_15 == "IDIOSYNCRATIC DUMP")):
                     return
-            if symbol != "BTCUSDT" and btc_regime in ("STRONG_UPTREND", "UPTREND") and btc_sync_15 != "IDIOSYNCRATIC DUMP":
-                if not (has_bear_bos_15 and wr_sig_15 == "TOP_REVERSAL" and wr_sc_15 >= 84):
+            if symbol != "BTCUSDT" and btc_regime == "UPTREND" and btc_sync_15 != "IDIOSYNCRATIC DUMP":
+                if not coin_in_downtrend_15 and not (has_bear_bos_15 and wr_sig_15 == "TOP_REVERSAL" and wr_sc_15 >= 84):
                     return
         # v3.4: Never register a limit signal if live_price has already sliced past entry_price toward stop_loss (falling knife)
         if (side == "LONG" and live_price < entry_px * 0.9975) or (side == "SHORT" and live_price > entry_px * 1.0025):
@@ -1526,9 +1560,9 @@ class MarketSignalPredictor:
         wf_90_n = int((wf_90d_15 or {}).get("sample_trades", 0) or 0)
         wf_90_pf = float((wf_90d_15 or {}).get("profit_factor", 1.2) or 1.2)
         neg_wf = (
-            (wf_n_15 >= 5 and wf_pf_15 < 1.08)
-            or (wf_n_15 >= 3 and wf_pf_15 < 0.95)
-            or (wf_90_n >= 10 and wf_90_pf < 0.94 and wf_pf_15 < 1.10)
+            (wf_n_15 >= 6 and wf_pf_15 < 1.00)
+            or (wf_n_15 >= 3 and wf_pf_15 < 0.92)
+            or (wf_90_n >= 10 and wf_90_pf < 0.91 and wf_pf_15 < 1.05)
         )
         if neg_wf:
             return
@@ -1541,6 +1575,20 @@ class MarketSignalPredictor:
             grade = "A"
         else:
             return
+
+        # v4.6 Micro-Cap Slot Guard: keep thin <$1M tickers out (unless A+) & cap <$5M small-caps to <=2 slots so Majors own the board
+        qvol_15 = float(st_15.get("quote_volume_24h", 0.0) or 0.0)
+        is_pinned_15 = symbol in config.DEFAULT_PINNED_WATCHLIST
+        if 0.0 < qvol_15 < 1_000_000.0 and not is_pinned_15 and grade != "A+":
+            return
+        if 0.0 < qvol_15 < 5_000_000.0 and not is_pinned_15 and not existing:
+            open_micro_15 = [
+                s for s in open_tf_sigs
+                if 0.0 < float((s.get("capital_context") or {}).get("quote_volume_24h", 0.0) or 0.0) < 5_000_000.0
+                and s.get("symbol") not in config.DEFAULT_PINNED_WATCHLIST
+            ]
+            if len(open_micro_15) >= 2:
+                return
 
         now_ms = int(time.time() * 1000)
         trapped_15 = str(dv_15.get("trapped_oi_regime", "NONE"))
@@ -1599,7 +1647,7 @@ class MarketSignalPredictor:
 
         record = {
             "id": sig_id,
-            "engine_version": "4.4",
+            "engine_version": "4.6",
             "symbol": symbol,
             "timeframe": timeframe,
             "tab_target": tab_target,
@@ -1711,8 +1759,9 @@ class MarketSignalPredictor:
             self._step_single_signal(existing, live_price, now_5m_chk)
             return
 
-        # Anti-Chop & Conflict Filter on 5m (v4.2): require >=16pt spread, >=58 dominant score, and <48 opposing score
-        if abs(long_sc - short_sc) < 16 or max(long_sc, short_sc) < 58 or min(long_sc, short_sc) >= 48:
+        # Anti-Chop & Conflict Filter on 5m (v4.6 Golden-Era 5m Restoration: +66.02R / 59.0% WR in v3.2!):
+        # Require >=12pt directional spread, >=56 dominant score, and <49 opposing score
+        if abs(long_sc - short_sc) < 12 or max(long_sc, short_sc) < 56 or min(long_sc, short_sc) >= 49:
             return
         play = verdict5["play_a"] if long_sc >= short_sc else verdict5["play_b"]
         if not play.get("valid"):
@@ -1731,8 +1780,8 @@ class MarketSignalPredictor:
         wf_samples = int(wf.get("sample_trades", 0) or 0)
         wf_post = float(wf.get("posterior_win_prob", 0.54))
         wf_pf_5m = float(wf.get("profit_factor", 1.18) or 1.18)
-        # v4.2 5m Walk-Forward Quality Floor: require genuine historical profit factor >= 1.16 (blocks pf=1.12 chop)
-        if (wf_samples >= 8 and (wf_post < 0.525 or wf_pf_5m < 1.16)) or (wf_samples >= 4 and wf_pf_5m < 1.02):
+        # v4.6 Balanced 5m Walk-Forward Gate: blocks negative/bleeding 5m edge without choking 55-60% WR Major scalps
+        if (wf_samples >= 9 and (wf_post < 0.515 or wf_pf_5m < 1.03)) or (wf_samples >= 5 and wf_pf_5m < 0.94):
             return
 
         s5 = tf5.get("summary", {})
@@ -1754,16 +1803,26 @@ class MarketSignalPredictor:
         oi_d24_5m = float(dv_5m_pre.get("oi_delta_24h_pct", 0.0) or 0.0)
         btc_sync_5m = str((macro or {}).get("btc_sync", "SYNCED"))
 
-        # v4.2 5m Safety Gates: Sweet-spot stop, reversal-conflict veto, mid-air instant-fill guard & OI-liquidation guard
+        # v4.6 5m Safety Gates: Volatility-scaled ATR stop floor (restores BTC/ETH/SOL 5m scalps banned by 0.65% wall!)
         stop_dist_5m_pct = (abs(entry_px - sl_5m) / max(entry_px, 1e-12)) * 100.0
-        if stop_dist_5m_pct < 0.65 or stop_dist_5m_pct > 2.65 or dist_atr > 1.35:
+        min_5m_stop_pct = max(0.28, min(0.48, (atr / max(entry_px, 1e-12)) * 100.0 * 0.85))
+        if stop_dist_5m_pct < min_5m_stop_pct or stop_dist_5m_pct > 2.65 or dist_atr > 1.40:
             return
         wr_5m_chk = verdict5.get("whale_reversal") or {}
         wr_5m_sig = str(wr_5m_chk.get("signal", "NONE"))
         wr_5m_sc = int(wr_5m_chk.get("score", 0) or 0)
         if (side == "LONG" and wr_5m_sig == "TOP_REVERSAL" and wr_5m_sc >= 68) or (side == "SHORT" and wr_5m_sig == "BOTTOM_REVERSAL" and wr_5m_sc >= 68):
             return
-        if dist_atr < 0.14 and not in_htf_zone and wr_5m_sc < 68 and sq_phase_5m not in ("FIRING_SHORT_SQUEEZE", "FIRING_LONG_SQUEEZE"):
+        ema_aligned_5m = (side == "LONG" and s5.get("ema_alignment") == "BULL") or (side == "SHORT" and s5.get("ema_alignment") == "BEAR")
+        has_5m_anchor = bool(st5_struct.get("order_blocks") or st5_struct.get("fvgs") or st5_struct.get("sweeps"))
+        if (
+            dist_atr < 0.06
+            and not ema_aligned_5m
+            and not has_5m_anchor
+            and not in_htf_zone
+            and wr_5m_sc < 68
+            and sq_phase_5m not in ("FIRING_SHORT_SQUEEZE", "FIRING_LONG_SQUEEZE")
+        ):
             return
         if (side == "LONG" and live_price < entry_px * 0.998) or (side == "SHORT" and live_price > entry_px * 1.002):
             return
@@ -1805,8 +1864,12 @@ class MarketSignalPredictor:
                 return
             if ("FUNDING_WHIPSAW" in trap_codes or "FUNDING_SETTLEMENT_TRAP" in trap_codes) and funding_pct >= 0.040:
                 return
-            if symbol != "BTCUSDT" and btc_regime in ("STRONG_UPTREND", "UPTREND") and btc_sync_5m != "IDIOSYNCRATIC DUMP":
+            if symbol != "BTCUSDT" and btc_regime == "STRONG_UPTREND" and btc_sync_5m != "IDIOSYNCRATIC DUMP":
                 return
+            if symbol != "BTCUSDT" and btc_regime == "UPTREND" and btc_sync_5m != "IDIOSYNCRATIC DUMP":
+                coin_bear_5m = s5.get("ema_alignment") == "BEAR" and str((macro or {}).get("trend_4h", "RANGE")) != "UPTREND"
+                if not coin_bear_5m and not (wr_5m_sig == "TOP_REVERSAL" and wr_5m_sc >= 84):
+                    return
             if sq_phase_5m in ("EXHAUSTED_DOWN_LONG_NEXT", "FIRING_SHORT_SQUEEZE") or obi_val >= 0.25:
                 return
             if liq_draw == "SHORT_LIQ_MAGNET_UP" and not sl_prot_5m and sq_phase_5m not in ("FIRING_LONG_SQUEEZE", "GETTING_READY_SHORT"):
@@ -1880,7 +1943,7 @@ class MarketSignalPredictor:
                 liq_logit -= 0.22
 
         archetype_5m = classify_setup_archetype(side, st5_struct, s5, funding_pct, in_htf_zone, squeeze_phase=sq_phase_5m)
-        if archetype_5m == "TREND FVG RETEST" and float(wf.get("posterior_win_prob", 0.54)) < 0.55:
+        if archetype_5m == "TREND FVG RETEST" and wf_samples >= 8 and wf_post < 0.52 and wf_pf_5m < 1.15:
             return
 
         liquidity_context = {
@@ -1990,11 +2053,25 @@ class MarketSignalPredictor:
         ):
             return
 
+        # v4.6 Micro-Cap Slot Guard on 5m: prevent <$1M thin tickers (unless A+) & cap <$5M small-caps to <=2 slots
+        qvol_5m = float(st_5m.get("quote_volume_24h", 0.0) or 0.0)
+        is_pinned_5m = symbol in config.DEFAULT_PINNED_WATCHLIST
+        if 0.0 < qvol_5m < 1_000_000.0 and not is_pinned_5m and pred["grade"] != "A+":
+            return
+
         # Anti-Correlation Directional Cap on 5m: max 7 at-risk slots on same side (TP1_LOCKED/TP2_RUNNER is risk-free)
         open_5m = [
             s for s in self.signals.values()
             if s.get("timeframe") == "5m" and s["lifecycle"] in ("ENTER_NOW", "ARMED", "IN_TRADE", "TP1_LOCKED", "TP2_RUNNER")
         ]
+        if 0.0 < qvol_5m < 5_000_000.0 and not is_pinned_5m and not existing:
+            open_micro_5m = [
+                s for s in open_5m
+                if 0.0 < float((s.get("capital_context") or {}).get("quote_volume_24h", 0.0) or 0.0) < 5_000_000.0
+                and s.get("symbol") not in config.DEFAULT_PINNED_WATCHLIST
+            ]
+            if len(open_micro_5m) >= 2:
+                return
         same_side_5m = [
             s for s in open_5m
             if s.get("side") == side and s.get("lifecycle") not in ("TP1_LOCKED", "TP2_RUNNER")
@@ -2063,7 +2140,7 @@ class MarketSignalPredictor:
         wr_5m_obj = verdict5.get("whale_reversal") or {}
         record = {
             "id": sig_id,
-            "engine_version": "4.4",
+            "engine_version": "4.6",
             "symbol": symbol,
             "timeframe": "5m",
             "tab_target": "scalp",
