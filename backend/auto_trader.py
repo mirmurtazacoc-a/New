@@ -919,10 +919,29 @@ class MicroAutoScalpBot:
                 if (sig_side == "LONG" and fund_pct >= 0.045) or (sig_side == "SHORT" and fund_pct <= -0.045):
                     continue
 
+            if sig.get("velocity_brake_active"):
+                continue
+
             side_cnt = sum(1 for t in self.open_trades.values() if t.get("side") == sig_side)
             eff_side_cap = (max_corr_same_side + 1) if is_decoupled_mover else max_corr_same_side
             if side_cnt >= eff_side_cap:
                 continue
+
+            # v5.0 Narrative / Sector Anti-Correlation Cap on Auto-Bot Slots (max 2 same-side per correlated alt sector)
+            from backend.mover_radar import classify_coin_sector
+
+            bot_sec = classify_coin_sector(sym)
+            if bot_sec not in ("BTC_ETH", "OTHER"):
+                sec_bot_cap = 3 if bot_sec == "L1_MAJOR" else 2
+                sec_open_cnt = sum(
+                    1
+                    for t in self.open_trades.values()
+                    if t.get("side") == sig_side
+                    and not t.get("be_locked")
+                    and classify_coin_sector(str(t.get("symbol", ""))) == bot_sec
+                )
+                if sec_open_cnt >= sec_bot_cap:
+                    continue
 
             meta = self.client.symbols_meta.get(sym)
             if not meta:
@@ -1174,7 +1193,17 @@ class MicroAutoScalpBot:
         side = ot["side"]
         if ot["status"] == "RESTING_MAKER":
             entry = float(ot["entry_price"])
-            if (side == "LONG" and live_px <= entry) or (side == "SHORT" and live_px >= entry):
+            env_m = (
+                self.radar.get_price_envelope_since(sym, int(ot.get("opened_ms") or now_ms), live_px, exclusive=True)
+                if hasattr(self.radar, "get_price_envelope_since")
+                else {"low": live_px, "high": live_px}
+            )
+            touched_maker = (side == "LONG" and env_m["low"] <= entry) or (side == "SHORT" and env_m["high"] >= entry)
+            if touched_maker:
+                if self.predictor is not None and hasattr(self.predictor, "_is_velocity_brake_triggered"):
+                    braked_b, _ = self.predictor._is_velocity_brake_triggered({"symbol": sym, "side": side}, now_ms)
+                    if braked_b:
+                        return False
                 ot["status"] = "IN_POSITION"
                 ot["fill_price"] = entry
                 ot["filled_ms"] = now_ms
@@ -1213,9 +1242,32 @@ class MicroAutoScalpBot:
             self._close_paper_trade(sym, tp, reason="TAKE_PROFIT", is_taker_exit=False)
             return True
 
-        # 2a. 45-Minute Stale-Scalp Scratch Guard (was 18m, which prematurely scratched 7/7 resting 5m setups!)
+        # 2a-0. v5.0 Smart In-Trade Early Thesis Invalidation Abort (cuts broken trades at -0.25R..-0.80R before full -1R SL)
         filled_ms = int(ot.get("filled_ms") or ot.get("opened_ms") or now_ms)
         held_ms = now_ms - filled_ms
+        if (
+            not ot.get("tp1_banked")
+            and not ot.get("be_locked")
+            and self.predictor is not None
+            and hasattr(self.predictor, "_check_in_trade_thesis_abort")
+        ):
+            abort_bot_msg = self.predictor._check_in_trade_thesis_abort(
+                {
+                    "symbol": sym,
+                    "side": side,
+                    "timeframe": ot.get("timeframe", "5m"),
+                    "filled_ms": filled_ms,
+                    "mfe_r": ot.get("peak_r", 0.0),
+                },
+                cur_r,
+                now_ms,
+            )
+            if abort_bot_msg:
+                self._log("PROTECT", f"[{sym}] {abort_bot_msg} (@ {cur_r:+.2f}R)")
+                self._close_paper_trade(sym, live_px, reason="THESIS_ABORT", is_taker_exit=True)
+                return True
+
+        # 2a. 45-Minute Stale-Scalp Scratch Guard (was 18m, which prematurely scratched 7/7 resting 5m setups!)
         if (
             str(ot.get("timeframe", "5m")) in ("3m", "5m")
             and not ot.get("tp1_banked")

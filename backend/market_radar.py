@@ -507,6 +507,8 @@ class MarketRadar:
         self._alert_cooldowns: Dict[Tuple[str, str], float] = {}
         self._alert_cooldown_sec: float = 180.0
         self._last_15m_eval_ts: Dict[str, float] = {}
+        # v5.0 Sub-Second / 1s Tick Envelope Ring: symbol -> deque of (ts_ms, last_px, mark_px)
+        self.tick_rings: Dict[str, Deque[Tuple[int, float, float]]] = {}
 
         self._load_watchlist_file()
 
@@ -700,6 +702,9 @@ class MarketRadar:
                         st["change_15m_pct"] = round(((px - p15) / p15) * 100.0, 3)
 
             st["updated_ts"] = now_s
+            ts_rec_ms = int(now_ms if now_ms is not None else now_s * 1000)
+            if px > 0:
+                self._record_tick_sample(sym, px, float(st.get("mark_price") or px), ts_rec_ms)
             self._refresh_symbol_liq_and_tags(sym, now_sec=now_s, now_ms=now_ms)
             accepted += 1
         if accepted:
@@ -754,6 +759,9 @@ class MarketRadar:
                     st["funding_trend"] = "STABLE"
 
             st["updated_ts"] = now_s
+            ts_mk_ms = int(now_ms if now_ms is not None else now_s * 1000)
+            if mark > 0:
+                self._record_tick_sample(sym, float(st.get("last_price") or mark), mark, ts_mk_ms)
             # Throttle tag/squeeze recomputation on 1s markPrice ticks to 2.5s in live mode (always immediate in unit tests)
             if now_ms is not None or (now_s - float(st.get("_last_tag_ts", 0.0))) >= 2.5:
                 self._refresh_symbol_liq_and_tags(sym, now_sec=now_s, now_ms=now_ms)
@@ -804,6 +812,71 @@ class MarketRadar:
         if accepted:
             self.frame_counts["forceOrder"] += 1
         return accepted
+
+    def _record_tick_sample(self, symbol: str, last_px: float, mark_px: float, ts_ms: int) -> None:
+        ring = self.tick_rings.get(symbol)
+        if ring is None:
+            ring = deque(maxlen=90)
+            self.tick_rings[symbol] = ring
+        eff_last = last_px if last_px > 0 else mark_px
+        eff_mark = mark_px if mark_px > 0 else eff_last
+        if eff_last <= 0:
+            return
+        if ring and ring[-1][0] == ts_ms and ring[-1][1] == eff_last and ring[-1][2] == eff_mark:
+            return
+        ring.append((ts_ms, eff_last, eff_mark))
+        cutoff = ts_ms - 120_000
+        while ring and ring[0][0] < cutoff:
+            ring.popleft()
+
+    def get_price_envelope_since(
+        self,
+        symbol: str,
+        since_ms: int,
+        fallback_px: float,
+        fallback_mark: Optional[float] = None,
+        exclusive: bool = False,
+    ) -> Dict[str, float]:
+        """
+        Return causal `[low, high]` last-price and mark-price envelopes strictly since `since_ms`
+        using 1s WebSocket tick rings + any 15m kline bars opened at/after `since_ms`.
+        """
+        mk = float(fallback_mark) if (fallback_mark is not None and fallback_mark > 0) else fallback_px
+        hi_last = fallback_px
+        lo_last = fallback_px
+        hi_mark = mk
+        lo_mark = mk
+
+        ring = self.tick_rings.get(symbol)
+        if ring and since_ms > 0:
+            for t_ms, l_p, m_p in ring:
+                ok = (t_ms > since_ms) if exclusive else (t_ms >= since_ms)
+                if ok and l_p > 0:
+                    hi_last = max(hi_last, l_p)
+                    lo_last = min(lo_last, l_p)
+                    if m_p > 0:
+                        hi_mark = max(hi_mark, m_p)
+                        lo_mark = min(lo_mark, m_p)
+
+        kbuf_15 = self.kline_15m_buffers.get(symbol)
+        if kbuf_15 and since_ms > 0:
+            for b in kbuf_15:
+                b_open = int(b.get("open_time", 0) or 0)
+                if (b_open > since_ms) if exclusive else (b_open >= since_ms):
+                    b_hi = float(b.get("high", fallback_px) or fallback_px)
+                    b_lo = float(b.get("low", fallback_px) or fallback_px)
+                    hi_last = max(hi_last, b_hi)
+                    lo_last = min(lo_last, b_lo)
+                    if b.get("is_closed"):
+                        hi_mark = max(hi_mark, b_hi)
+                        lo_mark = min(lo_mark, b_lo)
+
+        return {
+            "high": hi_last,
+            "low": lo_last,
+            "mark_high": hi_mark,
+            "mark_low": lo_mark,
+        }
 
     def _refresh_symbol_liq_and_tags(
         self,

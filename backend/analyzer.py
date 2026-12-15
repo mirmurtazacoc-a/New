@@ -4345,8 +4345,12 @@ def generate_master_verdict(
         },
     }
 
-    # Walk-Forward Bayesian Prediction Calibration for both plays
-    from backend.signal_predictor import calibrate_setup_prediction, walk_forward_backtest
+    # Walk-Forward Bayesian Prediction Calibration for both plays (v5.0: Archetype-Matched Simulation)
+    from backend.signal_predictor import (
+        calibrate_setup_prediction,
+        classify_setup_archetype,
+        walk_forward_backtest,
+    )
 
     candles_15m = tf_15m.get("candles", [])
     candles_15m_closed = (
@@ -4354,8 +4358,26 @@ def generate_master_verdict(
         if (len(candles_15m) >= 12 and not bool(candles_15m[-1].get("is_closed", True)))
         else candles_15m
     )
-    wf_long = walk_forward_backtest(candles_15m_closed, side="LONG", horizon_bars=20)
-    wf_short = walk_forward_backtest(candles_15m_closed, side="SHORT", horizon_bars=20)
+    arch_a = classify_setup_archetype(
+        side="LONG",
+        structure=tf_15m.get("structure", {}),
+        summary=s15,
+        funding_rate_pct=funding_rate_pct,
+        in_macro_zone=bool(macro.get("in_macro_zone")),
+        squeeze_phase=sq_phase,
+        cycle_phase=cyc_phase,
+    )
+    arch_b = classify_setup_archetype(
+        side="SHORT",
+        structure=tf_15m.get("structure", {}),
+        summary=s15,
+        funding_rate_pct=funding_rate_pct,
+        in_macro_zone=bool(macro.get("in_macro_zone")),
+        squeeze_phase=sq_phase,
+        cycle_phase=cyc_phase,
+    )
+    wf_long = walk_forward_backtest(candles_15m_closed, side="LONG", archetype=arch_a, horizon_bars=20)
+    wf_short = walk_forward_backtest(candles_15m_closed, side="SHORT", archetype=arch_b, horizon_bars=20)
     rvol15 = float(s15.get("effective_rvol", s15.get("rvol", 1.0)) or 1.0)
 
     sq_a_adj = (
@@ -4410,6 +4432,7 @@ def generate_master_verdict(
         liquidity_bonus_logit=a_liq_logit,
         symbol=symbol,
         timeframe="15m",
+        archetype=arch_a,
         liquidity_context=play_a["liquidity"],
         squeeze_intel=sq,
         wf_macro_90d=macro.get("wf_90d_long"),
@@ -4428,6 +4451,7 @@ def generate_master_verdict(
         liquidity_bonus_logit=b_liq_logit,
         symbol=symbol,
         timeframe="15m",
+        archetype=arch_b,
         liquidity_context=play_b["liquidity"],
         squeeze_intel=sq,
         wf_macro_90d=macro.get("wf_90d_short"),

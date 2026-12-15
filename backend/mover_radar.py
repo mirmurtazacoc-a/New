@@ -39,6 +39,290 @@ logger = logging.getLogger("perppulse.movers")
 
 MOVER_OUTCOMES_FILE: Path = config.DATA_DIR / "mover_outcomes.json"
 
+_SECTOR_EXACT: Dict[str, str] = {
+    # Core Benchmark Majors
+    "BTC": "BTC_ETH",
+    "ETH": "BTC_ETH",
+    "BTCDOM": "BTC_ETH",
+    # L1 Smart-Contract Majors
+    "SOL": "L1_MAJOR",
+    "BNB": "L1_MAJOR",
+    "XRP": "L1_MAJOR",
+    "ADA": "L1_MAJOR",
+    "AVAX": "L1_MAJOR",
+    "TRX": "L1_MAJOR",
+    "DOT": "L1_MAJOR",
+    "TON": "L1_MAJOR",
+    "SUI": "L1_MAJOR",
+    "APT": "L1_MAJOR",
+    "NEAR": "L1_MAJOR",
+    "SEI": "L1_MAJOR",
+    "TIA": "L1_MAJOR",
+    "INJ": "L1_MAJOR",
+    "ATOM": "L1_MAJOR",
+    "HBAR": "L1_MAJOR",
+    "LTC": "L1_MAJOR",
+    "BCH": "L1_MAJOR",
+    "ETC": "L1_MAJOR",
+    "ICP": "L1_MAJOR",
+    "ALGO": "L1_MAJOR",
+    "FTM": "L1_MAJOR",
+    "S": "L1_MAJOR",
+    "SONIC": "L1_MAJOR",
+    "BERA": "L1_MAJOR",
+    "KAS": "L1_MAJOR",
+    # High-Beta Meme Basket
+    "DOGE": "MEME",
+    "PEPE": "MEME",
+    "SHIB": "MEME",
+    "WIF": "MEME",
+    "BONK": "MEME",
+    "FLOKI": "MEME",
+    "BOME": "MEME",
+    "MEME": "MEME",
+    "TURBO": "MEME",
+    "NEIRO": "MEME",
+    "CAT": "MEME",
+    "POPCAT": "MEME",
+    "PNUT": "MEME",
+    "ACT": "MEME",
+    "GOAT": "MEME",
+    "MOODENG": "MEME",
+    "CHILLGUY": "MEME",
+    "FARTCOIN": "MEME",
+    "TRUMP": "MEME",
+    "MELANIA": "MEME",
+    "BRETT": "MEME",
+    "MOG": "MEME",
+    "SATS": "MEME",
+    "ORDI": "MEME",
+    "DOGS": "MEME",
+    "PEOPLE": "MEME",
+    "BABYDOGE": "MEME",
+    "CHEEMS": "MEME",
+    "PONKE": "MEME",
+    "MYRO": "MEME",
+    # AI & DePIN Narrative
+    "FET": "AI_DEPIN",
+    "TAO": "AI_DEPIN",
+    "RENDER": "AI_DEPIN",
+    "RNDR": "AI_DEPIN",
+    "WLD": "AI_DEPIN",
+    "ARKM": "AI_DEPIN",
+    "VIRTUAL": "AI_DEPIN",
+    "AIXBT": "AI_DEPIN",
+    "AI16Z": "AI_DEPIN",
+    "GRIFFAIN": "AI_DEPIN",
+    "ZEREBRO": "AI_DEPIN",
+    "SWARMS": "AI_DEPIN",
+    "GRASS": "AI_DEPIN",
+    "IO": "AI_DEPIN",
+    "ATH": "AI_DEPIN",
+    "AKT": "AI_DEPIN",
+    "PHB": "AI_DEPIN",
+    "AGIX": "AI_DEPIN",
+    "OCEAN": "AI_DEPIN",
+    "NMR": "AI_DEPIN",
+    "COOKIE": "AI_DEPIN",
+    "KAITO": "AI_DEPIN",
+    "VANA": "AI_DEPIN",
+    "FIL": "AI_DEPIN",
+    "AR": "AI_DEPIN",
+    "THETA": "AI_DEPIN",
+    "LPT": "AI_DEPIN",
+    "GLM": "AI_DEPIN",
+    # DeFi & RWA Yield
+    "UNI": "DEFI_RWA",
+    "AAVE": "DEFI_RWA",
+    "LINK": "DEFI_RWA",
+    "MKR": "DEFI_RWA",
+    "ENA": "DEFI_RWA",
+    "ONDO": "DEFI_RWA",
+    "PENDLE": "DEFI_RWA",
+    "LDO": "DEFI_RWA",
+    "CRV": "DEFI_RWA",
+    "SNX": "DEFI_RWA",
+    "COMP": "DEFI_RWA",
+    "DYDX": "DEFI_RWA",
+    "GMX": "DEFI_RWA",
+    "JUP": "DEFI_RWA",
+    "RAY": "DEFI_RWA",
+    "CAKE": "DEFI_RWA",
+    "SUSHI": "DEFI_RWA",
+    "1INCH": "DEFI_RWA",
+    "EIGEN": "DEFI_RWA",
+    "ETHFI": "DEFI_RWA",
+    "USUAL": "DEFI_RWA",
+    "MORPHO": "DEFI_RWA",
+    "COW": "DEFI_RWA",
+    "CETUS": "DEFI_RWA",
+    "ORCA": "DEFI_RWA",
+    "RSR": "DEFI_RWA",
+    "OM": "DEFI_RWA",
+    "TRU": "DEFI_RWA",
+    "POLYX": "DEFI_RWA",
+    # L2 Scaling & Modular Infra
+    "ARB": "L2_INFRA",
+    "OP": "L2_INFRA",
+    "POL": "L2_INFRA",
+    "MATIC": "L2_INFRA",
+    "STRK": "L2_INFRA",
+    "ZK": "L2_INFRA",
+    "MANTA": "L2_INFRA",
+    "METIS": "L2_INFRA",
+    "IMX": "L2_INFRA",
+    "STX": "L2_INFRA",
+    "BLAST": "L2_INFRA",
+    "SCROLL": "L2_INFRA",
+    "LINEA": "L2_INFRA",
+    "MOVE": "L2_INFRA",
+    "ZRO": "L2_INFRA",
+    "W": "L2_INFRA",
+    "AXL": "L2_INFRA",
+    "ALT": "L2_INFRA",
+    "DYM": "L2_INFRA",
+    "SAGA": "L2_INFRA",
+    "OMNI": "L2_INFRA",
+    "BB": "L2_INFRA",
+    # Solana Ecosystem Beta
+    "JTO": "SOL_ECO",
+    "PYTH": "SOL_ECO",
+    "TNSR": "SOL_ECO",
+    "DRIFT": "SOL_ECO",
+    "KMNO": "SOL_ECO",
+    "ZEUS": "SOL_ECO",
+    "SOLAYER": "SOL_ECO",
+    "ME": "SOL_ECO",
+    "PENGU": "SOL_ECO",
+    # Gaming & Metaverse
+    "AXS": "GAMING_NFT",
+    "SAND": "GAMING_NFT",
+    "MANA": "GAMING_NFT",
+    "GALA": "GAMING_NFT",
+    "APE": "GAMING_NFT",
+    "BLUR": "GAMING_NFT",
+    "BEAMX": "GAMING_NFT",
+    "PIXEL": "GAMING_NFT",
+    "PORTAL": "GAMING_NFT",
+    "RONIN": "GAMING_NFT",
+    "YGG": "GAMING_NFT",
+    "ILV": "GAMING_NFT",
+    "MAGIC": "GAMING_NFT",
+    "PRIME": "GAMING_NFT",
+    "NOT": "GAMING_NFT",
+    "HMSTR": "GAMING_NFT",
+    "CATI": "GAMING_NFT",
+    "ANIME": "GAMING_NFT",
+}
+
+
+def classify_coin_sector(symbol: str) -> str:
+    """Classify any Binance USD-M perp into an institutional narrative/correlation bucket."""
+    s = str(symbol or "").strip().upper().replace("/", "").replace(":USDT", "")
+    if s.endswith("USDT"):
+        s = s[:-4]
+    for pref in ("1000000", "10000", "1000", "1M"):
+        if s.startswith(pref) and len(s) > len(pref):
+            s = s[len(pref) :]
+            break
+    if s in _SECTOR_EXACT:
+        return _SECTOR_EXACT[s]
+    if any(tok in s for tok in ("DOGE", "PEPE", "SHIB", "BONK", "FLOKI", "INU", "CAT", "MEME", "FROG")):
+        return "MEME"
+    if any(tok in s for tok in ("AI", "GPT", "AGI")):
+        return "AI_DEPIN"
+    return "OTHER"
+
+
+def compute_alt_rotation_regime(
+    market_state: Dict[str, Dict[str, Any]],
+    micro_cache: Optional[Dict[str, Tuple[float, Dict[str, Any]]]] = None,
+) -> Dict[str, Any]:
+    """
+    Compute live Altseason Rotation vs BTC Dominance Liquidity-Drain regime using free Binance
+    `BTCDOMUSDT` perp + `ETHUSDT` vs `BTCUSDT` (`ETH/BTC`) relative momentum.
+    """
+    mc_map = micro_cache or {}
+    btc_st = market_state.get("BTCUSDT", {})
+    eth_st = market_state.get("ETHUSDT", {})
+    dom_st = market_state.get("BTCDOMUSDT", {})
+
+    btc_mc = (mc_map.get("BTCUSDT") or (0.0, {}))[1]
+    eth_mc = (mc_map.get("ETHUSDT") or (0.0, {}))[1]
+    dom_mc = (mc_map.get("BTCDOMUSDT") or (0.0, {}))[1]
+
+    btc_15m = float(btc_mc.get("k_chg_15m", btc_st.get("change_15m_pct", 0.0)) or 0.0)
+    btc_24h = float(btc_st.get("change_24h_pct", 0.0) or 0.0)
+    eth_15m = float(eth_mc.get("k_chg_15m", eth_st.get("change_15m_pct", 0.0)) or 0.0)
+    eth_24h = float(eth_st.get("change_24h_pct", 0.0) or 0.0)
+
+    has_dom = bool(dom_st and float(dom_st.get("last_price", 0.0) or 0.0) > 0)
+    has_eth = bool(eth_st and float(eth_st.get("last_price", 0.0) or 0.0) > 0)
+    dom_15m = float(dom_mc.get("k_chg_15m", dom_st.get("change_15m_pct", 0.0)) or 0.0) if has_dom else 0.0
+    dom_24h = float(dom_st.get("change_24h_pct", 0.0) or 0.0) if has_dom else 0.0
+
+    eth_btc_15m = round(eth_15m - btc_15m, 3) if has_eth else 0.0
+    eth_btc_24h = round(eth_24h - btc_24h, 2) if has_eth else 0.0
+
+    regime = "BALANCED_ROTATION"
+    badge = ""
+    alt_long_pts = 0
+    alt_short_pts = 0
+    alt_long_logit = 0.0
+    alt_short_logit = 0.0
+    runner_boost = False
+
+    if (
+        ((has_dom and (dom_15m <= -0.18 or dom_24h <= -0.60)) and (not has_eth or eth_btc_15m >= 0.08 or eth_btc_24h >= 0.40))
+        or ((not has_dom) and has_eth and eth_btc_15m >= 0.35 and eth_btc_24h >= 1.10)
+    ) and btc_15m > -0.85:
+        regime = "ALTSEASON_ROTATION"
+        dom_txt = f"BTCDOM {dom_15m:+.2f}%" if has_dom else "ETH Leading"
+        badge = f"🔥 ALT ROTATION ({dom_txt} • ETH/BTC {eth_btc_15m:+.2f}%)"
+        alt_long_pts = 3
+        alt_short_pts = -3
+        alt_long_logit = 0.05
+        alt_short_logit = -0.07
+        runner_boost = True
+    elif (
+        (btc_15m >= 0.35 or btc_24h >= 1.50)
+        and ((has_dom and (dom_15m >= 0.22 or dom_24h >= 0.75)) or (has_eth and eth_btc_15m <= -0.38))
+        and (not has_eth or eth_btc_15m <= -0.10)
+    ):
+        regime = "BTC_DRAIN_HEADWIND"
+        dom_txt = f"BTCDOM {dom_15m:+.2f}%" if has_dom else f"ETH/BTC {eth_btc_15m:+.2f}%"
+        badge = f"🧲 BTC DOMINANCE DRAIN (BTC ↑ • {dom_txt})"
+        alt_long_pts = -5
+        alt_short_pts = 0
+        alt_long_logit = -0.08
+        alt_short_logit = 0.0
+    elif (
+        (btc_15m <= -0.35 or btc_24h <= -1.20)
+        and ((has_dom and (dom_15m >= 0.22 or dom_24h >= 0.70)) or (has_eth and eth_btc_15m <= -0.35))
+    ):
+        regime = "RISK_OFF_ALT_BLEED"
+        dom_txt = f"BTCDOM {dom_15m:+.2f}%" if has_dom else f"ETH/BTC {eth_btc_15m:+.2f}%"
+        badge = f"🩸 RISK-OFF ALT BLEED (BTC ↓ • {dom_txt})"
+        alt_long_pts = -6
+        alt_short_pts = 4
+        alt_long_logit = -0.09
+        alt_short_logit = 0.06
+
+    return {
+        "regime": regime,
+        "badge": badge,
+        "has_btcdom": has_dom,
+        "btcdom_change_15m_pct": round(dom_15m, 3),
+        "btcdom_change_24h_pct": round(dom_24h, 2),
+        "eth_btc_15m_pct": eth_btc_15m,
+        "eth_btc_24h_pct": eth_btc_24h,
+        "alt_long_pts": alt_long_pts,
+        "alt_short_pts": alt_short_pts,
+        "alt_long_logit": alt_long_logit,
+        "alt_short_logit": alt_short_logit,
+        "runner_boost": runner_boost,
+    }
+
 
 def detect_macro_whipsaw_shock(
     btc_st: Dict[str, Any],
@@ -181,12 +465,34 @@ def _apply_institutional_post_overlays(
     if mex_pts >= 4 and mex_sum:
         notes_extra.insert(0, mex_sum)
 
-    # 6) Learned Setup-Type Self-Calibration Shift
+    # 6) v5.0 BTCDOMUSDT & ETH/BTC Altseason Rotation vs BTC Liquidity-Drain Adjustment
+    rot = st.get("alt_rotation") if isinstance(st.get("alt_rotation"), dict) else {}
+    rot_reg = str(rot.get("regime", "BALANCED_ROTATION"))
+    rot_badge = ""
+    if sym_s not in ("BTCUSDT", "ETHUSDT", "BTCDOMUSDT") and rot_reg != "BALANCED_ROTATION":
+        if is_long:
+            if rot_reg == "ALTSEASON_ROTATION":
+                sc += int(rot.get("alt_long_pts", 3))
+                rot_badge = "🔥 Alt Rotation"
+            elif rot_reg in ("BTC_DRAIN_HEADWIND", "RISK_OFF_ALT_BLEED") and rs15 < 0.65:
+                sc += int(rot.get("alt_long_pts", -5))
+                rot_badge = "🧲 BTCDOM Drain" if rot_reg == "BTC_DRAIN_HEADWIND" else "🩸 Alt Bleed"
+        else:
+            if rot_reg == "RISK_OFF_ALT_BLEED" and rs15 <= 0.15:
+                sc += int(rot.get("alt_short_pts", 4))
+                rot_badge = "🩸 Alt Bleed Tailwind"
+            elif rot_reg == "ALTSEASON_ROTATION" and rs15 > -0.45:
+                sc += int(rot.get("alt_short_pts", -3))
+
+    # 7) Learned Setup-Type Self-Calibration Shift
     sc += int(st.get("setup_calibration_shift", 0) or 0)
 
     out = dict(winner)
     out["score"] = max(0, min(99, sc))
     out["readiness_pct"] = max(0, min(99, sc))
+    out["sector"] = classify_coin_sector(sym_s)
+    out["alt_rotation_regime"] = rot_reg
+    out["alt_rotation_badge"] = rot_badge
     out["basis_pct"] = round(basis_pct, 4)
     out["basis_badge"] = basis_badge
     out["htf_sky_badge"] = htf_sky_badge
@@ -1875,32 +2181,48 @@ class MarketDirectionalMoverEngine:
             tp1_r = abs(tp1 - entry) / risk
             tp2_r = abs(tp2 - entry) / risk
 
+            # v5.0 Causal Post-Event 1s Tick + 5m Kline High/Low Wick Envelope (strictly > phase_ms)
+            phase_ms = int(rec.get("tp1_ms") or rec.get("filled_ms") or rec.get("created_ms") or ts_ms)
+            hi_env = px
+            lo_env = px
+            if ts_ms > phase_ms and hasattr(self.radar, "get_price_envelope_since"):
+                r_env = self.radar.get_price_envelope_since(sym, phase_ms, px, exclusive=True)
+                hi_env = max(hi_env, float(r_env.get("high", px)))
+                lo_env = min(lo_env, float(r_env.get("low", px)))
+            kbuf = self.kline_5m_buffers.get(sym)
+            if kbuf and ts_ms > phase_ms:
+                for b in kbuf:
+                    if int(b.get("open_time", 0) or 0) > phase_ms:
+                        hi_env = max(hi_env, float(b.get("high", px) or px))
+                        lo_env = min(lo_env, float(b.get("low", px) or px))
+
             if status == "ARMED":
-                if (is_l and px <= sl) or ((not is_l) and px >= sl) or (ts_ms - int(rec["created_ms"])) > 45 * 60 * 1000:
+                if (is_l and lo_env <= sl) or ((not is_l) and hi_env >= sl) or (ts_ms - int(rec["created_ms"])) > 45 * 60 * 1000:
                     rec["status"] = "EXPIRED"
                     rec["resolved_ms"] = ts_ms
                     changed = True
-                elif (is_l and px >= tp1) or ((not is_l) and px <= tp1):
-                    rec["status"] = "EXPIRED"
-                    rec["resolved_ms"] = ts_ms
-                    changed = True
-                elif (is_l and px <= entry * 1.0003) or ((not is_l) and px >= entry * 0.9997):
+                elif (is_l and lo_env <= entry * 1.0003) or ((not is_l) and hi_env >= entry * 0.9997):
                     rec["status"] = "IN_TRADE"
                     rec["filled_ms"] = ts_ms
                     changed = True
+                elif (is_l and hi_env >= tp1) or ((not is_l) and lo_env <= tp1):
+                    rec["status"] = "EXPIRED"
+                    rec["resolved_ms"] = ts_ms
+                    changed = True
             elif status == "IN_TRADE":
-                if (is_l and px <= sl) or ((not is_l) and px >= sl):
+                if (is_l and lo_env <= sl) or ((not is_l) and hi_env >= sl):
                     rec["status"] = "STOPPED"
                     rec["realized_r"] = -1.0
                     rec["resolved_ms"] = ts_ms
                     changed = True
-                elif (is_l and px >= tp2) or ((not is_l) and px <= tp2):
+                elif (is_l and hi_env >= tp2) or ((not is_l) and lo_env <= tp2):
                     rec["status"] = "TP2_WON"
                     rec["realized_r"] = round(0.5 * tp1_r + 0.5 * tp2_r, 2)
                     rec["resolved_ms"] = ts_ms
                     changed = True
-                elif (is_l and px >= tp1) or ((not is_l) and px <= tp1):
+                elif (is_l and hi_env >= tp1) or ((not is_l) and lo_env <= tp1):
                     rec["status"] = "TP1_LOCKED"
+                    rec["tp1_ms"] = ts_ms
                     rec["active_sl"] = entry
                     changed = True
                 elif (ts_ms - int(rec.get("filled_ms", ts_ms))) > 3 * 3600 * 1000:
@@ -1910,14 +2232,14 @@ class MarketDirectionalMoverEngine:
                     rec["resolved_ms"] = ts_ms
                     changed = True
             elif status == "TP1_LOCKED":
-                if (is_l and px >= tp2) or ((not is_l) and px <= tp2):
-                    rec["status"] = "TP2_WON"
-                    rec["realized_r"] = round(0.5 * tp1_r + 0.5 * tp2_r, 2)
-                    rec["resolved_ms"] = ts_ms
-                    changed = True
-                elif (is_l and px <= entry) or ((not is_l) and px >= entry):
+                if (is_l and lo_env <= entry) or ((not is_l) and hi_env >= entry):
                     rec["status"] = "TP1_BE_WIN"
                     rec["realized_r"] = round(0.5 * tp1_r, 2)
+                    rec["resolved_ms"] = ts_ms
+                    changed = True
+                elif (is_l and hi_env >= tp2) or ((not is_l) and lo_env <= tp2):
+                    rec["status"] = "TP2_WON"
+                    rec["realized_r"] = round(0.5 * tp1_r + 0.5 * tp2_r, 2)
                     rec["resolved_ms"] = ts_ms
                     changed = True
 
@@ -2080,6 +2402,7 @@ class MarketDirectionalMoverEngine:
         btc_5m_ref = float(btc_mc.get("k_chg_5m_cur", btc_st.get("change_5m_pct", 0.0)) or 0.0)
         btc_15m_ref = float(btc_mc.get("k_chg_15m", btc_st.get("change_15m_pct", 0.0)) or 0.0)
         macro_shock = detect_macro_whipsaw_shock(btc_st, btc_mc, now_s=now_s)
+        alt_rotation = compute_alt_rotation_regime(self.radar.market_state, self.micro_cache)
         if btc_15m_ref <= -1.15 or btc_5m_ref <= -0.75:
             btc_reg_state = "BTC_FLUSH_CASCADE"
             btc_reg_banner = f"⚠️ BTC FLUSH CASCADE ({btc_15m_ref:+.2f}% 15m) — Weak Beta Longs Suppressed; Showing Decoupled RS Alpha & Shorts"
@@ -2088,10 +2411,12 @@ class MarketDirectionalMoverEngine:
             btc_reg_banner = f"🚀 BTC SQUEEZE RIP ({btc_15m_ref:+.2f}% 15m) — Counter-Trend Shorts Suppressed; Showing Leaders & Squeezes"
         else:
             btc_reg_state = "NORMAL"
-            btc_reg_banner = macro_shock["badge"] if macro_shock["active"] else ""
+            btc_reg_banner = macro_shock["badge"] if macro_shock["active"] else alt_rotation["badge"]
         setup_shifts = self._get_setup_calibration_shifts()
 
         for sym, st in list(self.radar.market_state.items()):
+            if sym == "BTCDOMUSDT":
+                continue
             cached = self.micro_cache.get(sym)
             micro = cached[1] if (cached and (now_s - cached[0]) < 330.0) else None
             dv_cached = (self.client._deriv_cache.get(sym) or (0.0, {}))[1] if hasattr(self.client, "_deriv_cache") else {}
@@ -2112,6 +2437,7 @@ class MarketDirectionalMoverEngine:
                 "btc_change_15m_pct": btc_15m_ref,
                 "btc_regime_state": btc_reg_state,
                 "macro_shock_active": macro_shock["active"],
+                "alt_rotation": alt_rotation,
                 "rs_5m_vs_btc": 0.0 if sym == "BTCUSDT" else round(coin_5m_v - btc_5m_ref, 3),
                 "rs_15m_vs_btc": 0.0 if sym == "BTCUSDT" else round(coin_15m_v - btc_15m_ref, 3),
             }
@@ -2214,6 +2540,9 @@ class MarketDirectionalMoverEngine:
 
             row = {
                 "symbol": sym,
+                "sector": classify_coin_sector(sym),
+                "alt_rotation_regime": verdict.get("alt_rotation_regime", alt_rotation["regime"]),
+                "alt_rotation_badge": verdict.get("alt_rotation_badge", ""),
                 "direction": verdict["direction"],
                 "stage": verdict["stage"],
                 "setup_type": verdict["setup_type"],
@@ -2292,6 +2621,7 @@ class MarketDirectionalMoverEngine:
                 "btc_change_5m_pct": round(btc_5m_ref, 2),
                 "btc_change_15m_pct": round(btc_15m_ref, 2),
                 "macro_shock": macro_shock,
+                "alt_rotation": alt_rotation,
                 "banner": btc_reg_banner,
             },
             "mover_performance": perf_summary,
@@ -2332,7 +2662,10 @@ class MarketDirectionalMoverEngine:
         btc_5m_m = float(btc_mc_m.get("k_chg_5m_cur", btc_st_m.get("change_5m_pct", 0.0)) or 0.0)
         btc_15m_m = float(btc_mc_m.get("k_chg_15m", btc_st_m.get("change_15m_pct", 0.0)) or 0.0)
 
+        alt_rotation_m = compute_alt_rotation_regime(self.radar.market_state, self.micro_cache)
         for sym, st in list(self.radar.market_state.items()):
+            if sym == "BTCDOMUSDT":
+                continue
             qvol = float(st.get("quote_volume_24h", 0.0) or 0.0)
             px = float(st.get("last_price", 0.0) or 0.0)
             if px <= 0 or qvol < eff_min_vol:
@@ -2356,6 +2689,7 @@ class MarketDirectionalMoverEngine:
                 "smart_money_bias": dv_cached.get("smart_money_bias", st.get("smart_money_bias", "BALANCED")),
                 "btc_change_5m_pct": btc_5m_m,
                 "btc_change_15m_pct": btc_15m_m,
+                "alt_rotation": alt_rotation_m,
                 "rs_5m_vs_btc": 0.0 if sym == "BTCUSDT" else round(coin_5m_m - btc_5m_m, 3),
                 "rs_15m_vs_btc": 0.0 if sym == "BTCUSDT" else round(coin_15m_m - btc_15m_m, 3),
             }
@@ -2405,6 +2739,9 @@ class MarketDirectionalMoverEngine:
 
             row = {
                 "symbol": sym,
+                "sector": classify_coin_sector(sym),
+                "alt_rotation_regime": verdict.get("alt_rotation_regime", alt_rotation_m["regime"]),
+                "alt_rotation_badge": verdict.get("alt_rotation_badge", ""),
                 "direction": verdict["direction"],
                 "stage": verdict["stage"],
                 "setup_type": verdict["setup_type"],

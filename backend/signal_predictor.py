@@ -54,6 +54,20 @@ MANUAL_TRADER_FILE = config.DATA_DIR / "manual_trader_state.json"
 # 1. Leak-Free Chronological Walk-Forward Setup Backtester
 # ---------------------------------------------------------------------------
 
+def _classify_wf_family(archetype: str) -> str:
+    """Map setup archetype label into one of 4 structural walk-forward backtest families."""
+    arch_u = str(archetype or "AUTO").strip().upper()
+    if arch_u in ("", "AUTO", "ANY"):
+        return "AUTO"
+    if any(k in arch_u for k in ("SWEEP", "SPRING", "UTAD", "REVERSAL", "CAPITULATION", "BLOW-OFF", "BLOWOFF", "EXHAUSTED")):
+        return "SWEEP_REVERSAL"
+    if any(k in arch_u for k in ("COIL", "SQUEEZE", "BREAKOUT", "BOS")):
+        return "COIL_BREAKOUT"
+    if any(k in arch_u for k in ("FVG", "PULLBACK", "ORDER BLOCK", "CONFLUENCE", "RETEST")):
+        return "FVG_PULLBACK"
+    return "AUTO"
+
+
 def walk_forward_backtest(
     candles: List[Dict[str, Any]],
     side: str,
@@ -61,13 +75,16 @@ def walk_forward_backtest(
     horizon_bars: int = 20,
 ) -> Dict[str, Any]:
     """
-    Chronologically backtest the directional setup over historical closed candles.
-    Strictly uses candles[:t+1] for signal detection and candles[t+1:t+1+horizon_bars]
-    for outcome evaluation (conservative SL-first rule if both hit on same bar).
+    Chronologically backtest the directional setup over historical closed candles,
+    strictly matching the setup's structural archetype (`FVG_PULLBACK`, `SWEEP_REVERSAL`,
+    `COIL_BREAKOUT`, or `AUTO` composite).
+    Strictly uses candles[:t+1] for signal detection and forward candles for resting-limit
+    fill + outcome evaluation (conservative SL-first rule if both hit on same bar).
     """
     if candles and not bool(candles[-1].get("is_closed", True)):
         candles = candles[:-1]
     n = len(candles)
+    req_family = _classify_wf_family(archetype)
     if n < 50:
         return {
             "sample_trades": 0,
@@ -77,6 +94,7 @@ def walk_forward_backtest(
             "avg_r": 0.0,
             "profit_factor": 1.0,
             "posterior_win_prob": 0.50,
+            "matched_family": req_family,
         }
 
     closes = np.array([float(c["close"]) for c in candles], dtype=float)
@@ -92,132 +110,250 @@ def walk_forward_backtest(
     vol_sma = compute_sma(vols, 20)
 
     is_long = side.upper() == "LONG"
-    outcomes_r: List[float] = []
-    cooldown_until = 0
 
-    # Stop horizon_bars before the end so every historical sample has a complete forward window
-    for t in range(30, n - max(8, horizon_bars)):
-        if t < cooldown_until:
-            continue
-        atr = float(atr_arr[t]) if not np.isnan(atr_arr[t]) and atr_arr[t] > 0 else closes[t] * 0.005
-        v_avg = float(vol_sma[t - 1]) if not np.isnan(vol_sma[t - 1]) and vol_sma[t - 1] > 0 else vols[t]
-        rvol = vols[t] / max(v_avg, 1e-12)
-        rng = max(highs[t] - lows[t], 1e-12)
+    def _run_family_sim(fam: str) -> List[float]:
+        sim_outcomes_r: List[float] = []
+        cooldown_until = 0
+        for t in range(30, n - max(8, horizon_bars)):
+            if t < cooldown_until:
+                continue
+            atr = float(atr_arr[t]) if not np.isnan(atr_arr[t]) and atr_arr[t] > 0 else closes[t] * 0.005
+            v_avg = float(vol_sma[t - 1]) if not np.isnan(vol_sma[t - 1]) and vol_sma[t - 1] > 0 else vols[t]
+            rvol = vols[t] / max(v_avg, 1e-12)
+            rng = max(highs[t] - lows[t], 1e-12)
 
-        prior_low_12 = float(np.min(lows[t - 12 : t]))
-        prior_high_12 = float(np.max(highs[t - 12 : t]))
-        triggered = False
+            prior_low_12 = float(np.min(lows[t - 12 : t]))
+            prior_high_12 = float(np.max(highs[t - 12 : t]))
+            prior_low_10 = float(np.min(lows[t - 10 : t]))
+            prior_high_10 = float(np.max(highs[t - 10 : t]))
+            prior_low_8 = float(np.min(lows[t - 8 : t]))
+            prior_high_8 = float(np.max(highs[t - 8 : t]))
 
-        if is_long:
-            # 1) Liquidity sweep of 12-bar low + bullish reclaim, OR
-            # 2) Trend EMA(9>21) pullback into EMA9/EMA21 value pocket + bullish close, OR
-            # 3) High-volume 12-bar breakout
-            lower_wick = min(opens[t], closes[t]) - lows[t]
-            sweep_ok = lows[t] < prior_low_12 and closes[t] > prior_low_12 and (rvol >= 1.15 or lower_wick / rng >= 0.35)
-            pullback_ok = (
-                fast_ma[t] > slow_ma[t]
-                and lows[t] <= fast_ma[t] * 1.003
-                and closes[t] > opens[t]
-                and closes[t] >= fast_ma[t] * 0.997
-                and (np.isnan(rsi_arr[t]) or 34 <= rsi_arr[t] <= 68)
-            )
-            breakout_ok = closes[t] > prior_high_12 and rvol >= 1.65
-            triggered = bool(sweep_ok or pullback_ok or breakout_ok)
-        else:
-            upper_wick = highs[t] - max(opens[t], closes[t])
-            sweep_ok = highs[t] > prior_high_12 and closes[t] < prior_high_12 and (rvol >= 1.15 or upper_wick / rng >= 0.35)
-            pullback_ok = (
-                fast_ma[t] < slow_ma[t]
-                and highs[t] >= fast_ma[t] * 0.997
-                and closes[t] < opens[t]
-                and closes[t] <= fast_ma[t] * 1.003
-                and (np.isnan(rsi_arr[t]) or 32 <= rsi_arr[t] <= 66)
-            )
-            breakout_ok = closes[t] < prior_low_12 and rvol >= 1.65
-            triggered = bool(sweep_ok or pullback_ok or breakout_ok)
+            triggered = False
+            use_resting_limit = False
+            entry = float(closes[t])
+            risk = max(1.05 * atr, entry * 0.002)
 
-        if not triggered:
-            continue
-
-        entry = float(closes[t])
-        risk = max(1.05 * atr, entry * 0.002)
-        if is_long:
-            sl = entry - risk
-            tp1 = entry + 1.45 * risk
-            tp2 = entry + 2.35 * risk
-        else:
-            sl = entry + risk
-            tp1 = entry - 1.45 * risk
-            tp2 = entry - 2.35 * risk
-
-        tp1_hit = False
-        trade_r = 0.0
-        resolved = False
-
-        for k in range(t + 1, min(n, t + 1 + horizon_bars)):
-            hi_k = float(highs[k])
-            lo_k = float(lows[k])
-            if is_long:
-                if not tp1_hit:
-                    # Worst-case: check SL first on ambiguous bars
-                    if lo_k <= sl:
-                        trade_r = -1.0
-                        resolved = True
-                        cooldown_until = k + 2
-                        break
-                    if hi_k >= tp1:
-                        tp1_hit = True
-                        if hi_k >= tp2:
-                            trade_r = 0.5 * 1.45 + 0.5 * 2.35
-                            resolved = True
-                            cooldown_until = k + 2
-                            break
+            if fam == "SWEEP_REVERSAL":
+                if is_long:
+                    lower_wick = min(opens[t], closes[t]) - lows[t]
+                    sweep_hit = lows[t] < prior_low_10 and closes[t] > prior_low_10 and (rvol >= 1.05 or lower_wick / rng >= 0.30)
+                    os_spring = (not np.isnan(rsi_arr[t]) and rsi_arr[t] <= 35.0) and closes[t] > opens[t] and lower_wick / rng >= 0.28
+                    triggered = bool(sweep_hit or os_spring)
+                    if triggered:
+                        wick_risk = entry - (float(lows[t]) - 0.18 * atr)
+                        risk = max(0.85 * atr, entry * 0.002, min(1.85 * atr, wick_risk))
                 else:
-                    if lo_k <= entry:  # Breakeven stop on runner
-                        trade_r = 0.5 * 1.45
-                        resolved = True
-                        cooldown_until = k + 1
-                        break
-                    if hi_k >= tp2:
-                        trade_r = 0.5 * 1.45 + 0.5 * 2.35
-                        resolved = True
-                        cooldown_until = k + 2
-                        break
+                    upper_wick = highs[t] - max(opens[t], closes[t])
+                    sweep_hit = highs[t] > prior_high_10 and closes[t] < prior_high_10 and (rvol >= 1.05 or upper_wick / rng >= 0.30)
+                    ob_utad = (not np.isnan(rsi_arr[t]) and rsi_arr[t] >= 65.0) and closes[t] < opens[t] and upper_wick / rng >= 0.28
+                    triggered = bool(sweep_hit or ob_utad)
+                    if triggered:
+                        wick_risk = (float(highs[t]) + 0.18 * atr) - entry
+                        risk = max(0.85 * atr, entry * 0.002, min(1.85 * atr, wick_risk))
+
+            elif fam == "COIL_BREAKOUT":
+                recent_rng_5 = float(np.mean(highs[t - 5 : t] - lows[t - 5 : t]))
+                coiled = recent_rng_5 <= 1.08 * atr
+                clv_t = (closes[t] - lows[t]) / rng
+                if is_long:
+                    triggered = bool(closes[t] > prior_high_8 and clv_t >= 0.56 and (rvol >= 1.35 or (coiled and rvol >= 1.08)))
+                else:
+                    triggered = bool(closes[t] < prior_low_8 and clv_t <= 0.44 and (rvol >= 1.35 or (coiled and rvol >= 1.08)))
+
+            elif fam == "FVG_PULLBACK":
+                if is_long:
+                    has_bull_fvg = lows[t] > highs[t - 2] and (closes[t - 1] - opens[t - 1]) > 0.35 * atr
+                    in_ema_pocket = (
+                        fast_ma[t] > slow_ma[t]
+                        and lows[t] <= fast_ma[t] * 1.005
+                        and closes[t] > opens[t]
+                        and closes[t] >= slow_ma[t] * 0.996
+                        and (np.isnan(rsi_arr[t]) or 34 <= rsi_arr[t] <= 70)
+                    )
+                    if has_bull_fvg:
+                        triggered = True
+                        use_resting_limit = True
+                        fvg_anchor = 0.35 * float(highs[t - 2]) + 0.65 * float(lows[t])
+                        entry = min(float(closes[t]), max(float(closes[t]) - 1.15 * atr, fvg_anchor))
+                        raw_sl = float(highs[t - 2]) - 0.35 * atr
+                        risk = max(0.90 * atr, entry * 0.002, min(1.75 * atr, entry - raw_sl))
+                    elif in_ema_pocket:
+                        triggered = True
+                        use_resting_limit = abs(closes[t] - fast_ma[t]) > 0.12 * atr
+                        entry = min(float(closes[t]), max(float(closes[t]) - 0.35 * atr, float(fast_ma[t])))
+                        risk = max(1.00 * atr, entry * 0.002)
+                else:
+                    has_bear_fvg = highs[t] < lows[t - 2] and (opens[t - 1] - closes[t - 1]) > 0.35 * atr
+                    in_ema_pocket = (
+                        fast_ma[t] < slow_ma[t]
+                        and highs[t] >= fast_ma[t] * 0.995
+                        and closes[t] < opens[t]
+                        and closes[t] <= slow_ma[t] * 1.004
+                        and (np.isnan(rsi_arr[t]) or 30 <= rsi_arr[t] <= 66)
+                    )
+                    if has_bear_fvg:
+                        triggered = True
+                        use_resting_limit = True
+                        fvg_anchor = 0.65 * float(highs[t]) + 0.35 * float(lows[t - 2])
+                        entry = max(float(closes[t]), min(float(closes[t]) + 1.15 * atr, fvg_anchor))
+                        raw_sl = float(lows[t - 2]) + 0.35 * atr
+                        risk = max(0.90 * atr, entry * 0.002, min(1.75 * atr, raw_sl - entry))
+                    elif in_ema_pocket:
+                        triggered = True
+                        use_resting_limit = abs(closes[t] - fast_ma[t]) > 0.12 * atr
+                        entry = max(float(closes[t]), min(float(closes[t]) + 0.35 * atr, float(fast_ma[t])))
+                        risk = max(1.00 * atr, entry * 0.002)
+
             else:
-                if not tp1_hit:
-                    if hi_k >= sl:
-                        trade_r = -1.0
-                        resolved = True
-                        cooldown_until = k + 2
-                        break
-                    if lo_k <= tp1:
-                        tp1_hit = True
-                        if lo_k <= tp2:
-                            trade_r = 0.5 * 1.45 + 0.5 * 2.35
-                            resolved = True
-                            cooldown_until = k + 2
-                            break
+                if is_long:
+                    lower_wick = min(opens[t], closes[t]) - lows[t]
+                    sweep_ok = lows[t] < prior_low_12 and closes[t] > prior_low_12 and (rvol >= 1.15 or lower_wick / rng >= 0.35)
+                    pullback_ok = (
+                        fast_ma[t] > slow_ma[t]
+                        and lows[t] <= fast_ma[t] * 1.003
+                        and closes[t] > opens[t]
+                        and closes[t] >= fast_ma[t] * 0.997
+                        and (np.isnan(rsi_arr[t]) or 34 <= rsi_arr[t] <= 68)
+                    )
+                    breakout_ok = closes[t] > prior_high_12 and rvol >= 1.65
+                    triggered = bool(sweep_ok or pullback_ok or breakout_ok)
                 else:
-                    if hi_k >= entry:
-                        trade_r = 0.5 * 1.45
-                        resolved = True
-                        cooldown_until = k + 1
-                        break
-                    if lo_k <= tp2:
-                        trade_r = 0.5 * 1.45 + 0.5 * 2.35
-                        resolved = True
-                        cooldown_until = k + 2
-                        break
+                    upper_wick = highs[t] - max(opens[t], closes[t])
+                    sweep_ok = highs[t] > prior_high_12 and closes[t] < prior_high_12 and (rvol >= 1.15 or upper_wick / rng >= 0.35)
+                    pullback_ok = (
+                        fast_ma[t] < slow_ma[t]
+                        and highs[t] >= fast_ma[t] * 0.997
+                        and closes[t] < opens[t]
+                        and closes[t] <= fast_ma[t] * 1.003
+                        and (np.isnan(rsi_arr[t]) or 32 <= rsi_arr[t] <= 66)
+                    )
+                    breakout_ok = closes[t] < prior_low_12 and rvol >= 1.65
+                    triggered = bool(sweep_ok or pullback_ok or breakout_ok)
 
-        if not resolved:
-            end_px = float(closes[min(n - 1, t + horizon_bars)])
-            raw_r = ((end_px - entry) / risk) if is_long else ((entry - end_px) / risk)
-            trade_r = (0.5 * 1.45 + 0.5 * max(0.0, raw_r)) if tp1_hit else max(-1.0, min(1.8, raw_r))
-            cooldown_until = min(n, t + horizon_bars + 1)
+            if not triggered:
+                continue
 
-        # Deduct realistic Binance USD-M round-trip fee drag (0.09% maker/taker blend) in R-multiples
-        fee_r = min(0.45, (entry * 0.0009) / max(risk, 1e-12))
-        outcomes_r.append(trade_r - fee_r)
+            if is_long:
+                sl = entry - risk
+                tp1 = entry + 1.45 * risk
+                tp2 = entry + 2.35 * risk
+            else:
+                sl = entry + risk
+                tp1 = entry - 1.45 * risk
+                tp2 = entry - 2.35 * risk
+
+            eval_start = t + 1
+            same_bar_stopped = False
+            if use_resting_limit and abs(entry - float(closes[t])) > 1e-12:
+                filled_bar: Optional[int] = None
+                for m in range(t + 1, min(n, t + 5)):
+                    hi_m = float(highs[m])
+                    lo_m = float(lows[m])
+                    if is_long:
+                        if lo_m <= entry:
+                            filled_bar = m
+                            if lo_m <= sl:
+                                same_bar_stopped = True
+                            break
+                        if hi_m >= tp1:
+                            # Price ran to TP1 without touching resting limit (MISSED_RUN)
+                            cooldown_until = m + 1
+                            break
+                    else:
+                        if hi_m >= entry:
+                            filled_bar = m
+                            if hi_m >= sl:
+                                same_bar_stopped = True
+                            break
+                        if lo_m <= tp1:
+                            cooldown_until = m + 1
+                            break
+                if filled_bar is None:
+                    continue
+                eval_start = filled_bar + 1
+
+            tp1_hit = False
+            trade_r = 0.0
+            resolved = False
+            if same_bar_stopped:
+                trade_r = -1.0
+                resolved = True
+                cooldown_until = eval_start + 1
+
+            if not resolved:
+                for k in range(eval_start, min(n, eval_start + horizon_bars)):
+                    hi_k = float(highs[k])
+                    lo_k = float(lows[k])
+                    if is_long:
+                        if not tp1_hit:
+                            if lo_k <= sl:
+                                trade_r = -1.0
+                                resolved = True
+                                cooldown_until = k + 2
+                                break
+                            if hi_k >= tp1:
+                                tp1_hit = True
+                                if hi_k >= tp2:
+                                    trade_r = 0.5 * 1.45 + 0.5 * 2.35
+                                    resolved = True
+                                    cooldown_until = k + 2
+                                    break
+                        else:
+                            if lo_k <= entry:  # Breakeven stop on runner
+                                trade_r = 0.5 * 1.45
+                                resolved = True
+                                cooldown_until = k + 1
+                                break
+                            if hi_k >= tp2:
+                                trade_r = 0.5 * 1.45 + 0.5 * 2.35
+                                resolved = True
+                                cooldown_until = k + 2
+                                break
+                    else:
+                        if not tp1_hit:
+                            if hi_k >= sl:
+                                trade_r = -1.0
+                                resolved = True
+                                cooldown_until = k + 2
+                                break
+                            if lo_k <= tp1:
+                                tp1_hit = True
+                                if lo_k <= tp2:
+                                    trade_r = 0.5 * 1.45 + 0.5 * 2.35
+                                    resolved = True
+                                    cooldown_until = k + 2
+                                    break
+                        else:
+                            if hi_k >= entry:
+                                trade_r = 0.5 * 1.45
+                                resolved = True
+                                cooldown_until = k + 1
+                                break
+                            if lo_k <= tp2:
+                                trade_r = 0.5 * 1.45 + 0.5 * 2.35
+                                resolved = True
+                                cooldown_until = k + 2
+                                break
+
+            if not resolved:
+                end_px = float(closes[min(n - 1, eval_start + horizon_bars - 1)])
+                raw_r = ((end_px - entry) / risk) if is_long else ((entry - end_px) / risk)
+                trade_r = (0.5 * 1.45 + 0.5 * max(0.0, raw_r)) if tp1_hit else max(-1.0, min(1.8, raw_r))
+                cooldown_until = min(n, eval_start + horizon_bars)
+
+            fee_rate = 0.00075 if use_resting_limit else 0.0009
+            fee_r = min(0.45, (entry * fee_rate) / max(risk, 1e-12))
+            sim_outcomes_r.append(trade_r - fee_r)
+        return sim_outcomes_r
+
+    outcomes_r = _run_family_sim(req_family)
+    matched_label = req_family
+    if req_family != "AUTO" and len(outcomes_r) < 2:
+        auto_outcomes = _run_family_sim("AUTO")
+        if auto_outcomes:
+            outcomes_r = outcomes_r + auto_outcomes
+            matched_label = f"{req_family}_SPARSE_AUTO"
 
     total = len(outcomes_r)
     if total == 0:
@@ -229,6 +365,7 @@ def walk_forward_backtest(
             "avg_r": 0.0,
             "profit_factor": 1.0,
             "posterior_win_prob": 0.50,
+            "matched_family": matched_label,
         }
 
     wins = sum(1 for r in outcomes_r if r > 0.0)
@@ -250,6 +387,7 @@ def walk_forward_backtest(
         "avg_r": round(avg_r, 2),
         "profit_factor": round(pf, 2),
         "posterior_win_prob": round(posterior_p, 4),
+        "matched_family": matched_label,
     }
 
 
@@ -277,6 +415,7 @@ def calibrate_setup_prediction(
     squeeze_intel: Optional[Dict[str, Any]] = None,
     use_online_ml: bool = True,
     wf_macro_90d: Optional[Dict[str, Any]] = None,
+    alpha_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Fuse structural/order-flow confluence + Whale Short/Long Liquidity Magnet alignment
@@ -373,6 +512,7 @@ def calibrate_setup_prediction(
             funding_rate_pct=funding_rate_pct,
             obi=obi,
             squeeze_intel=squeeze_intel,
+            alpha_context=alpha_context,
         )
         cal_p = float(ml_cal["calibrated_win_prob"])
         if negative_wf_edge:
@@ -716,6 +856,11 @@ class MarketSignalPredictor:
             title = f"⏱️ TIME-STOP EXIT — {sym} ({r_net:+.2f}R)"
             message = f"{sym} {side} reached max hold window; close remaining position at market."
             severity = "clear" if r_net > 0 else "info"
+        elif lc == "THESIS_ABORT":
+            r_net = float(sig.get("realized_r_net") if sig.get("realized_r_net") is not None else sig.get("realized_r", -0.35))
+            title = f"🛡️ EARLY THESIS ABORT — {sym} ({r_net:+.2f}R)"
+            message = sig.get("abort_reason") or f"{sym} {side} live structure/OI thesis broke — exit early to save ~0.6R before SL!"
+            severity = "danger"
         elif lc == "INVALIDATED":
             title = f"⚠️ CANCEL LIMIT ORDER NOW — {sym}"
             message = sig.get("cancel_reason") or f"{sym} {side} invalidated before fill — cancel your resting limit on Binance!"
@@ -1243,6 +1388,47 @@ class MarketSignalPredictor:
                 return True
         return False
 
+    def _enforce_sector_slot_cap(
+        self,
+        symbol: str,
+        side: str,
+        win_prob: float,
+        open_tf_sigs: List[Dict[str, Any]],
+        existing: Optional[Dict[str, Any]],
+    ) -> Optional[List[Dict[str, Any]]]:
+        """
+        v5.0 Narrative / Sector Anti-Correlation Slot Cap:
+        Prevents taking 3-5 identical-beta sector bets (e.g. PEPE + WIF + BONK + DOGE) as separate risk slots.
+        Caps correlated alt sectors (`MEME`, `AI_DEPIN`, `DEFI_RWA`, `L2_INFRA`, `SOL_ECO`, `GAMING_NFT`) to
+        max 2 at-risk same-side slots per timeframe (`L1_MAJOR` max 3; `BTC_ETH` / `OTHER` uncapped).
+        Allows evicting a weaker unfilled ARMED/ENTER_NOW slot if incoming win_prob beats it by > +1.5%.
+        """
+        if existing is not None:
+            return open_tf_sigs
+        from backend.mover_radar import classify_coin_sector
+
+        sec = classify_coin_sector(symbol)
+        if sec in ("BTC_ETH", "OTHER"):
+            return open_tf_sigs
+        sec_cap = 3 if sec == "L1_MAJOR" else 2
+        same_sec = [
+            s
+            for s in open_tf_sigs
+            if s.get("side") == side
+            and s["lifecycle"] not in ("TP1_LOCKED", "TP2_RUNNER")
+            and classify_coin_sector(str(s.get("symbol", ""))) == sec
+        ]
+        if len(same_sec) < sec_cap:
+            return open_tf_sigs
+        armed_sec = [s for s in same_sec if s["lifecycle"] in ("ENTER_NOW", "ARMED")]
+        if not armed_sec:
+            return None
+        weakest_sec = min(armed_sec, key=lambda x: float(x.get("win_prob_pct", 0.0)))
+        if win_prob <= float(weakest_sec.get("win_prob_pct", 0.0)) + 1.5:
+            return None
+        self.signals.pop(weakest_sec["id"], None)
+        return [s for s in open_tf_sigs if s["id"] != weakest_sec["id"]]
+
     def _maybe_register_signal_from_verdict(
         self,
         symbol: str,
@@ -1493,7 +1679,22 @@ class MarketSignalPredictor:
         inst_15 = verdict_pkg.get("institutional_intel") or {}
         oi_quad_15 = (inst_15.get("oi_quadrant") or {})
         pdh_15 = (inst_15.get("pdh_pdl") or {})
+        from backend.mover_radar import classify_coin_sector, compute_alt_rotation_regime
+
+        coin_sector_15 = classify_coin_sector(symbol)
+        alt_rot_15 = compute_alt_rotation_regime(
+            self.radar.market_state,
+            self.mover_engine.micro_cache if self.mover_engine is not None else None,
+        )
+        basis_15 = float(st_15.get("basis_pct", 0.0) or 0.0)
         capital_context = {
+            "sector": coin_sector_15,
+            "alt_rotation_regime": alt_rot_15["regime"],
+            "alt_rotation_badge": alt_rot_15["badge"],
+            "adx14": summary.get("adx14"),
+            "chop14": summary.get("chop14"),
+            "market_regime": summary.get("market_regime", ""),
+            "basis_pct": round(basis_15, 4),
             "open_interest_usdt": round(float(dv_15.get("open_interest_usdt", 0.0) or 0.0), 0),
             "oi_delta_1h_pct": round(float(dv_15.get("oi_delta_1h_pct", 0.0) or 0.0), 2),
             "oi_delta_24h_pct": round(float(dv_15.get("oi_delta_24h_pct", 0.0) or 0.0), 2),
@@ -1541,12 +1742,39 @@ class MarketSignalPredictor:
         eff_rr = round(abs(tp2_px - entry_px) / max(abs(entry_px - sl_px), 1e-9), 2)
         sel_conf = float(long_sc if side == "LONG" else short_sc)
         sel_counter = float(short_sc if side == "LONG" else long_sc)
+        heur_base_15 = float(pred.get("heuristic_win_prob_pct", win_prob)) / 100.0
+        # v5.0 BTCDOMUSDT / ETH-BTC Rotation adjustment for altcoins
+        rs_15_val = float((macro or {}).get("rs_vs_btc_pct", 0.0) or 0.0)
+        if symbol not in ("BTCUSDT", "ETHUSDT", "BTCDOMUSDT") and alt_rot_15["regime"] != "BALANCED_ROTATION":
+            rot_l_15 = float(alt_rot_15["alt_long_logit"] if side == "LONG" else alt_rot_15["alt_short_logit"])
+            if side == "LONG" and alt_rot_15["regime"] in ("BTC_DRAIN_HEADWIND", "RISK_OFF_ALT_BLEED") and rs_15_val >= 0.85:
+                rot_l_15 = 0.0
+            if side == "SHORT" and alt_rot_15["regime"] == "ALTSEASON_ROTATION" and rs_15_val <= -0.85:
+                rot_l_15 = 0.0
+            if abs(rot_l_15) > 1e-6:
+                odd_15 = math.log(max(0.08, min(0.92, heur_base_15)) / (1.0 - max(0.08, min(0.92, heur_base_15))))
+                heur_base_15 = 1.0 / (1.0 + math.exp(-(odd_15 + rot_l_15)))
+
+        alpha_ctx_15 = {
+            "archetype": archetype,
+            "adx14": summary.get("adx14"),
+            "chop14": summary.get("chop14"),
+            "market_regime": summary.get("market_regime", ""),
+            "rs_regime": (macro or {}).get("rs_regime", "IN_LINE"),
+            "rs_vs_btc_pct": (macro or {}).get("rs_vs_btc_pct", 0.0),
+            "rs_zscore": (macro or {}).get("rs_zscore", 0.0),
+            "trapped_oi_regime": dv_15.get("trapped_oi_regime", "NONE"),
+            "spot_perp_regime": dv_15.get("spot_perp_regime", "NEUTRAL"),
+            "basis_pct": basis_15,
+            "cross_ex_regime": str(((dv_15.get("multi_exchange") or {}).get("regime", "NEUTRAL"))),
+            "micro_5m": mc_15_live,
+        }
         # Single clean Online Self-Learning Calibration using true heuristic baseline (no double-counting!)
         ml_cal = self.learner.score_setup(
             symbol=symbol,
             side=side,
             timeframe=timeframe,
-            heuristic_prob=float(pred.get("heuristic_win_prob_pct", win_prob)) / 100.0,
+            heuristic_prob=heur_base_15,
             heuristic_expected_r=float(pred.get("heuristic_expected_r", pred.get("expected_r", 0.45))),
             archetype=archetype,
             confluence_score=sel_conf,
@@ -1558,6 +1786,7 @@ class MarketSignalPredictor:
             funding_rate_pct=funding_pct,
             obi=obi_15,
             squeeze_intel=sq_obj,
+            alpha_context=alpha_ctx_15,
         )
         if ml_cal.get("quarantined"):
             return
@@ -1582,14 +1811,6 @@ class MarketSignalPredictor:
             exp_r = round(exp_r - carry_drag_r, 2)
         if not existing and self._has_opposite_open_signal(symbol, side):
             return
-        if not existing and self.mover_engine is not None:
-            from backend.mover_radar import detect_macro_whipsaw_shock
-
-            btc_st_5s = self.radar.market_state.get("BTCUSDT", {})
-            btc_mc_5s = (self.mover_engine.micro_cache.get("BTCUSDT") or (0.0, {}))[1]
-            shk_5 = detect_macro_whipsaw_shock(btc_st_5s, btc_mc_5s)
-            if shk_5["active"] and (pred["grade"] != "A+" or "SWEEP" not in archetype_5m.upper()):
-                return
         wf_st = pred.get("walk_forward", {})
         wf_n_15 = int(wf_st.get("sample_trades", 0) or 0)
         wf_pf_15 = float(wf_st.get("profit_factor", 1.2) or 1.2)
@@ -1641,6 +1862,12 @@ class MarketSignalPredictor:
         ):
             return
 
+        # v5.0 Narrative / Sector Correlation Cap (max 2 at-risk per correlated alt sector, 3 for L1_MAJOR)
+        sec_checked_15 = self._enforce_sector_slot_cap(symbol, side, win_prob, open_tf_sigs, existing)
+        if sec_checked_15 is None:
+            return
+        open_tf_sigs = sec_checked_15
+
         # Anti-Correlation Directional Cap: max 7 at-risk slots per timeframe on the same side
         # (TP1_LOCKED / TP2_RUNNER trades are BE-protected / risk-free and do not consume directional risk slots)
         same_side_15 = [
@@ -1687,11 +1914,17 @@ class MarketSignalPredictor:
             (side == "LONG" and trapped_15 == "TRAPPED_SHORTS_UNDERWATER")
             or (side == "SHORT" and trapped_15 == "TRAPPED_LONGS_UNDERWATER")
         )
-        runner_on_15 = bool(trapped_aligned_15 or "SQUEEZE" in archetype.upper() or "BREAKOUT" in archetype.upper())
+        alt_rot_runner_15 = bool(
+            side == "LONG"
+            and alt_rot_15.get("runner_boost")
+            and symbol not in ("BTCUSDT", "BTCDOMUSDT")
+            and rs_15_val >= 0.0
+        )
+        runner_on_15 = bool(trapped_aligned_15 or alt_rot_runner_15 or "SQUEEZE" in archetype.upper() or "BREAKOUT" in archetype.upper())
 
         record = {
             "id": sig_id,
-            "engine_version": "4.9",
+            "engine_version": "5.0",
             "symbol": symbol,
             "timeframe": timeframe,
             "tab_target": tab_target,
@@ -1820,7 +2053,13 @@ class MarketSignalPredictor:
         if side == "SHORT" and (live_price >= sl_5m or live_price <= tp1_5m):
             return
 
-        wf = walk_forward_backtest(k5m, side=side, horizon_bars=16)
+        s5 = tf5.get("summary", {})
+        st5_struct = tf5.get("structure", {})
+        sq_st = (self.radar.market_state.get(symbol, {}).get("squeeze_intel") or {})
+        sq_phase_5m = str(sq_st.get("phase", "NEUTRAL"))
+        archetype_5m = classify_setup_archetype(side, st5_struct, s5, funding_pct, in_htf_zone, squeeze_phase=sq_phase_5m)
+
+        wf = walk_forward_backtest(k5m, side=side, archetype=archetype_5m, horizon_bars=16)
         wf_samples = int(wf.get("sample_trades", 0) or 0)
         wf_post = float(wf.get("posterior_win_prob", 0.54))
         wf_pf_5m = float(wf.get("profit_factor", 1.18) or 1.18)
@@ -1828,8 +2067,6 @@ class MarketSignalPredictor:
         if (wf_samples >= 9 and (wf_post < 0.515 or wf_pf_5m < 1.03)) or (wf_samples >= 5 and wf_pf_5m < 0.94):
             return
 
-        s5 = tf5.get("summary", {})
-        st5_struct = tf5.get("structure", {})
         atr = float(s5.get("atr14", live_price * 0.003) or live_price * 0.003)
         entry_px = float(play["entry_price"])
         dist_atr = abs(live_price - entry_px) / max(atr, 1e-12)
@@ -1841,8 +2078,6 @@ class MarketSignalPredictor:
         liq_draw = play_liq.get("liquidity_draw", liq_ov.get("liquidity_draw", "BALANCED_LIQ_RANGE"))
         sl_prot_5m = bool(play_liq.get("sl_protected", False))
 
-        sq_st = (self.radar.market_state.get(symbol, {}).get("squeeze_intel") or {})
-        sq_phase_5m = str(sq_st.get("phase", "NEUTRAL"))
         dv_5m_pre = deriv or {}
         oi_d24_5m = float(dv_5m_pre.get("oi_delta_24h_pct", 0.0) or 0.0)
         btc_sync_5m = str((macro or {}).get("btc_sync", "SYNCED"))
@@ -2009,7 +2244,6 @@ class MarketSignalPredictor:
         else:
             liq_logit += float(mex_5m.get("logit_short", 0.0) or 0.0)
 
-        archetype_5m = classify_setup_archetype(side, st5_struct, s5, funding_pct, in_htf_zone, squeeze_phase=sq_phase_5m)
         if archetype_5m == "TREND FVG RETEST" and wf_samples >= 8 and wf_post < 0.52 and wf_pf_5m < 1.15:
             return
 
@@ -2036,7 +2270,31 @@ class MarketSignalPredictor:
             float(dv_5m.get("oi_delta_1h_pct", 0.0) or 0.0),
         )
         pdh_5m = analyze_pdh_pdl_and_killzones([], k5m, live_price, pdh_override=(macro or {}).get("pdh"), pdl_override=(macro or {}).get("pdl"))
+        from backend.mover_radar import classify_coin_sector, compute_alt_rotation_regime
+
+        coin_sector_5m = classify_coin_sector(symbol)
+        alt_rot_5m = compute_alt_rotation_regime(
+            self.radar.market_state,
+            self.mover_engine.micro_cache if self.mover_engine is not None else None,
+        )
+        rs_5m_val = float((macro or {}).get("rs_vs_btc_pct", 0.0) or 0.0)
+        if symbol not in ("BTCUSDT", "ETHUSDT", "BTCDOMUSDT") and alt_rot_5m["regime"] != "BALANCED_ROTATION":
+            rot_l_5m = float(alt_rot_5m["alt_long_logit"] if side == "LONG" else alt_rot_5m["alt_short_logit"])
+            if side == "LONG" and alt_rot_5m["regime"] in ("BTC_DRAIN_HEADWIND", "RISK_OFF_ALT_BLEED") and rs_5m_val >= 0.85:
+                rot_l_5m = 0.0
+            if side == "SHORT" and alt_rot_5m["regime"] == "ALTSEASON_ROTATION" and rs_5m_val <= -0.85:
+                rot_l_5m = 0.0
+            liq_logit += rot_l_5m
+
+        basis_5m = float(st_5m.get("basis_pct", 0.0) or 0.0)
         capital_context_5m = {
+            "sector": coin_sector_5m,
+            "alt_rotation_regime": alt_rot_5m["regime"],
+            "alt_rotation_badge": alt_rot_5m["badge"],
+            "adx14": s5.get("adx14"),
+            "chop14": s5.get("chop14"),
+            "market_regime": s5.get("market_regime", ""),
+            "basis_pct": round(basis_5m, 4),
             "open_interest_usdt": round(float(dv_5m.get("open_interest_usdt", 0.0) or 0.0), 0),
             "oi_delta_1h_pct": round(float(dv_5m.get("oi_delta_1h_pct", 0.0) or 0.0), 2),
             "oi_delta_24h_pct": round(float(dv_5m.get("oi_delta_24h_pct", 0.0) or 0.0), 2),
@@ -2081,6 +2339,20 @@ class MarketSignalPredictor:
 
         sel_5m_conf = long_sc if side == "LONG" else short_sc
         sel_5m_counter = short_sc if side == "LONG" else long_sc
+        alpha_ctx_5m = {
+            "archetype": archetype_5m,
+            "adx14": s5.get("adx14"),
+            "chop14": s5.get("chop14"),
+            "market_regime": s5.get("market_regime", ""),
+            "rs_regime": (macro or {}).get("rs_regime", "IN_LINE"),
+            "rs_vs_btc_pct": (macro or {}).get("rs_vs_btc_pct", 0.0),
+            "rs_zscore": (macro or {}).get("rs_zscore", 0.0),
+            "trapped_oi_regime": dv_5m.get("trapped_oi_regime", "NONE"),
+            "spot_perp_regime": dv_5m.get("spot_perp_regime", "NEUTRAL"),
+            "basis_pct": basis_5m,
+            "cross_ex_regime": str(((dv_5m.get("multi_exchange") or {}).get("regime", "NEUTRAL"))),
+            "micro_5m": mc_5m_live,
+        }
         pred = calibrate_setup_prediction(
             confluence_score=sel_5m_conf,
             counter_score=sel_5m_counter,
@@ -2100,6 +2372,7 @@ class MarketSignalPredictor:
             obi=obi_val,
             squeeze_intel=sq_st,
             wf_macro_90d=wf_90d_5m,
+            alpha_context=alpha_ctx_5m,
         )
         if pred["grade"] not in ("A+", "A"):
             return
@@ -2152,6 +2425,10 @@ class MarketSignalPredictor:
             ]
             if len(open_micro_5m) >= 2:
                 return
+        sec_checked_5m = self._enforce_sector_slot_cap(symbol, side, float(pred["win_prob_pct"]), open_5m, existing)
+        if sec_checked_5m is None:
+            return
+        open_5m = sec_checked_5m
         same_side_5m = [
             s for s in open_5m
             if s.get("side") == side and s.get("lifecycle") not in ("TP1_LOCKED", "TP2_RUNNER")
@@ -2215,12 +2492,18 @@ class MarketSignalPredictor:
             (side == "LONG" and trapped_5m == "TRAPPED_SHORTS_UNDERWATER")
             or (side == "SHORT" and trapped_5m == "TRAPPED_LONGS_UNDERWATER")
         )
-        runner_on_5m = bool(trapped_aligned_5m or "SQUEEZE" in archetype_5m.upper() or "BREAKOUT" in archetype_5m.upper())
+        alt_rot_runner_5m = bool(
+            side == "LONG"
+            and alt_rot_5m.get("runner_boost")
+            and symbol not in ("BTCUSDT", "BTCDOMUSDT")
+            and rs_5m_val >= 0.0
+        )
+        runner_on_5m = bool(trapped_aligned_5m or alt_rot_runner_5m or "SQUEEZE" in archetype_5m.upper() or "BREAKOUT" in archetype_5m.upper())
 
         wr_5m_obj = verdict5.get("whale_reversal") or {}
         record = {
             "id": sig_id,
-            "engine_version": "4.9",
+            "engine_version": "5.0",
             "symbol": symbol,
             "timeframe": "5m",
             "tab_target": "scalp",
@@ -2293,6 +2576,150 @@ class MarketSignalPredictor:
             self._save_persisted()
         return transitioned
 
+    def _get_live_micro_for_signal(self, sig: Dict[str, Any], now_ms: int) -> Dict[str, Any]:
+        if isinstance(sig.get("_live_micro"), dict):
+            return sig["_live_micro"]
+        if self.mover_engine is not None:
+            sym = str(sig.get("symbol", ""))
+            cached = self.mover_engine.micro_cache.get(sym)
+            if cached and (now_ms / 1000.0 - float(cached[0])) <= 150.0:
+                return cached[1] or {}
+        return {}
+
+    def _get_causal_signal_envelope(
+        self,
+        sig: Dict[str, Any],
+        live_px: float,
+        sl_px_chk: float,
+        now_ms: int,
+    ) -> Dict[str, float]:
+        """
+        v5.0 Sub-Second Tick & Post-Event Kline High/Low Wick Envelope:
+        Strictly inspects ticks & kline bars occurring AFTER `phase_ms` (`exclusive=True`)
+        so fast intra-interval wicks trigger fills/targets accurately with zero pre-event contamination.
+        """
+        sym = str(sig.get("symbol", ""))
+        lc = str(sig.get("lifecycle", "ARMED"))
+        if lc in ("ENTER_NOW", "ARMED"):
+            phase_ms = max(int(sig.get("created_ms") or now_ms), int(sig.get("velocity_brake_ms") or 0))
+        else:
+            phase_ms = int(sig.get("tp2_ms") or sig.get("tp1_ms") or sig.get("filled_ms") or now_ms)
+
+        env = {"high": live_px, "low": live_px, "mark_high": sl_px_chk, "mark_low": sl_px_chk}
+        if not sym or now_ms <= phase_ms or phase_ms <= 0:
+            return env
+
+        if hasattr(self.radar, "get_price_envelope_since"):
+            r_env = self.radar.get_price_envelope_since(
+                sym, phase_ms, live_px, fallback_mark=sl_px_chk, exclusive=True
+            )
+            env["high"] = max(env["high"], float(r_env.get("high", live_px)))
+            env["low"] = min(env["low"], float(r_env.get("low", live_px)))
+            env["mark_high"] = max(env["mark_high"], float(r_env.get("mark_high", sl_px_chk)))
+            env["mark_low"] = min(env["mark_low"], float(r_env.get("mark_low", sl_px_chk)))
+
+        if self.mover_engine is not None:
+            kbuf_5 = self.mover_engine.kline_5m_buffers.get(sym)
+            if kbuf_5:
+                for b in kbuf_5:
+                    b_open = int(b.get("open_time", 0) or 0)
+                    if b_open > phase_ms:
+                        b_hi = float(b.get("high", live_px) or live_px)
+                        b_lo = float(b.get("low", live_px) or live_px)
+                        env["high"] = max(env["high"], b_hi)
+                        env["low"] = min(env["low"], b_lo)
+                        if b.get("is_closed"):
+                            env["mark_high"] = max(env["mark_high"], b_hi)
+                            env["mark_low"] = min(env["mark_low"], b_lo)
+        return env
+
+    def _is_velocity_brake_triggered(self, sig: Dict[str, Any], now_ms: int) -> Tuple[bool, str]:
+        """
+        v5.0 Velocity-Impact Brake on Resting Limits:
+        Holds off filling an ARMED/ENTER_NOW limit when price is crashing/ripping vertically
+        into the level on >=59% aggressive opposing taker flow with zero wick bounce (CLV extreme),
+        preventing 60-second waterfall knife-catch stop-outs.
+        """
+        mc = self._get_live_micro_for_signal(sig, now_ms)
+        if not mc:
+            return False, ""
+        side = str(sig.get("side", "LONG")).upper()
+        k_chg = float(mc.get("k_chg_5m_cur", 0.0) or 0.0)
+        clv = float(mc.get("clv_last", 0.5) or 0.5)
+        tb_pct = float(mc.get("taker_buy_pct", 50.0) or 50.0)
+        if side == "LONG":
+            if (
+                k_chg <= -0.85
+                and clv <= 0.16
+                and tb_pct <= 41.0
+                and not bool(mc.get("bull_cvd_absorption"))
+                and not bool(mc.get("lower_wick_spring"))
+            ):
+                return True, f"🛑 Velocity Brake: 5m waterfall ({k_chg:+.2f}%, {100.0 - tb_pct:.0f}% sellers, CLV {clv:.2f}) — awaiting micro-wick absorption"
+        else:
+            if (
+                k_chg >= 0.85
+                and clv >= 0.84
+                and tb_pct >= 59.0
+                and not bool(mc.get("bear_cvd_exhaustion"))
+                and not bool(mc.get("upper_wick_rejection"))
+            ):
+                return True, f"🛑 Velocity Brake: 5m vertical squeeze ({k_chg:+.2f}%, {tb_pct:.0f}% buyers, CLV {clv:.2f}) — awaiting upper-wick rejection"
+        return False, ""
+
+    def _check_in_trade_thesis_abort(
+        self,
+        sig: Dict[str, Any],
+        cur_r_unit: float,
+        now_ms: int,
+    ) -> Optional[str]:
+        """
+        v5.0 Smart In-Trade Early Abort:
+        Cuts broken IN_TRADE setups at -0.25R..-0.80R (saving ~0.40R-0.70R before full -1.00R SL)
+        ONLY after a post-fill grace window when live OI long-flush / short-squeeze, opposite 5m
+        Wyckoff trap + CVD flip, or BTC cascade invalidates the entry thesis.
+        """
+        filled_ms = int(sig.get("filled_ms") or 0)
+        if filled_ms <= 0:
+            return None
+        grace_ms = 180_000 if str(sig.get("timeframe", "15m")) == "5m" else 360_000
+        if (now_ms - filled_ms) < grace_ms:
+            return None
+        if not (-0.82 <= cur_r_unit <= -0.24):
+            return None
+        if float(sig.get("mfe_r", 0.0) or 0.0) >= 0.75:
+            return None
+
+        sym = str(sig.get("symbol", ""))
+        side = str(sig.get("side", "LONG")).upper()
+        st = self.radar.market_state.get(sym, {}) if sym else {}
+        mc = self._get_live_micro_for_signal(sig, now_ms)
+        if not st and not mc:
+            return None
+
+        oi_d5 = float(st.get("oi_delta_5m_pct", 0.0) or 0.0)
+        oi_d15 = float(st.get("oi_delta_15m_pct", 0.0) or 0.0)
+        chg5 = float(mc.get("k_chg_5m_cur", st.get("change_5m_pct", 0.0)) or 0.0)
+        tb5 = float(mc.get("taker_buy_pct", 50.0) or 50.0)
+        btc_st = self.radar.market_state.get("BTCUSDT", {})
+        btc_15 = float(btc_st.get("change_15m_pct", 0.0) or 0.0)
+
+        if side == "LONG":
+            if (oi_d5 <= -2.2 or oi_d15 <= -3.2) and chg5 <= -0.55 and tb5 <= 42.5:
+                return f"🛡️ Early Abort: Heavy OI Long Flush ({min(oi_d5, oi_d15):+.1f}% OI, {100.0 - tb5:.0f}% sellers)"
+            if bool(mc.get("upthrust_trap_short")) and bool(mc.get("bear_cvd_exhaustion")) and chg5 <= -0.35:
+                return "🛡️ Early Abort: Fresh 5m Upthrust Rejection + Bearish CVD Flip"
+            if sym != "BTCUSDT" and btc_15 <= -1.25 and chg5 <= -0.60 and tb5 <= 43.0:
+                return f"🛡️ Early Abort: BTC Cascade ({btc_15:+.2f}% 15m) dragging altcoin support"
+        else:
+            if (oi_d5 <= -2.2 or oi_d5 >= 2.5 or oi_d15 >= 3.5) and chg5 >= 0.55 and tb5 >= 57.5:
+                return f"🛡️ Early Abort: Aggressive Short Squeeze ({oi_d5:+.1f}% 5m OI, {tb5:.0f}% buyers)"
+            if bool(mc.get("spring_reclaim_long")) and bool(mc.get("bull_cvd_absorption")) and chg5 >= 0.35:
+                return "🛡️ Early Abort: Fresh 5m Wyckoff Spring Reclaim + Bullish CVD Absorption"
+            if sym != "BTCUSDT" and btc_15 >= 1.25 and chg5 >= 0.60 and tb5 >= 57.0:
+                return f"🛡️ Early Abort: BTC Squeeze Rip ({btc_15:+.2f}% 15m) breaking short ceiling"
+        return None
+
     def _step_single_signal(
         self,
         sig: Dict[str, Any],
@@ -2311,6 +2738,12 @@ class MarketSignalPredictor:
         tp2 = float(sig["tp2"])
         prec = int(sig.get("price_precision", 4))
         lc = sig["lifecycle"]
+
+        env = self._get_causal_signal_envelope(sig, live_px, sl_px_chk, now_ms)
+        hi_px = env["high"]
+        lo_px = env["low"]
+        sl_hi_chk = env["mark_high"]
+        sl_lo_chk = env["mark_low"]
 
         # Stage 1: Waiting for fill (ENTER_NOW / ARMED):
         #   - v4.4 Single-Tranche Core (e1_weight=1.0): 100% fill at E1 (eliminates 0.60x winner penalty / 1.00x loser averaging!)
@@ -2335,90 +2768,114 @@ class MarketSignalPredictor:
         )
         if lc in ("ENTER_NOW", "ARMED"):
             if side == "LONG":
-                if sl_px_chk <= sl:
+                if sl_lo_chk <= sl:
                     sig["lifecycle"] = "INVALIDATED"
                     sig["resolved_ms"] = now_ms
                     return
-                if live_px >= tp1 and sig.get("fill_price") is None:
+                would_touch_long = lo_px <= entry * 1.0002 or (
+                    e1_px is not None and e1_px > entry * 1.0002 and lo_px <= e1_px * 1.0002
+                )
+                if would_touch_long:
+                    braked, brake_msg = self._is_velocity_brake_triggered(sig, now_ms)
+                    if braked:
+                        sig["velocity_brake_active"] = True
+                        sig["velocity_brake_ms"] = now_ms
+                        sig["velocity_brake_reason"] = brake_msg
+                        return
+                    if sig.get("velocity_brake_active"):
+                        sig["velocity_brake_active"] = False
+                if hi_px >= tp1 and sig.get("fill_price") is None and not would_touch_long:
                     sig["lifecycle"] = "MISSED_RUN"
                     sig["resolved_ms"] = now_ms
                     return
                 if has_deep_e2 and e2_px is not None:
-                    if sl_px_chk > sl and live_px <= e2_px * 1.0002:
+                    if sl_lo_chk > sl and lo_px <= e2_px * 1.0002:
                         sig["lifecycle"] = "IN_TRADE"
                         sig["filled_weight"] = 1.0
                         sig["tranche_mode"] = "E1_E2_FULL"
                         sig["e1_touched"] = True
-                        sig["fill_price"] = round(0.60 * entry + 0.40 * min(live_px, e2_px), prec + 1)
+                        sig["fill_price"] = round(0.60 * entry + 0.40 * min(lo_px, e2_px), prec + 1)
                         sig["filled_ms"] = now_ms
-                    elif sl_px_chk > sl and live_px <= entry * 1.0002:
+                    elif sl_lo_chk > sl and lo_px <= entry * 1.0002:
                         sig["lifecycle"] = "IN_TRADE"
                         sig["filled_weight"] = 0.60
                         sig["tranche_mode"] = "E1_60PCT_CORE"
                         sig["e1_touched"] = True
-                        sig["fill_price"] = min(live_px, entry)
+                        sig["fill_price"] = min(lo_px, entry)
                         sig["filled_ms"] = now_ms
-                elif sl_px_chk > sl and live_px <= entry * 1.0002:
+                elif sl_lo_chk > sl and lo_px <= entry * 1.0002:
                     sig["lifecycle"] = "IN_TRADE"
                     sig["filled_weight"] = 1.0
                     sig["tranche_mode"] = "E1_E2_FULL"
                     sig["e1_touched"] = True
                     blended = (
-                        round(0.40 * e1_px + 0.60 * min(live_px, entry), prec + 1)
+                        round(0.40 * e1_px + 0.60 * min(lo_px, entry), prec + 1)
                         if (e1_px is not None and entry < e1_px < tp1)
-                        else min(live_px, entry)
+                        else min(lo_px, entry)
                     )
                     sig["fill_price"] = blended
                     sig["filled_ms"] = now_ms
-                elif e1_px is not None and e1_px > entry * 1.0002 and sl_px_chk > sl and live_px <= e1_px * 1.0002:
+                elif e1_px is not None and e1_px > entry * 1.0002 and sl_lo_chk > sl and lo_px <= e1_px * 1.0002:
                     sig["lifecycle"] = "IN_TRADE"
                     sig["e1_touched"] = True
                     sig["filled_weight"] = 0.40
                     sig["tranche_mode"] = "E1_40PCT"
-                    sig["fill_price"] = min(live_px, e1_px)
+                    sig["fill_price"] = min(lo_px, e1_px)
                     sig["filled_ms"] = now_ms
             else:
-                if sl_px_chk >= sl:
+                if sl_hi_chk >= sl:
                     sig["lifecycle"] = "INVALIDATED"
                     sig["resolved_ms"] = now_ms
                     return
-                if live_px <= tp1 and sig.get("fill_price") is None:
+                would_touch_short = hi_px >= entry * 0.9998 or (
+                    e1_px is not None and e1_px < entry * 0.9998 and hi_px >= e1_px * 0.9998
+                )
+                if would_touch_short:
+                    braked_s, brake_msg_s = self._is_velocity_brake_triggered(sig, now_ms)
+                    if braked_s:
+                        sig["velocity_brake_active"] = True
+                        sig["velocity_brake_ms"] = now_ms
+                        sig["velocity_brake_reason"] = brake_msg_s
+                        return
+                    if sig.get("velocity_brake_active"):
+                        sig["velocity_brake_active"] = False
+                if lo_px <= tp1 and sig.get("fill_price") is None and not would_touch_short:
                     sig["lifecycle"] = "MISSED_RUN"
                     sig["resolved_ms"] = now_ms
                     return
                 if has_deep_e2 and e2_px is not None:
-                    if sl_px_chk < sl and live_px >= e2_px * 0.9998:
+                    if sl_hi_chk < sl and hi_px >= e2_px * 0.9998:
                         sig["lifecycle"] = "IN_TRADE"
                         sig["filled_weight"] = 1.0
                         sig["tranche_mode"] = "E1_E2_FULL"
                         sig["e1_touched"] = True
-                        sig["fill_price"] = round(0.60 * entry + 0.40 * max(live_px, e2_px), prec + 1)
+                        sig["fill_price"] = round(0.60 * entry + 0.40 * max(hi_px, e2_px), prec + 1)
                         sig["filled_ms"] = now_ms
-                    elif sl_px_chk < sl and live_px >= entry * 0.9998:
+                    elif sl_hi_chk < sl and hi_px >= entry * 0.9998:
                         sig["lifecycle"] = "IN_TRADE"
                         sig["filled_weight"] = 0.60
                         sig["tranche_mode"] = "E1_60PCT_CORE"
                         sig["e1_touched"] = True
-                        sig["fill_price"] = max(live_px, entry)
+                        sig["fill_price"] = max(hi_px, entry)
                         sig["filled_ms"] = now_ms
-                elif sl_px_chk < sl and live_px >= entry * 0.9998:
+                elif sl_hi_chk < sl and hi_px >= entry * 0.9998:
                     sig["lifecycle"] = "IN_TRADE"
                     sig["filled_weight"] = 1.0
                     sig["tranche_mode"] = "E1_E2_FULL"
                     sig["e1_touched"] = True
                     blended_s = (
-                        round(0.40 * e1_px + 0.60 * max(live_px, entry), prec + 1)
+                        round(0.40 * e1_px + 0.60 * max(hi_px, entry), prec + 1)
                         if (e1_px is not None and tp1 < e1_px < entry)
-                        else max(live_px, entry)
+                        else max(hi_px, entry)
                     )
                     sig["fill_price"] = blended_s
                     sig["filled_ms"] = now_ms
-                elif e1_px is not None and e1_px < entry * 0.9998 and sl_px_chk < sl and live_px >= e1_px * 0.9998:
+                elif e1_px is not None and e1_px < entry * 0.9998 and sl_hi_chk < sl and hi_px >= e1_px * 0.9998:
                     sig["lifecycle"] = "IN_TRADE"
                     sig["e1_touched"] = True
                     sig["filled_weight"] = 0.40
                     sig["tranche_mode"] = "E1_40PCT"
-                    sig["fill_price"] = max(live_px, e1_px)
+                    sig["fill_price"] = max(hi_px, e1_px)
                     sig["filled_ms"] = now_ms
 
             if sig["lifecycle"] in ("ENTER_NOW", "ARMED") and now_ms > int(sig.get("expires_ms", now_ms + 1)):
@@ -2431,27 +2888,27 @@ class MarketSignalPredictor:
         if lc == "IN_TRADE" and float(sig.get("filled_weight", 1.0)) < 0.99:
             t_mode = str(sig.get("tranche_mode", ""))
             if t_mode == "E1_60PCT_CORE" and has_deep_e2 and e2_px is not None:
-                if side == "LONG" and (live_px <= e2_px * 1.0002 or sl_px_chk <= sl):
+                if side == "LONG" and (lo_px <= e2_px * 1.0002 or sl_lo_chk <= sl):
                     prev_f = float(sig.get("fill_price") or entry)
-                    e2_fill = min(live_px, e2_px) if sl_px_chk > sl else e2_px
+                    e2_fill = min(lo_px, e2_px) if sl_lo_chk > sl else e2_px
                     sig["fill_price"] = round(0.60 * prev_f + 0.40 * e2_fill, prec + 1)
                     sig["filled_weight"] = 1.0
                     sig["tranche_mode"] = "E1_E2_FULL"
-                elif side == "SHORT" and (live_px >= e2_px * 0.9998 or sl_px_chk >= sl):
+                elif side == "SHORT" and (hi_px >= e2_px * 0.9998 or sl_hi_chk >= sl):
                     prev_f = float(sig.get("fill_price") or entry)
-                    e2_fill = max(live_px, e2_px) if sl_px_chk < sl else e2_px
+                    e2_fill = max(hi_px, e2_px) if sl_hi_chk < sl else e2_px
                     sig["fill_price"] = round(0.60 * prev_f + 0.40 * e2_fill, prec + 1)
                     sig["filled_weight"] = 1.0
                     sig["tranche_mode"] = "E1_E2_FULL"
             else:
-                if side == "LONG" and sl_px_chk > sl and live_px <= entry * 1.0002:
+                if side == "LONG" and sl_lo_chk > sl and lo_px <= entry * 1.0002:
                     prev_f = float(sig.get("fill_price") or entry)
-                    sig["fill_price"] = round(0.40 * prev_f + 0.60 * min(live_px, entry), prec + 1)
+                    sig["fill_price"] = round(0.40 * prev_f + 0.60 * min(lo_px, entry), prec + 1)
                     sig["filled_weight"] = 1.0
                     sig["tranche_mode"] = "E1_E2_FULL"
-                elif side == "SHORT" and sl_px_chk < sl and live_px >= entry * 0.9998:
+                elif side == "SHORT" and sl_hi_chk < sl and hi_px >= entry * 0.9998:
                     prev_f = float(sig.get("fill_price") or entry)
-                    sig["fill_price"] = round(0.40 * prev_f + 0.60 * max(live_px, entry), prec + 1)
+                    sig["fill_price"] = round(0.40 * prev_f + 0.60 * max(hi_px, entry), prec + 1)
                     sig["filled_weight"] = 1.0
                     sig["tranche_mode"] = "E1_E2_FULL"
 
@@ -2468,15 +2925,17 @@ class MarketSignalPredictor:
 
         if side == "LONG":
             cur_r_unit = (live_px - fill) / eff_risk
+            mfe_now = (hi_px - fill) / eff_risk
+            sig["mfe_r"] = round(max(float(sig.get("mfe_r", 0.0) or 0.0), mfe_now), 3)
             sig["unrealized_r"] = round(cur_r_unit * w, 2)
             if lc == "IN_TRADE":
-                if sl_px_chk <= sl:
+                if sl_lo_chk <= sl:
                     sig["lifecycle"] = "STOPPED"
                     sig["realized_r"] = round(-1.0 * w, 2)
                     sig["realized_r_net"] = round(-1.0 * w - fee_r, 2)
                     sig["fee_r"] = fee_r
                     sig["resolved_ms"] = now_ms
-                elif live_px >= tp3 and runner_on:
+                elif hi_px >= tp3 and runner_on:
                     gross_r = round((0.50 * tp1_r + 0.25 * tp2_r + 0.25 * tp3_r) * w, 2)
                     sig["lifecycle"] = "TP2_WON"
                     sig["runner_hit_tp3"] = True
@@ -2484,9 +2943,10 @@ class MarketSignalPredictor:
                     sig["realized_r_net"] = round(gross_r - fee_r, 2)
                     sig["fee_r"] = fee_r
                     sig["resolved_ms"] = now_ms
-                elif live_px >= tp2:
+                elif hi_px >= tp2:
                     if runner_on:
                         sig["lifecycle"] = "TP2_RUNNER"
+                        sig["tp2_ms"] = now_ms
                         sig["active_stop_loss"] = round(fill + 0.65 * (tp2 - fill), prec + 1)
                         sig["ratchet_stage"] = "LOCKED_TP2_RUNNER"
                     else:
@@ -2496,11 +2956,12 @@ class MarketSignalPredictor:
                         sig["realized_r_net"] = round(gross_r - fee_r, 2)
                         sig["fee_r"] = fee_r
                         sig["resolved_ms"] = now_ms
-                elif live_px >= tp1:
+                elif hi_px >= tp1:
                     sig["lifecycle"] = "TP1_LOCKED"
+                    sig["tp1_ms"] = now_ms
                     sig["active_stop_loss"] = fill  # Move runner SL to Breakeven!
             elif lc == "TP1_LOCKED":
-                if live_px >= tp3 and runner_on:
+                if hi_px >= tp3 and runner_on:
                     gross_r = round((0.50 * tp1_r + 0.25 * tp2_r + 0.25 * tp3_r) * w, 2)
                     sig["lifecycle"] = "TP2_WON"
                     sig["runner_hit_tp3"] = True
@@ -2508,9 +2969,10 @@ class MarketSignalPredictor:
                     sig["realized_r_net"] = round(gross_r - fee_r, 2)
                     sig["fee_r"] = fee_r
                     sig["resolved_ms"] = now_ms
-                elif live_px >= tp2:
+                elif hi_px >= tp2:
                     if runner_on:
                         sig["lifecycle"] = "TP2_RUNNER"
+                        sig["tp2_ms"] = now_ms
                         sig["active_stop_loss"] = round(fill + 0.65 * (tp2 - fill), prec + 1)
                         sig["ratchet_stage"] = "LOCKED_TP2_RUNNER"
                     else:
@@ -2521,11 +2983,11 @@ class MarketSignalPredictor:
                         sig["fee_r"] = fee_r
                         sig["resolved_ms"] = now_ms
                 else:
-                    if cur_r_unit >= 2.05 and float(sig.get("active_stop_loss") or fill) < tp1:
+                    if max(cur_r_unit, mfe_now) >= 2.05 and float(sig.get("active_stop_loss") or fill) < tp1:
                         sig["active_stop_loss"] = tp1
                         sig["ratchet_stage"] = "LOCKED_TP1"
                     runner_sl = float(sig.get("active_stop_loss") or fill)
-                    if sl_px_chk <= runner_sl:
+                    if sl_lo_chk <= runner_sl:
                         runner_r = max(0.0, (runner_sl - fill) / eff_risk)
                         gross_r = round((0.5 * tp1_r + 0.5 * runner_r) * w, 2)
                         sig["lifecycle"] = "TP1_BE_WIN"
@@ -2534,7 +2996,7 @@ class MarketSignalPredictor:
                         sig["fee_r"] = fee_r
                         sig["resolved_ms"] = now_ms
             elif lc == "TP2_RUNNER":
-                if live_px >= tp3:
+                if hi_px >= tp3:
                     gross_r = round((0.50 * tp1_r + 0.25 * tp2_r + 0.25 * tp3_r) * w, 2)
                     sig["lifecycle"] = "TP2_WON"
                     sig["runner_hit_tp3"] = True
@@ -2543,10 +3005,10 @@ class MarketSignalPredictor:
                     sig["fee_r"] = fee_r
                     sig["resolved_ms"] = now_ms
                 else:
-                    cand_trail = round(fill + 0.70 * max(tp2 - fill, live_px - fill), prec + 1)
+                    cand_trail = round(fill + 0.70 * max(tp2 - fill, hi_px - fill), prec + 1)
                     runner_sl = max(float(sig.get("active_stop_loss") or tp1), cand_trail)
                     sig["active_stop_loss"] = runner_sl
-                    if sl_px_chk <= runner_sl:
+                    if sl_lo_chk <= runner_sl:
                         trail_r = max(tp1_r, (runner_sl - fill) / eff_risk)
                         gross_r = round((0.50 * tp1_r + 0.25 * tp2_r + 0.25 * trail_r) * w, 2)
                         sig["lifecycle"] = "TP2_WON"
@@ -2557,15 +3019,17 @@ class MarketSignalPredictor:
                         sig["resolved_ms"] = now_ms
         else:
             cur_r_unit = (fill - live_px) / eff_risk
+            mfe_now_s = (fill - lo_px) / eff_risk
+            sig["mfe_r"] = round(max(float(sig.get("mfe_r", 0.0) or 0.0), mfe_now_s), 3)
             sig["unrealized_r"] = round(cur_r_unit * w, 2)
             if lc == "IN_TRADE":
-                if sl_px_chk >= sl:
+                if sl_hi_chk >= sl:
                     sig["lifecycle"] = "STOPPED"
                     sig["realized_r"] = round(-1.0 * w, 2)
                     sig["realized_r_net"] = round(-1.0 * w - fee_r, 2)
                     sig["fee_r"] = fee_r
                     sig["resolved_ms"] = now_ms
-                elif live_px <= tp3 and runner_on:
+                elif lo_px <= tp3 and runner_on:
                     gross_r = round((0.50 * tp1_r + 0.25 * tp2_r + 0.25 * tp3_r) * w, 2)
                     sig["lifecycle"] = "TP2_WON"
                     sig["runner_hit_tp3"] = True
@@ -2573,9 +3037,10 @@ class MarketSignalPredictor:
                     sig["realized_r_net"] = round(gross_r - fee_r, 2)
                     sig["fee_r"] = fee_r
                     sig["resolved_ms"] = now_ms
-                elif live_px <= tp2:
+                elif lo_px <= tp2:
                     if runner_on:
                         sig["lifecycle"] = "TP2_RUNNER"
+                        sig["tp2_ms"] = now_ms
                         sig["active_stop_loss"] = round(fill - 0.65 * (fill - tp2), prec + 1)
                         sig["ratchet_stage"] = "LOCKED_TP2_RUNNER"
                     else:
@@ -2585,11 +3050,12 @@ class MarketSignalPredictor:
                         sig["realized_r_net"] = round(gross_r - fee_r, 2)
                         sig["fee_r"] = fee_r
                         sig["resolved_ms"] = now_ms
-                elif live_px <= tp1:
+                elif lo_px <= tp1:
                     sig["lifecycle"] = "TP1_LOCKED"
+                    sig["tp1_ms"] = now_ms
                     sig["active_stop_loss"] = fill
             elif lc == "TP1_LOCKED":
-                if live_px <= tp3 and runner_on:
+                if lo_px <= tp3 and runner_on:
                     gross_r = round((0.50 * tp1_r + 0.25 * tp2_r + 0.25 * tp3_r) * w, 2)
                     sig["lifecycle"] = "TP2_WON"
                     sig["runner_hit_tp3"] = True
@@ -2597,9 +3063,10 @@ class MarketSignalPredictor:
                     sig["realized_r_net"] = round(gross_r - fee_r, 2)
                     sig["fee_r"] = fee_r
                     sig["resolved_ms"] = now_ms
-                elif live_px <= tp2:
+                elif lo_px <= tp2:
                     if runner_on:
                         sig["lifecycle"] = "TP2_RUNNER"
+                        sig["tp2_ms"] = now_ms
                         sig["active_stop_loss"] = round(fill - 0.65 * (fill - tp2), prec + 1)
                         sig["ratchet_stage"] = "LOCKED_TP2_RUNNER"
                     else:
@@ -2610,11 +3077,11 @@ class MarketSignalPredictor:
                         sig["fee_r"] = fee_r
                         sig["resolved_ms"] = now_ms
                 else:
-                    if cur_r_unit >= 2.05 and float(sig.get("active_stop_loss") or fill) > tp1:
+                    if max(cur_r_unit, mfe_now_s) >= 2.05 and float(sig.get("active_stop_loss") or fill) > tp1:
                         sig["active_stop_loss"] = tp1
                         sig["ratchet_stage"] = "LOCKED_TP1"
                     runner_sl_s = float(sig.get("active_stop_loss") or fill)
-                    if sl_px_chk >= runner_sl_s:
+                    if sl_hi_chk >= runner_sl_s:
                         runner_r_s = max(0.0, (fill - runner_sl_s) / eff_risk)
                         gross_r = round((0.5 * tp1_r + 0.5 * runner_r_s) * w, 2)
                         sig["lifecycle"] = "TP1_BE_WIN"
@@ -2623,7 +3090,7 @@ class MarketSignalPredictor:
                         sig["fee_r"] = fee_r
                         sig["resolved_ms"] = now_ms
             elif lc == "TP2_RUNNER":
-                if live_px <= tp3:
+                if lo_px <= tp3:
                     gross_r = round((0.50 * tp1_r + 0.25 * tp2_r + 0.25 * tp3_r) * w, 2)
                     sig["lifecycle"] = "TP2_WON"
                     sig["runner_hit_tp3"] = True
@@ -2632,10 +3099,10 @@ class MarketSignalPredictor:
                     sig["fee_r"] = fee_r
                     sig["resolved_ms"] = now_ms
                 else:
-                    cand_trail_s = round(fill - 0.70 * max(fill - tp2, fill - live_px), prec + 1)
+                    cand_trail_s = round(fill - 0.70 * max(fill - tp2, fill - lo_px), prec + 1)
                     runner_sl_s = min(float(sig.get("active_stop_loss") or tp1), cand_trail_s)
                     sig["active_stop_loss"] = runner_sl_s
-                    if sl_px_chk >= runner_sl_s:
+                    if sl_hi_chk >= runner_sl_s:
                         trail_r_s = max(tp1_r, (fill - runner_sl_s) / eff_risk)
                         gross_r = round((0.50 * tp1_r + 0.25 * tp2_r + 0.25 * trail_r_s) * w, 2)
                         sig["lifecycle"] = "TP2_WON"
@@ -2644,6 +3111,17 @@ class MarketSignalPredictor:
                         sig["realized_r_net"] = round(gross_r - fee_r, 2)
                         sig["fee_r"] = fee_r
                         sig["resolved_ms"] = now_ms
+
+        # v5.0 Smart In-Trade Early Abort (-0.25R..-0.80R thesis invalidation scratch before full -1.00R SL)
+        if sig["lifecycle"] == "IN_TRADE":
+            abort_msg = self._check_in_trade_thesis_abort(sig, cur_r_unit, now_ms)
+            if abort_msg:
+                sig["lifecycle"] = "THESIS_ABORT"
+                sig["abort_reason"] = abort_msg
+                sig["realized_r"] = round(max(-0.95 * w, cur_r_unit * w), 2)
+                sig["realized_r_net"] = round(sig["realized_r"] - fee_r, 2)
+                sig["fee_r"] = fee_r
+                sig["resolved_ms"] = now_ms
 
         # Active trade time-stop so flat filled setups don't lock slots forever (6h for 15m, 2h for 5m)
         if sig["lifecycle"] == "IN_TRADE" and sig.get("filled_ms"):
@@ -2658,7 +3136,7 @@ class MarketSignalPredictor:
 
         # Continuous Self-Learning Hook & Tracked Manual Trade Alert Hook
         self._queue_tracked_alert_if_changed(sig)
-        resolved_states = ("TP2_WON", "TP1_BE_WIN", "STOPPED", "TIME_EXIT")
+        resolved_states = ("TP2_WON", "TP1_BE_WIN", "STOPPED", "TIME_EXIT", "THESIS_ABORT")
         if sig["lifecycle"] in resolved_states and lc not in resolved_states:
             try:
                 self.learner.record_predicted_trade(sig, auto_retrain=True)
@@ -2881,7 +3359,7 @@ class MarketSignalPredictor:
         open_states = ("ENTER_NOW", "IN_TRADE", "TP1_LOCKED", "TP2_RUNNER", "ARMED")
         active = [s for s in all_sigs if s["lifecycle"] in open_states]
         resolved_trades = [
-            s for s in all_sigs if s["lifecycle"] in ("TP2_WON", "TP1_BE_WIN", "STOPPED", "TIME_EXIT")
+            s for s in all_sigs if s["lifecycle"] in ("TP2_WON", "TP1_BE_WIN", "STOPPED", "TIME_EXIT", "THESIS_ABORT")
         ]
 
         tracked_map = self.manual_state.get("tracked_signals") or {}
@@ -2914,7 +3392,7 @@ class MarketSignalPredictor:
             or (
                 str(s.get("engine_version", "")) not in ("2.9", "3.0")
                 and (
-                    str(s.get("engine_version", "")) in ("2.8", "3.1", "3.2", "3.3", "3.4", "3.5", "3.9", "4.0", "4.1", "4.2", "4.3", "4.4")
+                    str(s.get("engine_version", "")) in ("2.8", "3.1", "3.2", "3.3", "3.4", "3.5", "3.9", "4.0", "4.1", "4.2", "4.3", "4.4", "4.5", "4.6", "4.7", "4.8", "4.9", "5.0")
                     or int(s.get("created_ms") or 0) >= v28_epoch_ms
                 )
             )

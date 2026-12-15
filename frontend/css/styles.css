@@ -1684,10 +1684,18 @@ body {
 }
 
 .lc-pill.IN_TRADE,
-.lc-pill.TP1_LOCKED {
+.lc-pill.TP1_LOCKED,
+.lc-pill.TP2_RUNNER {
   background: rgba(0, 210, 255, 0.2);
   color: var(--info);
   border: 1px solid rgba(0, 210, 255, 0.5);
+}
+
+.lc-pill.THESIS_ABORT,
+.lc-pill.TIME_EXIT {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.45);
 }
 
 .lc-pill.ARMED {

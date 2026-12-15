@@ -277,6 +277,11 @@
       const crossExTag = r.cross_ex_badge
         ? `<span class="tf-badge" style="color:#38bdf8;border-color:rgba(56,189,248,0.45)">${r.cross_ex_badge}</span>`
         : '';
+      const sectorTag =
+        r.sector && r.sector !== 'OTHER' && r.sector !== 'BTC_ETH'
+          ? `<span class="tf-badge" style="color:#c4b5fd">${r.sector.replace('_', '/')}</span>`
+          : '';
+      const rotTag = r.alt_rotation_badge ? `<span class="tf-badge" style="color:#fbbf24">${r.alt_rotation_badge}</span>` : '';
       const dispOiVal = Number(r.global_oi_usdt || 0) > Number(r.open_interest_usdt || 0) && Number(r.venue_count || 1) >= 2
         ? `${r.venue_count}-EX OI ${fmtUsdShort(r.global_oi_usdt)}`
         : r.open_interest_usdt > 0
@@ -290,6 +295,8 @@
             <strong class="mono" style="font-size:13.5px">${r.symbol}</strong>
             <span class="side-tag ${isLong ? 'bull' : 'bear'}">${isLong ? '🟢 WILL GO LONG' : '🔴 WILL GO SHORT'}</span>
             ${preTag}
+            ${sectorTag}
+            ${rotTag}
             ${crossExTag}
             ${rsTag}
             ${htfTag}

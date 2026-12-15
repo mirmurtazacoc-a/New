@@ -60,6 +60,13 @@ FEATURE_NAMES: List[str] = [
     "has_full_context",     # explicit missingness indicator: 1 if structural context present
     "has_walk_forward",     # explicit missingness indicator: 1 if walk-forward sample_trades > 0
     "has_obi",              # explicit missingness indicator: 1 if orderbook OBI present
+    # v5.0 Institutional Alpha Predictors (6 orthogonal regime, whale & cross-venue features)
+    "regime_trend_chop",    # ADX/CHOP Trending vs Choppy market alignment [-1, +1]
+    "rs_vs_btc_aligned",    # Directional Relative Strength vs BTC [-1.5, +1.5]
+    "trapped_oi_aligned",   # Trapped Underwater Shorts/Longs pain fuel [-1, +1]
+    "spot_perp_aligned",    # Spot-led Whale Accumulation vs Perp FOMO Basis [-1, +1]
+    "multi_ex_aligned",     # 4-Exchange Global OI & Hyperliquid/Bybit Whale Consensus [-1, +1]
+    "candle_physics_5m",    # Live 5m Wyckoff Spring/UTAD & CVD Absorption [-1, +1]
 ]
 
 FEATURE_LABELS: Dict[str, str] = {
@@ -79,6 +86,12 @@ FEATURE_LABELS: Dict[str, str] = {
     "has_full_context": "Full Context Indicator",
     "has_walk_forward": "WF History Indicator",
     "has_obi": "Live OBI Indicator",
+    "regime_trend_chop": "ADX/CHOP Regime Fit",
+    "rs_vs_btc_aligned": "Rel Strength vs BTC",
+    "trapped_oi_aligned": "Trapped Underwater OI",
+    "spot_perp_aligned": "Spot-vs-Perp Basis Flow",
+    "multi_ex_aligned": "4-Ex Whale Consensus",
+    "candle_physics_5m": "5m Spring/CVD Physics",
 }
 
 
@@ -108,6 +121,7 @@ def extract_causal_features(
     funding_rate_pct: Optional[float] = None,
     obi: Optional[float] = None,
     squeeze_intel: Optional[Dict[str, Any]] = None,
+    alpha_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, float]:
     """
     Build strictly causal entry-time numerical feature dictionary with explicit missingness indicators.
@@ -158,6 +172,96 @@ def extract_causal_features(
     fund = float(funding_rate_pct if funding_rate_pct is not None else lc.get("funding_rate_pct", 0.0) or 0.0)
     fund_tw = float(np.clip((-fund * 12.0) if side_u == "LONG" else (fund * 12.0), -1.5, 1.5))
 
+    # v5.0 Institutional Alpha Features (neutral 0.0 imputation when historical records predate v4.x/v5.0)
+    ac = alpha_context or {}
+    arch_u = str(ac.get("archetype", "") or "").upper()
+    is_trend_arch = any(k in arch_u for k in ("BREAKOUT", "COIL", "SQUEEZE", "BOS", "FVG", "PULLBACK"))
+    is_rev_arch = any(k in arch_u for k in ("SWEEP", "SPRING", "UTAD", "REVERSAL", "CAPITULATION", "EXHAUSTED"))
+
+    adx_raw = ac.get("adx14")
+    chop_raw = ac.get("chop14")
+    mkt_reg = str(ac.get("market_regime", "") or "").upper()
+    if adx_raw is not None or chop_raw is not None or mkt_reg:
+        adx_v = float(adx_raw) if adx_raw is not None else (28.0 if "TREND" in mkt_reg else (15.0 if "CHOP" in mkt_reg else 21.0))
+        chop_v = float(chop_raw) if chop_raw is not None else (42.0 if "TREND" in mkt_reg else (63.0 if "CHOP" in mkt_reg else 52.0))
+        if adx_v >= 25.0 and chop_v <= 50.0:
+            reg_fit = 0.85 if not is_rev_arch else 0.15
+        elif chop_v >= 60.0 and adx_v < 19.0:
+            reg_fit = -0.90 if is_trend_arch else (0.55 if is_rev_arch else -0.45)
+        else:
+            reg_fit = float(np.clip((adx_v - 20.0) / 18.0 - (chop_v - 52.0) / 28.0, -1.0, 1.0))
+    else:
+        reg_fit = 0.0
+
+    rs_reg = str(ac.get("rs_regime", "IN_LINE") or "IN_LINE").upper()
+    rs_pct = ac.get("rs_vs_btc_pct")
+    rs_z = ac.get("rs_zscore")
+    raw_rs = (
+        float(rs_z) * 0.45
+        if (rs_z is not None and abs(float(rs_z)) > 1e-6)
+        else (float(rs_pct) / 2.2 if (rs_pct is not None and abs(float(rs_pct)) > 1e-6) else 0.0)
+    )
+    dir_rs = raw_rs if side_u == "LONG" else -raw_rs
+    if rs_reg == "ALPHA_LEADER":
+        dir_rs = max(dir_rs, 0.85) if side_u == "LONG" else min(dir_rs, -0.95)
+    elif rs_reg == "WEAK_LAGGARD":
+        dir_rs = min(dir_rs, -0.95) if side_u == "LONG" else max(dir_rs, 0.85)
+    rs_aligned = float(np.clip(dir_rs, -1.5, 1.5))
+
+    tr_reg = str(ac.get("trapped_oi_regime", "NONE") or "NONE").upper()
+    if side_u == "LONG":
+        trapped_align = 1.0 if tr_reg == "TRAPPED_SHORTS_UNDERWATER" else (-1.0 if tr_reg == "TRAPPED_LONGS_UNDERWATER" else 0.0)
+    else:
+        trapped_align = 1.0 if tr_reg == "TRAPPED_LONGS_UNDERWATER" else (-1.0 if tr_reg == "TRAPPED_SHORTS_UNDERWATER" else 0.0)
+
+    sp_reg = str(ac.get("spot_perp_regime", "NEUTRAL") or "NEUTRAL").upper()
+    basis_pct = float(ac.get("basis_pct", 0.0) or 0.0)
+    sp_align = 0.0
+    if side_u == "LONG":
+        if sp_reg in ("SPOT_ACCUMULATION_BULL", "SPOT_LED_BREAKOUT"):
+            sp_align = 1.0
+        elif sp_reg in ("PERP_FOMO_BULL_TRAP", "SPOT_LED_DUMP"):
+            sp_align = -1.0
+        elif basis_pct <= -0.05:
+            sp_align = 0.65
+        elif basis_pct >= 0.22:
+            sp_align = -0.80
+    else:
+        if sp_reg in ("PERP_FOMO_BULL_TRAP", "SPOT_LED_DUMP"):
+            sp_align = 1.0
+        elif sp_reg in ("SPOT_ACCUMULATION_BULL", "SPOT_LED_BREAKOUT"):
+            sp_align = -1.0
+        elif basis_pct >= 0.18:
+            sp_align = 0.65
+        elif basis_pct <= -0.22:
+            sp_align = -0.75
+
+    mex_reg = str(ac.get("cross_ex_regime", "NEUTRAL") or "NEUTRAL").upper()
+    bull_mex = ("HL_WHALES_LONG_VS_BINANCE_SHORTS", "BYBIT_LEADING_LONG", "GLOBAL_4EX_OI_SURGE_BULL")
+    bear_mex = ("HL_WHALES_SHORT_VS_BINANCE_LONGS", "BYBIT_LEADING_SHORT", "GLOBAL_4EX_OI_SURGE_BEAR")
+    if side_u == "LONG":
+        mex_align = 1.0 if mex_reg in bull_mex else (-1.0 if (mex_reg in bear_mex or mex_reg == "BINANCE_ISOLATED_FAKEOUT_LONG") else 0.0)
+    else:
+        mex_align = 1.0 if mex_reg in bear_mex else (-1.0 if (mex_reg in bull_mex or mex_reg == "BINANCE_ISOLATED_FAKEOUT_SHORT") else 0.0)
+
+    mc5 = ac.get("micro_5m") if isinstance(ac.get("micro_5m"), dict) else ac
+    phys_v = 0.0
+    if side_u == "LONG":
+        if mc5.get("spring_reclaim_long") or mc5.get("bull_cvd_absorption") or mc5.get("coil_pressing_high"):
+            phys_v += 0.75
+        if mc5.get("lower_wick_spring"):
+            phys_v += 0.35
+        if mc5.get("upthrust_trap_short") or mc5.get("bear_cvd_exhaustion") or mc5.get("upper_wick_rejection"):
+            phys_v -= 0.90
+    else:
+        if mc5.get("upthrust_trap_short") or mc5.get("bear_cvd_exhaustion") or mc5.get("coil_pressing_low"):
+            phys_v += 0.75
+        if mc5.get("upper_wick_rejection"):
+            phys_v += 0.35
+        if mc5.get("spring_reclaim_long") or mc5.get("bull_cvd_absorption") or mc5.get("lower_wick_spring"):
+            phys_v -= 0.90
+    phys_aligned = float(np.clip(phys_v, -1.0, 1.0))
+
     return {
         "confluence_norm": round((conf - 60.0) / 15.0, 4),
         "edge_spread_norm": round(spread / 20.0, 4),
@@ -175,6 +279,12 @@ def extract_causal_features(
         "has_full_context": has_full,
         "has_walk_forward": has_wf,
         "has_obi": has_obi_flag,
+        "regime_trend_chop": round(reg_fit, 4),
+        "rs_vs_btc_aligned": round(rs_aligned, 4),
+        "trapped_oi_aligned": trapped_align,
+        "spot_perp_aligned": round(sp_align, 4),
+        "multi_ex_aligned": mex_align,
+        "candle_physics_5m": round(phys_aligned, 4),
     }
 
 
@@ -367,7 +477,8 @@ class OnlineTradingModelLearner:
             return
         try:
             raw = json.loads(self.model_path.read_text(encoding="utf-8"))
-            if raw.get("feature_names") != FEATURE_NAMES:
+            saved_names = raw.get("feature_names")
+            if not isinstance(saved_names, list) or len(saved_names) < 12:
                 return
             self.model_version = int(raw.get("model_version", 0))
             self.last_trained_ms = int(raw.get("last_trained_ms", 0))
@@ -375,11 +486,39 @@ class OnlineTradingModelLearner:
             self.promoted_ridge = bool(raw.get("promoted_ridge", False))
             self.best_l2_logistic = float(raw.get("best_l2_logistic", 2.0))
             self.best_l2_ridge = float(raw.get("best_l2_ridge", 4.0))
-            self.scaler_mean = np.array(raw.get("scaler_mean", self.scaler_mean.tolist()), dtype=np.float64)
-            self.scaler_std = np.array(raw.get("scaler_std", self.scaler_std.tolist()), dtype=np.float64)
-            self.log_weights = np.array(raw.get("log_weights", self.log_weights.tolist()), dtype=np.float64)
+
+            if saved_names == FEATURE_NAMES:
+                self.scaler_mean = np.array(raw.get("scaler_mean", self.scaler_mean.tolist()), dtype=np.float64)
+                self.scaler_std = np.array(raw.get("scaler_std", self.scaler_std.tolist()), dtype=np.float64)
+                self.log_weights = np.array(raw.get("log_weights", self.log_weights.tolist()), dtype=np.float64)
+                self.ridge_weights = np.array(raw.get("ridge_weights", self.ridge_weights.tolist()), dtype=np.float64)
+            else:
+                # Seamless zero-loss migration from 16-feature v3.1-v4.9 state -> 22-feature v5.0 state
+                s_mean = raw.get("scaler_mean", [])
+                s_std = raw.get("scaler_std", [])
+                s_lw = raw.get("log_weights", [])
+                s_rw = raw.get("ridge_weights", [])
+                new_mean = np.zeros(len(FEATURE_NAMES), dtype=np.float64)
+                new_std = np.ones(len(FEATURE_NAMES), dtype=np.float64)
+                new_lw = np.zeros(len(FEATURE_NAMES), dtype=np.float64)
+                new_rw = np.zeros(len(FEATURE_NAMES), dtype=np.float64)
+                for idx_old, fname in enumerate(saved_names):
+                    if fname in FEATURE_NAMES:
+                        idx_new = FEATURE_NAMES.index(fname)
+                        if idx_old < len(s_mean):
+                            new_mean[idx_new] = float(s_mean[idx_old])
+                        if idx_old < len(s_std):
+                            new_std[idx_new] = float(s_std[idx_old])
+                        if idx_old < len(s_lw):
+                            new_lw[idx_new] = float(s_lw[idx_old])
+                        if idx_old < len(s_rw):
+                            new_rw[idx_new] = float(s_rw[idx_old])
+                self.scaler_mean = new_mean
+                self.scaler_std = new_std
+                self.log_weights = new_lw
+                self.ridge_weights = new_rw
+
             self.log_intercept = float(raw.get("log_intercept", 0.0))
-            self.ridge_weights = np.array(raw.get("ridge_weights", self.ridge_weights.tolist()), dtype=np.float64)
             self.ridge_intercept = float(raw.get("ridge_intercept", 0.15))
             self.symbol_posteriors = raw.get("symbol_posteriors", {})
             self.archetype_posteriors = raw.get("archetype_posteriors", {})
@@ -463,7 +602,7 @@ class OnlineTradingModelLearner:
                         if lc in ("MISSED_RUN", "EXPIRED", "INVALIDATED"):
                             self.schema_diagnostics["dropped_unfilled_signals"] += 1
                             continue
-                        if lc in ("TP2_WON", "TP1_BE_WIN", "STOPPED", "TIME_EXIT") and sig.get("realized_r") is not None:
+                        if lc in ("TP2_WON", "TP1_BE_WIN", "STOPPED", "TIME_EXIT", "THESIS_ABORT") and sig.get("realized_r") is not None:
                             row = self._build_sample_from_predicted_signal(sig)
                             if row:
                                 valid_pred_ids.add(row["sample_id"])
@@ -582,10 +721,25 @@ class OnlineTradingModelLearner:
         realized_r = float(sig.get("realized_r_net") if sig.get("realized_r_net") is not None else sig["realized_r"])
         lc = sig.get("liquidity_context") if isinstance(sig.get("liquidity_context"), dict) else None
         wf = sig.get("walk_forward") if isinstance(sig.get("walk_forward"), dict) else None
+        cap = sig.get("capital_context") if isinstance(sig.get("capital_context"), dict) else {}
+        saved_cal_feats = ((sig.get("ml_calibration") or {}).get("features")) if isinstance(sig.get("ml_calibration"), dict) else None
         # Use causal entry-time entry_distance_atr (never leak post-fill fill_price or exit live_price!)
         dist_atr = float(sig["entry_distance_atr"]) if sig.get("entry_distance_atr") is not None else None
         counter_sc = float(sig["counter_score"]) if sig.get("counter_score") is not None else None
 
+        alpha_ctx = {
+            "archetype": str(sig.get("archetype", "")),
+            "adx14": cap.get("adx14"),
+            "chop14": cap.get("chop14"),
+            "market_regime": cap.get("market_regime", ""),
+            "rs_regime": cap.get("rs_regime", "IN_LINE"),
+            "rs_vs_btc_pct": cap.get("rs_vs_btc_pct"),
+            "rs_zscore": cap.get("rs_zscore"),
+            "trapped_oi_regime": cap.get("trapped_oi_regime", "NONE"),
+            "spot_perp_regime": cap.get("spot_perp_regime", "NEUTRAL"),
+            "basis_pct": cap.get("basis_pct", 0.0),
+            "cross_ex_regime": cap.get("cross_ex_regime", "NEUTRAL"),
+        }
         feats = extract_causal_features(
             side=str(sig.get("side", "LONG")),
             timeframe=str(sig.get("timeframe", "15m")),
@@ -598,7 +752,12 @@ class OnlineTradingModelLearner:
             funding_rate_pct=lc.get("funding_rate_pct") if lc else None,
             obi=lc.get("obi") if lc else None,
             squeeze_intel=lc.get("squeeze_intel") if lc else None,
+            alpha_context=alpha_ctx,
         )
+        if isinstance(saved_cal_feats, dict):
+            for k_extra in ("regime_trend_chop", "candle_physics_5m"):
+                if k_extra in saved_cal_feats and abs(float(feats.get(k_extra, 0.0))) < 1e-6:
+                    feats[k_extra] = round(float(saved_cal_feats[k_extra]), 4)
         return {
             "sample_id": f"PRED_{sid}",
             "source": "PREDICTED_TRADES",
@@ -843,6 +1002,12 @@ class OnlineTradingModelLearner:
                 "liq_magnet_aligned": -0.02,
                 "squeeze_aligned": -0.02,
                 "sl_protected": -0.02,
+                "regime_trend_chop": -0.02,
+                "rs_vs_btc_aligned": -0.01,
+                "trapped_oi_aligned": -0.01,
+                "spot_perp_aligned": -0.01,
+                "multi_ex_aligned": -0.01,
+                "candle_physics_5m": -0.01,
             }
 
             def _apply_sign_guard(w_vec: np.ndarray) -> np.ndarray:
@@ -1166,6 +1331,7 @@ class OnlineTradingModelLearner:
         funding_rate_pct: Optional[float] = None,
         obi: Optional[float] = None,
         squeeze_intel: Optional[Dict[str, Any]] = None,
+        alpha_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Fuse structural heuristic probability + Expected-R with:
@@ -1185,6 +1351,7 @@ class OnlineTradingModelLearner:
             funding_rate_pct=funding_rate_pct,
             obi=obi,
             squeeze_intel=squeeze_intel,
+            alpha_context=alpha_context,
         )
         sym = normalize_symbol(symbol)
         side_u = str(side or "LONG").upper()

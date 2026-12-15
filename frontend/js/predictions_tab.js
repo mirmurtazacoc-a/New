@@ -393,14 +393,24 @@
           : 'Bayesian Prior Calibrated';
 
       const isRatcheted = s.ratchet_stage === 'LOCKED_TP1';
+      const isBraked = Boolean(s.velocity_brake_active);
       const lcLabels = {
-        ENTER_NOW: s.e1_touched ? '⚡ E1 (40%) IN • FILL E2' : '⚡ ENTER NOW (IN ZONE)',
-        ARMED: s.e1_touched ? '⚡ E1 (40%) FILLED • WAIT E2' : '🎯 ARMED LIMIT',
+        ENTER_NOW: isBraked
+          ? '🛑 VELOCITY BRAKE • WAIT WICK'
+          : s.e1_touched
+          ? '⚡ E1 (40%) IN • FILL E2'
+          : '⚡ ENTER NOW (IN ZONE)',
+        ARMED: isBraked
+          ? '🛑 VELOCITY BRAKE • WAIT WICK'
+          : s.e1_touched
+          ? '⚡ E1 (40%) FILLED • WAIT E2'
+          : '🎯 ARMED LIMIT',
         IN_TRADE: `🔥 IN-TRADE (${s.unrealized_r >= 0 ? '+' : ''}${Number(s.unrealized_r).toFixed(2)}R)`,
         TP1_LOCKED: isRatcheted
           ? `🔒 RATCHET @ TP1 (${s.unrealized_r >= 0 ? '+' : ''}${Number(s.unrealized_r).toFixed(2)}R)`
           : `✅ TP1 HIT • SL AT BE (${s.unrealized_r >= 0 ? '+' : ''}${Number(s.unrealized_r).toFixed(2)}R)`,
         TP2_RUNNER: `🚀 TP2 BANKED • 25% RUNNER (${s.unrealized_r >= 0 ? '+' : ''}${Number(s.unrealized_r).toFixed(2)}R)`,
+        THESIS_ABORT: '🛡️ THESIS ABORT (EARLY SCRATCH)',
       };
       const lcText = lcLabels[s.lifecycle] || s.lifecycle;
 
@@ -464,6 +474,8 @@
           : '';
 
       const instParts = [];
+      if (cap.sector && cap.sector !== 'OTHER' && cap.sector !== 'BTC_ETH') instParts.push(`🏷️ ${cap.sector.replace('_', '/')}`);
+      if (cap.alt_rotation_badge) instParts.push(cap.alt_rotation_badge);
       if (cap.cross_ex_badge) instParts.push(cap.cross_ex_badge);
       if (cap.trapped_oi_label) instParts.push(cap.trapped_oi_label);
       if (cap.oi_washout_regime === 'OI_FLUSH_WASHOUT') instParts.push('🐋 OI Washout Confirmed');
@@ -494,8 +506,9 @@
       const chkBadgeHtml = chk.badge
         ? `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px"><span class="smc-mini-tag badge-bull mono">${chk.badge}</span><span class="muted mono" style="font-size:9.5px">${chk.abs_distance_pct !== undefined ? (chk.abs_distance_pct <= 0.25 ? '⚡ In Entry Zone Now' : `⏳ ${chk.abs_distance_pct}% to Limit`) : ''}</span></div>`
         : '';
-      const chkGuideHtml = chk.guidance
-        ? `<div class="mc-guidance" style="font-size:10px;margin-bottom:5px">${chk.guidance}</div>`
+      const effGuideTxt = s.velocity_brake_active && s.velocity_brake_reason ? s.velocity_brake_reason : chk.guidance;
+      const chkGuideHtml = effGuideTxt
+        ? `<div class="mc-guidance" style="font-size:10px;margin-bottom:5px;${s.velocity_brake_active ? 'border-color:#f0b90b;color:#fde68a' : ''}">${effGuideTxt}</div>`
         : '';
       const eStr = Number(s.entry_price).toFixed(p);
       const lad = s.entry_ladder || null;

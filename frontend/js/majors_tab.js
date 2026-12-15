@@ -186,6 +186,11 @@
       const crossExPill = r.cross_ex_badge
         ? `<span class="tf-badge" style="color:#38bdf8;border-color:rgba(56,189,248,0.45)">${r.cross_ex_badge}</span>`
         : '';
+      const sectorPill =
+        r.sector && r.sector !== 'OTHER' && r.sector !== 'BTC_ETH'
+          ? `<span class="tf-badge" style="color:#c4b5fd">${r.sector.replace('_', '/')}</span>`
+          : '';
+      const rotPill = r.alt_rotation_badge ? `<span class="tf-badge" style="color:#fbbf24">${r.alt_rotation_badge}</span>` : '';
       const gOiTxt =
         Number(r.global_oi_usdt || 0) > 0 && Number(r.venue_count || 1) >= 2
           ? ` • ${r.venue_count}-EX OI ${fmtUsdShort(r.global_oi_usdt)}`
@@ -197,6 +202,8 @@
             <strong class="mono" style="font-size:13.5px">${r.symbol}</strong>
             <span class="sqz-pill ${isLong ? 'go-long' : 'go-short'}">${r.badge}</span>
             ${prePill}
+            ${sectorPill}
+            ${rotPill}
             ${crossExPill}
             ${rsPill}
             ${htfPill}
