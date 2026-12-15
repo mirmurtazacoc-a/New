@@ -507,6 +507,7 @@ class MarketSignalPredictor:
         self.persist = persist
         self.learner = get_online_learner()
         self.mover_engine: Optional[Any] = None
+        self.multi_ex: Optional[Any] = None
 
         # Active & historical predicted signals keyed by signal_id
         self.signals: Dict[str, Dict[str, Any]] = {}
@@ -999,6 +1000,21 @@ class MarketSignalPredictor:
         fund_int_hrs = int(radar_st.get("funding_interval_hours", self.client.get_symbol_funding_interval(symbol)) or 8)
         next_fund_ms = int(radar_st.get("next_funding_ms", 0) or 0)
         deriv = await self.client.get_derivatives_positioning(symbol)
+        if self.multi_ex is not None:
+            deriv = {
+                **deriv,
+                "multi_exchange": self.multi_ex.get_symbol_consensus(
+                    symbol,
+                    {
+                        **radar_st,
+                        "open_interest_usdt": float(deriv.get("open_interest_usdt", radar_st.get("open_interest_usdt", 0.0)) or 0.0),
+                        "oi_delta_15m_pct": float(deriv.get("oi_delta_15m_pct", radar_st.get("oi_delta_15m_pct", 0.0)) or 0.0),
+                        "oi_delta_1h_pct": float(deriv.get("oi_delta_1h_pct", radar_st.get("oi_delta_1h_pct", 0.0)) or 0.0),
+                        "funding_rate_pct": funding_pct,
+                        "funding_interval_hours": fund_int_hrs,
+                    },
+                ),
+            }
 
         # Fetch Top-20 Order Book snapshot (cached 25s) BEFORE verdict generation so both 15m & 5m check Whale Walls!
         ob_raw: Dict[str, Any] = {}
@@ -1447,6 +1463,13 @@ class MarketSignalPredictor:
             if symbol != "BTCUSDT" and btc_regime == "UPTREND" and btc_sync_15 != "IDIOSYNCRATIC DUMP":
                 if not coin_in_downtrend_15 and not (has_bear_bos_15 and wr_sig_15 == "TOP_REVERSAL" and wr_sc_15 >= 84):
                     return
+        # v4.7 Live 5m Micro-Oracle Trap Shield: never walk a 15m LONG directly into a fresh 5m Upthrust/Shooting-Star Ask Ceiling
+        # or a 15m SHORT directly into a fresh 5m Wyckoff Liquidity Spring Reclaim!
+        mc_15_live = ((self.mover_engine.micro_cache.get(symbol) or (0.0, {}))[1]) if self.mover_engine is not None else {}
+        if side == "LONG" and mc_15_live.get("upthrust_trap_short") and mc_15_live.get("bear_cvd_exhaustion"):
+            return
+        if side == "SHORT" and mc_15_live.get("spring_reclaim_long") and mc_15_live.get("bull_cvd_absorption"):
+            return
         # v3.4: Never register a limit signal if live_price has already sliced past entry_price toward stop_loss (falling knife)
         if (side == "LONG" and live_price < entry_px * 0.9975) or (side == "SHORT" and live_price > entry_px * 1.0025):
             return
@@ -1508,6 +1531,11 @@ class MarketSignalPredictor:
             "trapped_oi_price": dv_15.get("trapped_oi_price"),
             "trapped_oi_label": dv_15.get("trapped_oi_label", ""),
             "oi_washout_regime": dv_15.get("oi_washout_regime", "NEUTRAL"),
+            "venue_count": int(((dv_15.get("multi_exchange") or {}).get("venue_count", 1)) or 1),
+            "global_oi_usdt": float(((dv_15.get("multi_exchange") or {}).get("global_oi_usdt", 0.0)) or 0.0),
+            "hyperliquid_oi_usdt": float(((dv_15.get("multi_exchange") or {}).get("hyperliquid_oi_usdt", 0.0)) or 0.0),
+            "cross_ex_regime": str(((dv_15.get("multi_exchange") or {}).get("regime", "NEUTRAL"))),
+            "cross_ex_badge": str(((dv_15.get("multi_exchange") or {}).get("badge", ""))),
         }
 
         eff_rr = round(abs(tp2_px - entry_px) / max(abs(entry_px - sl_px), 1e-9), 2)
@@ -1554,6 +1582,14 @@ class MarketSignalPredictor:
             exp_r = round(exp_r - carry_drag_r, 2)
         if not existing and self._has_opposite_open_signal(symbol, side):
             return
+        if not existing and self.mover_engine is not None:
+            from backend.mover_radar import detect_macro_whipsaw_shock
+
+            btc_st_5s = self.radar.market_state.get("BTCUSDT", {})
+            btc_mc_5s = (self.mover_engine.micro_cache.get("BTCUSDT") or (0.0, {}))[1]
+            shk_5 = detect_macro_whipsaw_shock(btc_st_5s, btc_mc_5s)
+            if shk_5["active"] and (pred["grade"] != "A+" or "SWEEP" not in archetype_5m.upper()):
+                return
         wf_st = pred.get("walk_forward", {})
         wf_n_15 = int(wf_st.get("sample_trades", 0) or 0)
         wf_pf_15 = float(wf_st.get("profit_factor", 1.2) or 1.2)
@@ -1591,6 +1627,14 @@ class MarketSignalPredictor:
                 return
 
         now_ms = int(time.time() * 1000)
+        if not existing and self.mover_engine is not None:
+            from backend.mover_radar import detect_macro_whipsaw_shock
+
+            btc_st_shk = self.radar.market_state.get("BTCUSDT", {})
+            btc_mc_shk = (self.mover_engine.micro_cache.get("BTCUSDT") or (0.0, {}))[1]
+            shk_15 = detect_macro_whipsaw_shock(btc_st_shk, btc_mc_shk)
+            if shk_15["active"] and (grade != "A+" or "SWEEP" not in archetype.upper()):
+                return
         trapped_15 = str(dv_15.get("trapped_oi_regime", "NONE"))
         if not existing and self._is_cluster_or_chop_throttled(
             symbol, timeframe, side, grade, win_prob, archetype, trapped_15, now_ms
@@ -1647,7 +1691,7 @@ class MarketSignalPredictor:
 
         record = {
             "id": sig_id,
-            "engine_version": "4.6",
+            "engine_version": "4.9",
             "symbol": symbol,
             "timeframe": timeframe,
             "tab_target": tab_target,
@@ -1942,6 +1986,29 @@ class MarketSignalPredictor:
             elif rs_5m == "ALPHA_LEADER":
                 liq_logit -= 0.22
 
+        # v4.7 Live 5m Micro-Oracle Boost & Trap Veto (CVD Absorption + Wyckoff Spring/UTAD + Tight Coil Press)
+        mc_5m_live = ((self.mover_engine.micro_cache.get(symbol) or (0.0, {}))[1]) if self.mover_engine is not None else {}
+        trapped_5m_pre = str(dv_5m_pre.get("trapped_oi_regime", "NONE"))
+        if side == "LONG":
+            if mc_5m_live.get("upthrust_trap_short") or (mc_5m_live.get("upper_wick_rejection") and mc_5m_live.get("bear_cvd_exhaustion")):
+                return
+            if mc_5m_live.get("bull_cvd_absorption") or mc_5m_live.get("spring_reclaim_long") or mc_5m_live.get("coil_pressing_high"):
+                liq_logit += 0.07
+            if trapped_5m_pre == "TRAPPED_SHORTS_UNDERWATER":
+                liq_logit += 0.06
+        else:
+            if mc_5m_live.get("spring_reclaim_long") or (mc_5m_live.get("lower_wick_spring") and mc_5m_live.get("bull_cvd_absorption")):
+                return
+            if mc_5m_live.get("bear_cvd_exhaustion") or mc_5m_live.get("upthrust_trap_short") or mc_5m_live.get("coil_pressing_low"):
+                liq_logit += 0.07
+            if trapped_5m_pre == "TRAPPED_LONGS_UNDERWATER":
+                liq_logit += 0.06
+        mex_5m = dv_5m_pre.get("multi_exchange") if isinstance(dv_5m_pre.get("multi_exchange"), dict) else {}
+        if side == "LONG":
+            liq_logit += float(mex_5m.get("logit_long", 0.0) or 0.0)
+        else:
+            liq_logit += float(mex_5m.get("logit_short", 0.0) or 0.0)
+
         archetype_5m = classify_setup_archetype(side, st5_struct, s5, funding_pct, in_htf_zone, squeeze_phase=sq_phase_5m)
         if archetype_5m == "TREND FVG RETEST" and wf_samples >= 8 and wf_post < 0.52 and wf_pf_5m < 1.15:
             return
@@ -2005,6 +2072,11 @@ class MarketSignalPredictor:
             "trapped_oi_price": dv_5m.get("trapped_oi_price"),
             "trapped_oi_label": dv_5m.get("trapped_oi_label", ""),
             "oi_washout_regime": dv_5m.get("oi_washout_regime", "NEUTRAL"),
+            "venue_count": int(((dv_5m.get("multi_exchange") or {}).get("venue_count", 1)) or 1),
+            "global_oi_usdt": float(((dv_5m.get("multi_exchange") or {}).get("global_oi_usdt", 0.0)) or 0.0),
+            "hyperliquid_oi_usdt": float(((dv_5m.get("multi_exchange") or {}).get("hyperliquid_oi_usdt", 0.0)) or 0.0),
+            "cross_ex_regime": str(((dv_5m.get("multi_exchange") or {}).get("regime", "NEUTRAL"))),
+            "cross_ex_badge": str(((dv_5m.get("multi_exchange") or {}).get("badge", ""))),
         }
 
         sel_5m_conf = long_sc if side == "LONG" else short_sc
@@ -2046,6 +2118,14 @@ class MarketSignalPredictor:
                 return
         if not existing and self._has_opposite_open_signal(symbol, side):
             return
+        if not existing and self.mover_engine is not None:
+            from backend.mover_radar import detect_macro_whipsaw_shock
+
+            btc_st_5s = self.radar.market_state.get("BTCUSDT", {})
+            btc_mc_5s = (self.mover_engine.micro_cache.get("BTCUSDT") or (0.0, {}))[1]
+            shk_5 = detect_macro_whipsaw_shock(btc_st_5s, btc_mc_5s)
+            if shk_5["active"] and (pred["grade"] != "A+" or "SWEEP" not in archetype_5m.upper()):
+                return
         now_ms = int(time.time() * 1000)
         trapped_5m = str(dv_5m.get("trapped_oi_regime", "NONE"))
         if not existing and self._is_cluster_or_chop_throttled(
@@ -2140,7 +2220,7 @@ class MarketSignalPredictor:
         wr_5m_obj = verdict5.get("whale_reversal") or {}
         record = {
             "id": sig_id,
-            "engine_version": "4.6",
+            "engine_version": "4.9",
             "symbol": symbol,
             "timeframe": "5m",
             "tab_target": "scalp",

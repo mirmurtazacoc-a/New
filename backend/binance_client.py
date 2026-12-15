@@ -6,8 +6,9 @@ import json
 import logging
 import math
 import time
+from collections import deque
 from decimal import Decimal
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Tuple
 
 import aiohttp
 
@@ -1010,9 +1011,58 @@ class ActiveExecutionStream:
         self.client = client
         self.on_event = on_event
         self.symbol: str = "BTCUSDT"
+        self.whale_prints_60s: Deque[Dict[str, Any]] = deque(maxlen=120)
         self._task: Optional[asyncio.Task] = None
         self._stop_evt = asyncio.Event()
         self._switch_evt = asyncio.Event()
+
+    def record_agg_trade(self, symbol: str, price: float, qty: float, is_buyer_maker: bool, ts_ms: int = 0) -> Optional[Dict[str, Any]]:
+        """Track institutional single-fill whale sweeps (>= $35K on alts, >= $100K on BTC/ETH) over rolling 60s."""
+        now_ms = ts_ms if ts_ms > 0 else int(time.time() * 1000)
+        cutoff = now_ms - 60_000
+        while self.whale_prints_60s and int(self.whale_prints_60s[0]["ts_ms"]) < cutoff:
+            self.whale_prints_60s.popleft()
+        usd = float(price) * float(qty)
+        sym_u = symbol.upper()
+        min_whale_usd = 100_000.0 if sym_u in ("BTCUSDT", "ETHUSDT") else 35_000.0
+        if usd < min_whale_usd:
+            return None
+        rec = {
+            "symbol": sym_u,
+            "side": "SELL" if is_buyer_maker else "BUY",
+            "price": float(price),
+            "qty": float(qty),
+            "usd": round(usd, 2),
+            "ts_ms": now_ms,
+        }
+        self.whale_prints_60s.append(rec)
+        return rec
+
+    def get_whale_tape_summary(self, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        ts = now_ms if now_ms is not None else int(time.time() * 1000)
+        cutoff = ts - 60_000
+        active = [p for p in self.whale_prints_60s if int(p["ts_ms"]) >= cutoff and p["symbol"] == self.symbol]
+        buy_usd = sum(float(p["usd"]) for p in active if p["side"] == "BUY")
+        sell_usd = sum(float(p["usd"]) for p in active if p["side"] == "SELL")
+        buy_cnt = sum(1 for p in active if p["side"] == "BUY")
+        sell_cnt = sum(1 for p in active if p["side"] == "SELL")
+        net_usd = buy_usd - sell_usd
+        largest = max((float(p["usd"]) for p in active), default=0.0)
+        if (buy_cnt >= 2 or buy_usd >= 90_000.0) and net_usd >= 50_000.0 and buy_usd >= sell_usd * 1.6:
+            bias = "WHALE_SWEEPING_ASKS"
+        elif (sell_cnt >= 2 or sell_usd >= 90_000.0) and net_usd <= -50_000.0 and sell_usd >= buy_usd * 1.6:
+            bias = "WHALE_DUMPING_BIDS"
+        else:
+            bias = "BALANCED"
+        return {
+            "whale_buy_prints_60s": buy_cnt,
+            "whale_sell_prints_60s": sell_cnt,
+            "whale_buy_usd_60s": round(buy_usd, 0),
+            "whale_sell_usd_60s": round(sell_usd, 0),
+            "whale_net_flow_60s_usd": round(net_usd, 0),
+            "largest_whale_print_usd": round(largest, 0),
+            "whale_tape_bias": bias,
+        }
 
     async def start(self, initial_symbol: str = "BTCUSDT") -> None:
         self.symbol = initial_symbol.upper()
@@ -1025,6 +1075,7 @@ class ActiveExecutionStream:
         if sym == self.symbol:
             return
         self.symbol = sym
+        self.whale_prints_60s.clear()
         self._switch_evt.set()
 
     async def stop(self) -> None:
@@ -1043,7 +1094,7 @@ class ActiveExecutionStream:
             sym_lower = self.symbol.lower()
             target_sym = self.symbol
             self._switch_evt.clear()
-            streams = f"{sym_lower}@kline_15m/{sym_lower}@kline_1h/{sym_lower}@markPrice@1s"
+            streams = f"{sym_lower}@kline_15m/{sym_lower}@kline_1h/{sym_lower}@markPrice@1s/{sym_lower}@aggTrade"
             try:
                 session = await self.client.ensure_session()
                 ws, connected_url = await connect_binance_stream(session, streams)
@@ -1114,3 +1165,11 @@ class ActiveExecutionStream:
                     "funding_interval_hours": self.client.get_symbol_funding_interval(symbol),
                 },
             )
+        elif etype == "aggTrade":
+            px = float(data.get("p", 0.0) or 0.0)
+            qty = float(data.get("q", 0.0) or 0.0)
+            is_bm = bool(data.get("m", False))
+            ts_t = int(data.get("T", 0) or 0)
+            w_rec = self.record_agg_trade(symbol, px, qty, is_bm, ts_ms=ts_t)
+            if w_rec is not None:
+                await self.on_event("whale_print", {**w_rec, **self.get_whale_tape_summary(now_ms=w_rec["ts_ms"])})

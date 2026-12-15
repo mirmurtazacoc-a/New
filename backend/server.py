@@ -22,6 +22,7 @@ from backend.analyzer import (
 from backend.binance_client import ActiveExecutionStream, BinanceFuturesClient
 from backend.market_radar import MarketRadar, evaluate_squeeze_lifecycle
 from backend.mover_radar import MarketDirectionalMoverEngine
+from backend.multi_exchange import MultiExchangeAggregator
 from backend.scalp_engine import (
     OnDemandScalpStreamManager,
     analyze_scalp_timeframe,
@@ -50,11 +51,16 @@ class PerpPulseHub:
         self.binance = BinanceFuturesClient()
         self.learner = get_online_learner()
         self.radar = MarketRadar(self.binance, on_alert=self._broadcast_radar_alert)
-        self.movers = MarketDirectionalMoverEngine(self.binance, self.radar, on_update=self._on_movers_event)
+        self.multi_ex = MultiExchangeAggregator(self.radar)
+        self.movers = MarketDirectionalMoverEngine(
+            self.binance, self.radar, on_update=self._on_movers_event, persist_outcomes=True
+        )
+        self.movers.multi_ex = self.multi_ex
         self.exec_stream = ActiveExecutionStream(self.binance, on_event=self._on_exec_stream_event)
         self.scalp_stream = OnDemandScalpStreamManager(self.binance, on_scalp_event=self._on_scalp_stream_event)
         self.predictor = MarketSignalPredictor(self.binance, self.radar, on_signal_event=self._broadcast)
         self.predictor.mover_engine = self.movers
+        self.predictor.multi_ex = self.multi_ex
         self.autobot = MicroAutoScalpBot(
             self.binance, self.radar, self.predictor, on_bot_update=self._broadcast
         )
@@ -77,6 +83,7 @@ class PerpPulseHub:
         await self.binance.get_exchange_info()
         await self.binance.get_funding_info()
         await self.radar.start()
+        await self.multi_ex.start()
         await self.movers.start()
         await self.exec_stream.start(self.active_symbol)
         await self.predictor.start()
@@ -94,6 +101,7 @@ class PerpPulseHub:
         await self.autobot.shutdown()
         await self.predictor.stop()
         await self.movers.stop()
+        await self.multi_ex.stop()
         await self.scalp_stream.deactivate()
         await self.exec_stream.stop()
         await self.radar.stop()
@@ -133,6 +141,18 @@ class PerpPulseHub:
         )
 
         radar_st = dict(self.radar.market_state.get(sym, {}))
+        mex_snap = self.multi_ex.get_symbol_consensus(
+            sym,
+            {
+                **radar_st,
+                "open_interest_usdt": float(deriv.get("open_interest_usdt", radar_st.get("open_interest_usdt", 0.0)) or 0.0),
+                "oi_delta_15m_pct": float(deriv.get("oi_delta_15m_pct", 0.0) or 0.0),
+                "oi_delta_1h_pct": float(deriv.get("oi_delta_1h_pct", 0.0) or 0.0),
+                "funding_rate_pct": float(prem.get("funding_rate_pct", 0.0) or 0.0),
+                "funding_interval_hours": int(prem.get("funding_interval_hours", 8) or 8),
+            },
+        )
+        deriv = {**deriv, "multi_exchange": mex_snap}
 
         def _compute_symbol_pkg() -> Dict[str, Any]:
             tf_15m_loc = analyze_timeframe(k15, "15m")
@@ -290,8 +310,9 @@ class PerpPulseHub:
             "funding_apr_pct": funding_apr_pct,
             "short_liq_15m_usd": float(radar_st.get("short_liq_15m_usd", 0.0) or 0.0),
             "long_liq_15m_usd": float(radar_st.get("long_liq_15m_usd", 0.0) or 0.0),
-            # 4. 90-Day (3-Month) Cycle & Bottom Reversal Intelligence
+            # 4. 90-Day (3-Month) Cycle & Bottom Reversal Intelligence + 4-Exchange Global Consensus
             "cycle_90d": macro.get("cycle_90d") or {},
+            "multi_exchange": mex_snap,
         }
 
         snapshot = {
@@ -382,8 +403,15 @@ class PerpPulseHub:
         ob_metrics["significant_bid_walls"] = ob_raw.get("significant_bid_walls", [])
         ob_metrics["significant_ask_walls"] = ob_raw.get("significant_ask_walls", [])
 
+        if use_stream_ob:
+            live_sc_mc = self.scalp_stream.get_live_microstructure()
+            ob_metrics["wall_event"] = live_sc_mc.get("wall_event", "NONE")
+            ob_metrics["whale_tape_bias"] = live_sc_mc.get("whale_tape_bias", "BALANCED")
+            ob_metrics["whale_net_flow_60s_usd"] = live_sc_mc.get("whale_net_flow_60s_usd", 0.0)
+
         current_price = float(k3m[-1]["close"] if k3m else (ob_metrics["best_bid"] or 0.0))
         radar_st = dict(self.radar.market_state.get(sym, {}))
+        mex_scalp = self.multi_ex.get_symbol_consensus(sym, radar_st)
 
         def _compute_scalp_pkg() -> Tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]], Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
             tf_3m_loc = analyze_scalp_timeframe(k3m, "3m")
@@ -1052,7 +1080,15 @@ def create_app() -> web.Application:
             await hub.sync_scalp_stream_state()
         return ws
 
+    async def handle_multi_exchange(request: web.Request) -> web.Response:
+        sym = str(request.query.get("symbol", "")).strip().upper()
+        health = hub.multi_ex.get_health_summary()
+        if sym:
+            return web.json_response({**health, "symbol": sym, "consensus": hub.multi_ex.get_symbol_consensus(sym)})
+        return web.json_response(health)
+
     app.router.add_get("/", handle_index)
+    app.router.add_get("/api/multi-exchange", handle_multi_exchange)
     app.router.add_get("/manifest.webmanifest", handle_manifest)
     app.router.add_get("/sw.js", handle_sw)
     app.router.add_get("/squeezes", handle_squeezes_page)

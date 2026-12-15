@@ -442,9 +442,17 @@
         sq && sq.phase && sq.phase !== 'NEUTRAL'
           ? `<div style="margin-bottom:2px"><span class="sqz-pill ${sq.action_side === 'LONG' ? 'go-long' : 'go-short'}">${sq.badge} (${sq.score})</span> <span class="muted">${sq.reason || ''}</span></div>`
           : '';
+      const effOiVal =
+        Number(cap.global_oi_usdt || 0) > Number(cap.open_interest_usdt || 0) && Number(cap.venue_count || 1) >= 2
+          ? Number(cap.global_oi_usdt)
+          : Number(cap.open_interest_usdt || 0);
+      const oiVenueLbl =
+        Number(cap.global_oi_usdt || 0) > Number(cap.open_interest_usdt || 0) && Number(cap.venue_count || 1) >= 2
+          ? `${cap.venue_count}-EX OI`
+          : 'OI';
       const capOiTxt =
-        cap.open_interest_usdt > 0
-          ? `OI $${cap.open_interest_usdt >= 1e9 ? (cap.open_interest_usdt / 1e9).toFixed(2) + 'B' : (cap.open_interest_usdt / 1e6).toFixed(1) + 'M'} (${cap.oi_delta_24h_pct >= 0 ? '+' : ''}${Number(cap.oi_delta_24h_pct || 0).toFixed(1)}% 24h)`
+        effOiVal > 0
+          ? `${oiVenueLbl} $${effOiVal >= 1e9 ? (effOiVal / 1e9).toFixed(2) + 'B' : (effOiVal / 1e6).toFixed(1) + 'M'} (${cap.oi_delta_24h_pct >= 0 ? '+' : ''}${Number(cap.oi_delta_24h_pct || 0).toFixed(1)}% 24h)`
           : '';
       const capCycTxt =
         cap.cycle_pos_90d_pct !== undefined && cap.cycle_pos_90d_pct !== null
@@ -456,6 +464,7 @@
           : '';
 
       const instParts = [];
+      if (cap.cross_ex_badge) instParts.push(cap.cross_ex_badge);
       if (cap.trapped_oi_label) instParts.push(cap.trapped_oi_label);
       if (cap.oi_washout_regime === 'OI_FLUSH_WASHOUT') instParts.push('🐋 OI Washout Confirmed');
       if (cap.oi_quadrant_badge && cap.oi_quadrant !== 'BALANCED_FLOW') instParts.push(cap.oi_quadrant_badge);

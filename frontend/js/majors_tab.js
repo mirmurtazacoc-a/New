@@ -171,6 +171,25 @@
       const oi1h = Number(r.oi_delta_1h_pct || r.oi_delta_15m_pct || 0);
       const oiTag = Math.abs(oi1h) >= 0.1 ? ` • OI ${oi1h >= 0 ? '+' : ''}${oi1h.toFixed(1)}%` : '';
       const prePill = r.is_pre_pump ? '<span class="tf-badge" style="color:#00f5d4;border-color:rgba(0,245,212,0.5)">🐋 PRE-PUMP</span>' : '';
+      const rs15 = Number(r.rs_15m_vs_btc || 0);
+      const rsPill =
+        Math.abs(rs15) >= 0.35
+          ? `<span class="tf-badge" style="color:${rs15 > 0 ? '#0ecb81' : '#f6465d'}">RS ${rs15 > 0 ? '+' : ''}${rs15.toFixed(1)}% vs BTC</span>`
+          : '';
+      const htfPill = r.htf_sky_badge
+        ? `<span class="tf-badge" style="color:${r.htf_wall_blocked ? '#f0b90b' : '#0ecb81'}">${r.htf_sky_badge}</span>`
+        : '';
+      const basisPill = r.basis_badge ? `<span class="tf-badge">${r.basis_badge}</span>` : '';
+      const blockPill = r.whale_block_badge
+        ? `<span class="tf-badge" style="color:#00f5d4">${r.whale_block_badge}</span>`
+        : '';
+      const crossExPill = r.cross_ex_badge
+        ? `<span class="tf-badge" style="color:#38bdf8;border-color:rgba(56,189,248,0.45)">${r.cross_ex_badge}</span>`
+        : '';
+      const gOiTxt =
+        Number(r.global_oi_usdt || 0) > 0 && Number(r.venue_count || 1) >= 2
+          ? ` • ${r.venue_count}-EX OI ${fmtUsdShort(r.global_oi_usdt)}`
+          : '';
 
       return `<article class="sqz-board-card ${isLong ? 'long-card' : 'short-card'}">
         <div class="sqz-card-hdr">
@@ -178,6 +197,11 @@
             <strong class="mono" style="font-size:13.5px">${r.symbol}</strong>
             <span class="sqz-pill ${isLong ? 'go-long' : 'go-short'}">${r.badge}</span>
             ${prePill}
+            ${crossExPill}
+            ${rsPill}
+            ${htfPill}
+            ${basisPill}
+            ${blockPill}
           </div>
           <span class="sqz-score-badge accent-txt" style="font-weight:700">${r.score}/100</span>
         </div>
@@ -185,7 +209,7 @@
         <div class="sqz-metrics-grid mono">
           <div class="sqz-m-cell"><span class="k">Price</span><span class="v">${fmtP(r.last_price)}</span></div>
           <div class="sqz-m-cell"><span class="k">5m / 15m</span><span class="v ${c15 >= 0 ? 'bull-txt' : 'bear-txt'}">${c5 >= 0 ? '+' : ''}${c5.toFixed(2)}% / ${c15 >= 0 ? '+' : ''}${c15.toFixed(2)}%</span></div>
-          <div class="sqz-m-cell"><span class="k">24h / Vol / OI</span><span class="v ${c24 >= 0 ? 'bull-txt' : 'bear-txt'}">${c24 >= 0 ? '+' : ''}${c24.toFixed(1)}% • ${fmtUsdShort(r.quote_volume_24h)}${oiTag}</span></div>
+          <div class="sqz-m-cell"><span class="k">24h / Vol / OI</span><span class="v ${c24 >= 0 ? 'bull-txt' : 'bear-txt'}">${c24 >= 0 ? '+' : ''}${c24.toFixed(1)}% • ${fmtUsdShort(r.quote_volume_24h)}${gOiTxt}${oiTag}</span></div>
           <div class="sqz-m-cell"><span class="k">Buy% / Fund</span><span class="v">${tb.toFixed(0)}% • <span class="${f < 0 ? 'bull-txt' : f > 0.02 ? 'bear-txt' : ''}">${f >= 0 ? '+' : ''}${f.toFixed(3)}%</span></span></div>
         </div>
 

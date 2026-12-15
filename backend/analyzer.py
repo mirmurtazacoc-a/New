@@ -3607,9 +3607,15 @@ def generate_master_verdict(
     oi_d24 = float(deriv.get("oi_delta_24h_pct", 0.0) or 0.0)
     sm_bias = str(deriv.get("smart_money_bias", "NEUTRAL"))
 
+    has_90d_flow_confirm = (
+        str(deriv.get("oi_washout_regime", "NEUTRAL")) == "OI_FLUSH_WASHOUT"
+        or str(deriv.get("spot_perp_regime", "NEUTRAL")) in ("SPOT_ACCUMULATION_BULL", "SPOT_LED_BREAKOUT")
+        or str(deriv.get("trapped_oi_regime", "NONE")) == "TRAPPED_SHORTS_UNDERWATER"
+        or str(macro.get("rs_regime", "IN_LINE")) == "ALPHA_LEADER"
+    )
     if cyc_phase == "REVERSING_UP_FROM_LOW":
-        long_pts += 13
-        short_pts -= 9
+        long_pts += 11 if has_90d_flow_confirm else 7
+        short_pts -= 8 if has_90d_flow_confirm else 5
         reasons.insert(0, f"{cyc90.get('cycle_badge')}: {cyc90.get('reversal_summary')}")
     elif cyc_phase == "MULTI_MONTH_BASE_BREAKOUT":
         long_pts += 10
@@ -3753,6 +3759,13 @@ def generate_master_verdict(
     if oi_washout_reg == "OI_FLUSH_WASHOUT" and chg_1h_rolling <= -1.0:
         overlay_long += 4
         reasons.append("🐋 Post-Flush OI Washout — Forced Sellers Cleared")
+
+    # v4.9 4-Exchange Global OI & Hyperliquid Whale vs Binance Retail Divergence
+    mex_15 = deriv.get("multi_exchange") if isinstance(deriv.get("multi_exchange"), dict) else {}
+    overlay_long += int(mex_15.get("long_pts", 0) or 0)
+    overlay_short += int(mex_15.get("short_pts", 0) or 0)
+    if mex_15.get("badge") and mex_15.get("summary"):
+        reasons.insert(0, f"{mex_15['badge']}: {mex_15['summary']}")
 
     long_pts += max(-14, min(14, overlay_long))
     short_pts += max(-14, min(14, overlay_short))
@@ -4356,15 +4369,32 @@ def generate_master_verdict(
         else (-0.18 if sq_phase in ("EXHAUSTED_DOWN_LONG_NEXT", "FIRING_SHORT_SQUEEZE") else 0.0)
     )
     cyc_a_adj = (
-        0.14 if cyc_phase == "REVERSING_UP_FROM_LOW"
+        (0.11 if has_90d_flow_confirm else 0.06) if cyc_phase == "REVERSING_UP_FROM_LOW"
         else (0.10 if cyc_phase == "MULTI_MONTH_BASE_BREAKOUT" else (-0.16 if cyc_phase == "CYCLE_TOP_EXHAUSTION" else 0.0))
     )
     cyc_b_adj = (
         0.12 if cyc_phase == "CYCLE_TOP_EXHAUSTION"
-        else (-0.15 if cyc_phase == "REVERSING_UP_FROM_LOW" else 0.0)
+        else (-0.12 if cyc_phase == "REVERSING_UP_FROM_LOW" else 0.0)
     )
-    a_liq_logit = (0.14 if liq_15m["liquidity_draw"] == "SHORT_LIQ_MAGNET_UP" else (-0.10 if liq_15m["liquidity_draw"] == "LONG_LIQ_MAGNET_DOWN" else 0.0)) + (0.06 if a_sl_protected else 0.0) + sq_a_adj + cyc_a_adj
-    b_liq_logit = (0.14 if liq_15m["liquidity_draw"] == "LONG_LIQ_MAGNET_DOWN" else (-0.10 if liq_15m["liquidity_draw"] == "SHORT_LIQ_MAGNET_UP" else 0.0)) + (0.06 if b_sl_protected else 0.0) + sq_b_adj + cyc_b_adj
+    # v4.7 Predictive Leading-Flow Logits: Trapped-OI Pain Fuel, Spot-vs-Perp Whale Accumulation, Smart-Money Positioning, Coil Squeeze & RS vs BTC
+    flow_a_adj = (
+        (0.08 if trapped_oi_reg == "TRAPPED_SHORTS_UNDERWATER" else (-0.10 if trapped_oi_reg == "TRAPPED_LONGS_UNDERWATER" else 0.0))
+        + (0.07 if sp_regime in ("SPOT_ACCUMULATION_BULL", "SPOT_LED_BREAKOUT") else (-0.11 if sp_regime == "PERP_FOMO_BULL_TRAP" else 0.0))
+        + (0.05 if sm_bias == "WHALES_LONG_VS_CROWD" else 0.0)
+        + (0.06 if rs_reg == "ALPHA_LEADER" else (-0.14 if rs_reg == "WEAK_LAGGARD" else 0.0))
+        + (0.06 if (s15.get("coil_squeeze") and s1h.get("trend") != "DOWNTREND") else 0.0)
+        + float(mex_15.get("logit_long", 0.0) or 0.0)
+    )
+    flow_b_adj = (
+        (0.08 if trapped_oi_reg == "TRAPPED_LONGS_UNDERWATER" else (-0.10 if trapped_oi_reg == "TRAPPED_SHORTS_UNDERWATER" else 0.0))
+        + (0.07 if sp_regime in ("PERP_FOMO_BULL_TRAP", "SPOT_LED_DUMP") else (-0.11 if sp_regime == "SPOT_ACCUMULATION_BULL" else 0.0))
+        + (0.05 if sm_bias == "WHALES_SHORT_VS_CROWD" else 0.0)
+        + (0.06 if rs_reg == "WEAK_LAGGARD" else (-0.14 if rs_reg == "ALPHA_LEADER" else 0.0))
+        + (0.06 if (s15.get("coil_squeeze") and s1h.get("trend") != "UPTREND") else 0.0)
+        + float(mex_15.get("logit_short", 0.0) or 0.0)
+    )
+    a_liq_logit = (0.14 if liq_15m["liquidity_draw"] == "SHORT_LIQ_MAGNET_UP" else (-0.10 if liq_15m["liquidity_draw"] == "LONG_LIQ_MAGNET_DOWN" else 0.0)) + (0.06 if a_sl_protected else 0.0) + sq_a_adj + cyc_a_adj + flow_a_adj
+    b_liq_logit = (0.14 if liq_15m["liquidity_draw"] == "LONG_LIQ_MAGNET_DOWN" else (-0.10 if liq_15m["liquidity_draw"] == "SHORT_LIQ_MAGNET_UP" else 0.0)) + (0.06 if b_sl_protected else 0.0) + sq_b_adj + cyc_b_adj + flow_b_adj
 
     play_a["prediction"] = calibrate_setup_prediction(
         confluence_score=long_pts,
@@ -4474,9 +4504,9 @@ def generate_master_verdict(
         edge_ok = (
             win_p >= 62.0
             and (not ml_promoted or ml_raw >= 48.0)
-            and not (wf_n_v >= 5 and wf_pf_v < 1.08)
-            and not (wf_n_v >= 3 and wf_pf_v < 0.95)
-            and not (wf90_pf_v < 0.88 and wf_pf_v < 1.10)
+            and not (wf_n_v >= 6 and wf_pf_v < 1.00)
+            and not (wf_n_v >= 3 and wf_pf_v < 0.92)
+            and not (wf90_pf_v < 0.88 and wf_pf_v < 1.05)
         )
         edge_detail = f"Win Prob {win_p:.1f}% • 15m PF {wf_pf_v:.2f} • 90D PF {wf90_pf_v:.2f}"
 

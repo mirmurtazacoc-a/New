@@ -16,12 +16,15 @@ import json
 import logging
 import math
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Tuple
 
 import aiohttp
 import numpy as np
 
-from backend.analyzer import compute_atr, compute_rsi
+from backend import config
+from backend.analyzer import analyze_silent_macro, compute_atr, compute_rsi
 from backend.binance_client import (
     BinanceFuturesClient,
     connect_binance_stream,
@@ -32,6 +35,172 @@ from backend.online_learner import get_online_learner
 from backend.scalp_engine import compute_ema
 
 logger = logging.getLogger("perppulse.movers")
+
+
+MOVER_OUTCOMES_FILE: Path = config.DATA_DIR / "mover_outcomes.json"
+
+
+def detect_macro_whipsaw_shock(
+    btc_st: Dict[str, Any],
+    btc_mc: Optional[Dict[str, Any]] = None,
+    now_s: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Detect High-Impact Macro / Headline Whipsaw Shocks (CPI / FOMC / NFP / Fed two-sided liquidation spikes):
+      1) Live 5m BTC two-sided whipsaw candle (range >= 1.05% with BOTH upper & lower wicks >= 28% of bar).
+      2) Scheduled US Macro Release Windows (08:30 ET CPI/NFP = 12:25-12:45 or 13:25-13:45 UTC; Wed 14:00 ET FOMC = 17:55-18:35 or 18:55-19:35 UTC)
+         when paired with elevated >= 1.45x BTC 5m volume/volatility surge.
+    """
+    ts = now_s if now_s is not None else time.time()
+    mc = btc_mc or {}
+    two_sided_bar = bool(mc.get("two_sided_whipsaw_bar", False))
+    bar_rng_pct = float(mc.get("last_bar_range_pct", 0.0) or 0.0)
+    rvol = max(float(mc.get("rvol_5m", 1.0) or 1.0), float(btc_st.get("vol_pace_5m_mult", 1.0) or 1.0))
+
+    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    hm = dt.hour * 60 + dt.minute
+    is_us_830_window = dt.weekday() < 5 and ((12 * 60 + 25) <= hm <= (12 * 60 + 45) or (13 * 60 + 25) <= hm <= (13 * 60 + 45))
+    is_fomc_window = dt.weekday() == 2 and ((17 * 60 + 55) <= hm <= (18 * 60 + 35) or (18 * 60 + 55) <= hm <= (19 * 60 + 35))
+    scheduled_spike = (is_us_830_window or is_fomc_window) and (rvol >= 1.55 or bar_rng_pct >= 0.75)
+
+    if two_sided_bar and bar_rng_pct >= 1.05:
+        return {
+            "active": True,
+            "kind": "LIVE_MACRO_WHIPSAW",
+            "badge": f"⚡ MACRO WHIPSAW SHIELD ACTIVE (BTC {bar_rng_pct:.2f}% 2-Sided Spike)",
+        }
+    if scheduled_spike:
+        lbl = "FOMC Window" if is_fomc_window else "US Macro Data Window (CPI/NFP)"
+        return {
+            "active": True,
+            "kind": "SCHEDULED_MACRO_WINDOW",
+            "badge": f"📅 {lbl} Volatility Shield ({rvol:.1f}x BTC Vol)",
+        }
+    return {"active": False, "kind": "NONE", "badge": ""}
+
+
+def _apply_institutional_post_overlays(
+    winner: Dict[str, Any],
+    st: Dict[str, Any],
+    mc: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Apply v4.8 Prop-Desk Post-Overlays cleanly to the winning LONG/SHORT mover candidate:
+      1) 4H / 1D Macro Ceiling & Floor Overhead Room (`htf_ceiling_dist_pct` / `htf_floor_dist_pct`)
+      2) Live Perp-vs-Spot Basis Divergence (`basis_pct` from mark_price vs index_price — 0 API cost!)
+      3) Whale Block Execution Concentration (`whale_ticket_mult` >= 2.1x normal trade size)
+      4) Global BTC Cascade / Rip Kill-Switch & Macro Whipsaw Shield
+    """
+    if winner["direction"] == "NEUTRAL":
+        return winner
+    is_long = winner["direction"] == "LONG"
+    sc = int(winner["score"])
+    notes_extra: List[str] = []
+
+    # 1) 4H / 1D Overhead Ceiling & Support Floor Room Check
+    ceil_dist = st.get("htf_ceiling_dist_pct")
+    flr_dist = st.get("htf_floor_dist_pct")
+    ceil_tf = str(st.get("htf_ceiling_tf", "4H") or "4H")
+    flr_tf = str(st.get("htf_floor_tf", "4H") or "4H")
+    htf_sky_badge = ""
+    htf_wall_blocked = False
+    if is_long and ceil_dist is not None:
+        cd = float(ceil_dist)
+        if 0.0 <= cd < 0.75:
+            sc -= 10
+            htf_wall_blocked = True
+            htf_sky_badge = f"⚠️ {cd:.2f}% Under {ceil_tf} Wall"
+        elif cd >= 3.0:
+            sc += 3
+            htf_sky_badge = f"🟢 +{cd:.1f}% {ceil_tf} Sky"
+    elif (not is_long) and flr_dist is not None:
+        fd = float(flr_dist)
+        if 0.0 <= fd < 0.75:
+            sc -= 10
+            htf_wall_blocked = True
+            htf_sky_badge = f"⚠️ {fd:.2f}% Above {flr_tf} Floor"
+        elif fd >= 3.0:
+            sc += 3
+            htf_sky_badge = f"🟢 -{fd:.1f}% {flr_tf} Room"
+
+    # 2) Live Perp-vs-Spot Basis Divergence (Spot Whales Leading vs Leveraged Perp Retail FOMO!)
+    mark_px = float(st.get("mark_price", 0.0) or 0.0)
+    idx_px = float(st.get("index_price", 0.0) or 0.0)
+    basis_pct = float(
+        st["basis_pct"]
+        if st.get("basis_pct") is not None
+        else (((mark_px - idx_px) / idx_px * 100.0) if (mark_px > 0 and idx_px > 0) else 0.0)
+    )
+    basis_badge = ""
+    if is_long:
+        if basis_pct <= -0.05:
+            sc += 4
+            basis_badge = f"💎 Spot Leading ({basis_pct:+.2f}% Basis)"
+            notes_extra.append("Spot Whales Leading")
+        elif basis_pct >= 0.24:
+            sc -= 9
+            basis_badge = f"⚠️ Perp FOMO (+{basis_pct:.2f}% Basis)"
+    else:
+        if basis_pct >= 0.18:
+            sc += 4
+            basis_badge = f"🪤 Long Basis Heavy (+{basis_pct:.2f}%)"
+        elif basis_pct <= -0.24:
+            sc -= 8
+            basis_badge = f"⚠️ Perp Short Crowd ({basis_pct:+.2f}%)"
+
+    # 3) Whale Block Trade Size Concentration (from 5m quote_volume / trades)
+    w_mult = float(mc.get("whale_ticket_mult", 1.0) or 1.0)
+    tb_p = float(mc.get("taker_buy_pct", 50.0) or 50.0)
+    whale_block_badge = ""
+    if w_mult >= 2.1:
+        if is_long and tb_p >= 52.5:
+            sc += 4
+            whale_block_badge = f"🐋 {w_mult:.1f}x Whale Blocks"
+        elif (not is_long) and tb_p <= 47.5:
+            sc += 4
+            whale_block_badge = f"🐋 {w_mult:.1f}x Whale Dumps"
+
+    # 4) Global BTC Cascade / Rip Kill-Switch & Macro Whipsaw Shield
+    btc_reg = str(st.get("btc_regime_state", "NORMAL"))
+    rs15 = float(st.get("rs_15m_vs_btc", 0.0) or 0.0)
+    sym_s = str(st.get("symbol", ""))
+    if sym_s != "BTCUSDT":
+        if is_long and btc_reg == "BTC_FLUSH_CASCADE" and rs15 < 0.80:
+            sc -= 14
+        elif (not is_long) and btc_reg == "BTC_SQUEEZE_RIP" and rs15 > -0.80:
+            sc -= 14
+    if bool(st.get("macro_shock_active", False)):
+        sc -= 12
+
+    # 5) 4-Exchange Global OI & Hyperliquid Whale vs Binance Retail Positioning Consensus
+    mex = st.get("multi_exchange") if isinstance(st.get("multi_exchange"), dict) else {}
+    mex_pts = int(mex.get("long_pts", 0) if is_long else mex.get("short_pts", 0))
+    sc += mex_pts
+    mex_badge = str(mex.get("badge", "") or "")
+    mex_sum = str(mex.get("summary", "") or "")
+    if mex_pts >= 4 and mex_sum:
+        notes_extra.insert(0, mex_sum)
+
+    # 6) Learned Setup-Type Self-Calibration Shift
+    sc += int(st.get("setup_calibration_shift", 0) or 0)
+
+    out = dict(winner)
+    out["score"] = max(0, min(99, sc))
+    out["readiness_pct"] = max(0, min(99, sc))
+    out["basis_pct"] = round(basis_pct, 4)
+    out["basis_badge"] = basis_badge
+    out["htf_sky_badge"] = htf_sky_badge
+    out["htf_wall_blocked"] = htf_wall_blocked
+    out["whale_ticket_mult"] = round(w_mult, 2)
+    out["whale_block_badge"] = whale_block_badge
+    out["cross_ex_regime"] = str(mex.get("regime", "NEUTRAL"))
+    out["cross_ex_badge"] = mex_badge
+    out["venue_count"] = int(mex.get("venue_count", 1) or 1)
+    out["global_oi_usdt"] = float(mex.get("global_oi_usdt", 0.0) or 0.0)
+    out["hyperliquid_oi_usdt"] = float(mex.get("hyperliquid_oi_usdt", 0.0) or 0.0)
+    if notes_extra and notes_extra[0] not in out.get("reason", ""):
+        out["reason"] = f"{out['reason']} • {notes_extra[0]}" if out.get("reason") else notes_extra[0]
+    return out
 
 
 def evaluate_directional_mover(
@@ -86,14 +255,24 @@ def evaluate_directional_mover(
     above_vwap = (px >= vwap24) if vwap24 > 0 else (chg24h >= 0)
 
     mc = micro or {}
-    # Fuse ring-buffer velocity with real 5m kline velocity (prevents post-restart cold-start & 1-bar pause blindness!)
+    # Fuse ring-buffer velocity with real 5m kline velocity (v4.7: suppress stale bar-2 impulse if bar-2 wicked out & rejected!)
     k_5m_cur = float(mc.get("k_chg_5m_cur", 0.0) or 0.0)
-    k_5m_impulse = float(mc.get("k_chg_5m_impulse", 0.0) or 0.0)  # Strongest 5m bar in last 2 bars (catches IDOL +2.79%!)
+    k_5m_impulse = float(mc.get("k_chg_5m_impulse", 0.0) or 0.0)
     k_15m = float(mc.get("k_chg_15m", 0.0) or 0.0)
+    prev_bar_rejected_up = bool(mc.get("prev_bar_rejected_up", False))
+    prev_bar_rejected_dn = bool(mc.get("prev_bar_rejected_dn", False))
 
     chg1m = ring_1m
-    chg5m_up = max(ring_5m, k_5m_cur, k_5m_impulse if k_5m_cur >= -0.35 else ring_5m)
-    chg5m_dn = min(ring_5m, k_5m_cur, k_5m_impulse if k_5m_cur <= 0.35 else ring_5m)
+    chg5m_up = max(
+        ring_5m,
+        k_5m_cur,
+        k_5m_impulse if (k_5m_cur >= -0.22 and not prev_bar_rejected_up) else ring_5m,
+    )
+    chg5m_dn = min(
+        ring_5m,
+        k_5m_cur,
+        k_5m_impulse if (k_5m_cur <= 0.22 and not prev_bar_rejected_dn) else ring_5m,
+    )
     chg15m = k_15m if abs(k_15m) > abs(ring_15m) else ring_15m
 
     rvol5 = float(mc.get("rvol_5m", max(vol_pace, float(st.get("rvol_15m", 1.0) or 1.0))) or 1.0)
@@ -105,6 +284,7 @@ def evaluate_directional_mover(
     sustained_sell_pct = 100.0 - sustained_buy_pct
 
     comp_ratio = float(mc.get("compression_ratio", 1.0) or 1.0)
+    vol_squeeze_tight = bool(mc.get("vol_squeeze_tight", comp_ratio <= 0.72))
     brk_up_5m = bool(mc.get("breakout_up_12", False))
     brk_dn_5m = bool(mc.get("breakout_down_12", False))
     ema_bull = bool(mc.get("ema_bull_stack", above_vwap and chg15m >= 0))
@@ -113,8 +293,33 @@ def evaluate_directional_mover(
     lower_highs_3 = bool(mc.get("lower_highs_3", False))
     trades_recent_3 = int(mc.get("trades_recent_3", 60) or 60)
     rsi5 = float(mc.get("rsi_5m", st.get("rsi_15m", 50.0)) or 50.0)
-
     eff_vol_mult = max(vol_pace, rvol5)
+
+    # v4.7 Predictive Candle Physics, CVD Absorption/Exhaustion, Wyckoff Spring/UTAD & BTC Relative Strength
+    clv_last = float(mc.get("clv_last", 0.55) or 0.55)
+    upper_wick_rej = bool(mc.get("upper_wick_rejection", False))
+    lower_wick_spr = bool(mc.get("lower_wick_spring", False))
+    bull_cvd_abs = bool(mc.get("bull_cvd_absorption", False))
+    bear_cvd_exh = bool(mc.get("bear_cvd_exhaustion", False))
+    spring_long = bool(mc.get("spring_reclaim_long", False))
+    utad_short = bool(mc.get("upthrust_trap_short", False))
+    coil_top_prox = bool(mc.get("coil_pressing_high", False))
+    coil_bot_prox = bool(mc.get("coil_pressing_low", False))
+    ema21_stretch_atr = float(mc.get("ema21_stretch_atr", 0.0) or 0.0)
+
+    rs_5m = float(st.get("rs_5m_vs_btc", 0.0) or 0.0)
+    rs_15m = float(st.get("rs_15m_vs_btc", 0.0) or 0.0)
+    btc_5m = float(st.get("btc_change_5m_pct", 0.0) or 0.0)
+    btc_15m = float(st.get("btc_change_15m_pct", 0.0) or 0.0)
+    trapped_oi_reg = str(st.get("trapped_oi_regime", "NONE"))
+    sp_regime = str(st.get("spot_perp_regime", "NEUTRAL"))
+    sm_bias = str(st.get("smart_money_bias", "BALANCED"))
+
+    rs_alpha_long = (rs_15m >= 0.55 and btc_15m <= 0.25) or (rs_5m >= 0.40 and btc_5m <= 0.10)
+    rs_weak_short = (rs_15m <= -0.55 and btc_15m >= -0.25) or (rs_5m <= -0.40 and btc_5m >= -0.10)
+    passive_beta_long = btc_5m >= 0.45 and abs(rs_5m) <= 0.12 and eff_vol_mult < 1.15 and oi_d15m < 0.4
+    passive_beta_short = btc_5m <= -0.45 and abs(rs_5m) <= 0.12 and eff_vol_mult < 1.15 and oi_d15m < 0.4
+
     # Block dead/frozen ghost tickers (1 random $10 trade on an inactive perp) without blocking real small-cap awakenings!
     if "quote_volume_24h" in st and 0 < vol24 < 120_000.0 and trades_recent_3 < 15 and eff_vol_mult < 1.8:
         return neutral
@@ -136,44 +341,62 @@ def evaluate_directional_mover(
     # ------------------------------------------------------------------
     # 0A. 🐋 PRE-PUMP WHALE ACCUMULATION LONG (Catches DYMUSDT-style bases 15-90m BEFORE the big candle!)
     # ------------------------------------------------------------------
-    # Scans quiet bases from 18%..88% of 24h range BEFORE price has run away, requiring >= 2 independent whale footprints.
+    # v4.7 De-Noised Pre-Pump Oracle: MUST include >=1 real institutional positioning/order-flow catalyst
+    # (OI loading, negative-funding short trap, CVD limit-bid absorption, Wyckoff Spring, Spot-led accumulation, or RS Alpha)
+    # so dead 0-OI chop never masquerades as a Whale Pre-Pump!
     not_already_pumped = (
         -3.40 <= chg15m <= 1.80
         and -0.38 <= k_5m_cur <= 0.95
         and chg24h < 26.0
         and 36.0 <= rsi5 <= 68.5
         and 18.0 <= pos24 <= 88.0
+        and not upper_wick_rej
+        and not utad_short
     )
-    base_holding_long = above_vwap or ema_bull or (higher_lows_3 and chg5m_up >= 0.05)
+    base_holding_long = above_vwap or ema_bull or spring_long or (higher_lows_3 and chg5m_up >= 0.05)
     absorb_buy_pct = max(eff_buy_pct, sustained_buy_pct)
     fp_oi_long = (oi_d15m >= 0.80 or oi_d1h >= 1.75 or oi_d5m >= 0.45) and k_5m_cur >= -0.25 and chg15m >= -0.85
-    fp_coil_absorb = comp_ratio <= 0.78 and absorb_buy_pct >= 53.2
+    fp_coil_absorb = (comp_ratio <= 0.78 or vol_squeeze_tight) and absorb_buy_pct >= 53.2
     fp_early_vol = eff_vol_mult >= 1.35 and absorb_buy_pct >= 54.0 and 0.06 <= chg5m_up <= 0.95
-    fp_short_trap = fund <= -0.014 and (above_vwap or higher_lows_3) and absorb_buy_pct >= 51.2
+    fp_short_trap = (fund <= -0.014 or trapped_oi_reg == "TRAPPED_SHORTS_UNDERWATER") and (above_vwap or higher_lows_3 or spring_long) and absorb_buy_pct >= 51.2
     fp_staircase = higher_lows_3 and ema_bull and sustained_buy_pct >= 52.2 and comp_ratio <= 0.92
-    fp_long_cnt = sum((fp_oi_long, fp_coil_absorb, fp_early_vol, fp_short_trap, fp_staircase))
+    mex_pre = st.get("multi_exchange") if isinstance(st.get("multi_exchange"), dict) else {}
+    mex_reg = str(mex_pre.get("regime", "NEUTRAL"))
+    fp_cross_ex_long = mex_reg in ("HL_WHALES_LONG_VS_BINANCE_SHORTS", "BYBIT_LEADING_LONG", "GLOBAL_4EX_OI_SURGE_BULL")
+    fp_cvd_or_spring = bull_cvd_abs or spring_long or sp_regime in ("SPOT_ACCUMULATION_BULL", "SPOT_LED_BREAKOUT") or sm_bias == "WHALES_LONG_VS_CROWD" or fp_cross_ex_long
+    fp_rs_coil = rs_alpha_long and comp_ratio <= 0.82 and absorb_buy_pct >= 52.5
+    has_real_whale_fuel_long = bool(fp_oi_long or fp_short_trap or fp_cvd_or_spring or fp_rs_coil or (fp_early_vol and absorb_buy_pct >= 55.5))
+    fp_long_cnt = sum((fp_oi_long, fp_coil_absorb, fp_early_vol, fp_short_trap, fp_staircase, fp_cvd_or_spring, fp_rs_coil))
 
-    if not veto_long_trap and not_already_pumped and base_holding_long and (
+    if not veto_long_trap and not_already_pumped and base_holding_long and has_real_whale_fuel_long and (
         fp_long_cnt >= 2 or (fp_oi_long and oi_d1h >= 2.8 and absorb_buy_pct >= 53.0)
     ):
-        sc = 66 + fp_long_cnt * 4
+        sc = 66 + min(5, fp_long_cnt) * 4
         eff_oi_boost = max(oi_d1h, oi_d15m * 1.8, oi_d5m * 2.5)
         sc += min(9, int(max(0.0, eff_oi_boost) * 2.2))
         sc += 4 if comp_ratio <= 0.68 else (2 if comp_ratio <= 0.78 else 0)
         sc += min(6, int(max(0.0, absorb_buy_pct - 51.0) * 0.9))
         sc += 4 if fund <= -0.020 else (2 if fund < 0.0 else 0)
         sc += 3 if (above_vwap and ema_bull) else 0
+        sc += 4 if (coil_top_prox or spring_long) else 0
+        sc += 4 if rs_alpha_long else 0
         why_pre: List[str] = []
+        if spring_long:
+            why_pre.append("5m Liquidity Spring Reclaim")
         if fp_oi_long:
             oi_tag = f"1h OI +{oi_d1h:.1f}%" if oi_d1h >= 1.2 else f"15m OI +{max(oi_d15m, oi_d5m):.2f}%"
             why_pre.append(f"{oi_tag} Stealth Loading")
-        if fp_coil_absorb:
+        if bull_cvd_abs:
+            why_pre.append(f"CVD Bid Absorption ({absorb_buy_pct:.0f}% Buyers)")
+        elif fp_coil_absorb:
             why_pre.append(f"Tight Coil ({int(max(8, (1.0 - comp_ratio) * 100))}%) + {absorb_buy_pct:.0f}% Buyer Absorption")
         elif absorb_buy_pct >= 52.5:
             why_pre.append(f"{absorb_buy_pct:.0f}% Taker Absorption")
-        if fp_early_vol:
+        if rs_alpha_long and len(why_pre) < 3:
+            why_pre.append(f"RS +{max(rs_15m, rs_5m):.1f}% vs BTC")
+        if fp_early_vol and len(why_pre) < 3:
             why_pre.append(f"{eff_vol_mult:.1f}x Early Vol Wake-Up")
-        if fp_short_trap:
+        if fp_short_trap and len(why_pre) < 3:
             why_pre.append(f"Shorts Trapped ({fund:+.3f}% Fund)")
         if fp_staircase and len(why_pre) < 3:
             why_pre.append("3-Bar Higher Lows > EMA21")
@@ -183,47 +406,61 @@ def evaluate_directional_mover(
                 "stage": "GETTING_READY",
                 "setup_type": "PRE_PUMP_ACCUMULATION_LONG",
                 "is_pre_pump": True,
-                "badge": "🐋 PRE-PUMP LOADING → LONG",
-                "score": min(96, sc),
-                "readiness_pct": min(96, sc),
+                "badge": "🐋 SPRING ABSORPTION → LONG" if (spring_long and not fp_oi_long) else "🐋 PRE-PUMP LOADING → LONG",
+                "score": min(97, sc),
+                "readiness_pct": min(97, sc),
                 "reason": " • ".join(why_pre[:3]),
                 "playbook": "EARLY ENTRY BEFORE BREAKOUT: Accumulate resting limit at 5m EMA9/21 coil support; tight stop below 6-bar coil floor.",
             }
         )
 
     # ------------------------------------------------------------------
-    # 0B. 🪤 PRE-DUMP STEALTH DISTRIBUTION SHORT (Crowded Longs + Seller Absorption Before Breakdown)
+    # 0B. 🪤 PRE-DUMP STEALTH DISTRIBUTION SHORT (Crowded Longs + Seller Absorption / UTAD Before Breakdown)
     # ------------------------------------------------------------------
     not_already_dumped = (
         -1.80 <= chg15m <= 3.20
         and -0.95 <= k_5m_cur <= 0.38
         and chg24h > -26.0
-        and 31.5 <= rsi5 <= 64.0
-        and 12.0 <= pos24 <= 82.0
+        and 31.5 <= rsi5 <= 66.0
+        and 12.0 <= pos24 <= 92.0
+        and not lower_wick_spr
+        and not spring_long
     )
-    ceiling_stalling_short = (not above_vwap) or ema_bear or (lower_highs_3 and chg5m_dn <= -0.05)
+    ceiling_stalling_short = (not above_vwap) or ema_bear or utad_short or (lower_highs_3 and chg5m_dn <= -0.05)
     absorb_sell_pct = max(eff_sell_pct, sustained_sell_pct)
-    fp_oi_short = (oi_d15m >= 0.85 or oi_d1h >= 1.85) and (not above_vwap) and k_5m_cur <= 0.20 and chg15m <= 0.65
-    fp_coil_distrib = comp_ratio <= 0.78 and absorb_sell_pct >= 53.5
+    fp_oi_short = (oi_d15m >= 0.85 or oi_d1h >= 1.85) and ((not above_vwap) or utad_short) and k_5m_cur <= 0.20 and chg15m <= 0.65
+    fp_coil_distrib = (comp_ratio <= 0.78 or vol_squeeze_tight) and absorb_sell_pct >= 53.5
     fp_early_sell_vol = eff_vol_mult >= 1.35 and absorb_sell_pct >= 54.0 and -0.95 <= chg5m_dn <= -0.06
-    fp_long_trap = fund >= 0.016 and ((not above_vwap) or lower_highs_3) and absorb_sell_pct >= 51.5
+    fp_long_trap = (fund >= 0.016 or trapped_oi_reg == "TRAPPED_LONGS_UNDERWATER") and ((not above_vwap) or lower_highs_3 or utad_short) and absorb_sell_pct >= 51.5
     fp_lh_staircase = lower_highs_3 and ema_bear and sustained_sell_pct >= 52.2 and comp_ratio <= 0.92
-    fp_short_cnt = sum((fp_oi_short, fp_coil_distrib, fp_early_sell_vol, fp_long_trap, fp_lh_staircase))
+    fp_cross_ex_short = mex_reg in ("HL_WHALES_SHORT_VS_BINANCE_LONGS", "BYBIT_LEADING_SHORT", "GLOBAL_4EX_OI_SURGE_BEAR")
+    fp_cvd_or_utad = bear_cvd_exh or utad_short or sp_regime in ("PERP_FOMO_BULL_TRAP", "SPOT_LED_DUMP") or sm_bias == "WHALES_SHORT_VS_CROWD" or fp_cross_ex_short
+    fp_rs_weak = rs_weak_short and comp_ratio <= 0.84 and absorb_sell_pct >= 52.5
+    has_real_whale_fuel_short = bool(fp_oi_short or fp_long_trap or fp_cvd_or_utad or fp_rs_weak or (fp_early_sell_vol and absorb_sell_pct >= 55.5))
+    fp_short_cnt = sum((fp_oi_short, fp_coil_distrib, fp_early_sell_vol, fp_long_trap, fp_lh_staircase, fp_cvd_or_utad, fp_rs_weak))
 
-    if not veto_short_trap and not_already_dumped and ceiling_stalling_short and fp_short_cnt >= 2:
-        sc = 66 + fp_short_cnt * 4
+    if not veto_short_trap and not_already_dumped and ceiling_stalling_short and has_real_whale_fuel_short and fp_short_cnt >= 2:
+        sc = 66 + min(5, fp_short_cnt) * 4
         sc += min(8, int(max(0.0, max(oi_d1h, oi_d15m * 1.8)) * 2.0)) if fp_oi_short else 0
         sc += 4 if comp_ratio <= 0.68 else (2 if comp_ratio <= 0.78 else 0)
         sc += min(6, int(max(0.0, absorb_sell_pct - 51.0) * 0.9))
         sc += 4 if fund >= 0.022 else 0
+        sc += 4 if (coil_bot_prox or utad_short) else 0
+        sc += 4 if rs_weak_short else 0
         why_ps: List[str] = []
+        if utad_short:
+            why_ps.append("5m Upthrust Sweep Rejection")
         if fp_oi_short:
             why_ps.append(f"OI +{max(oi_d1h, oi_d15m):.1f}% Stalling < VWAP")
-        if fp_coil_distrib:
+        if bear_cvd_exh:
+            why_ps.append(f"CVD Ask Ceiling ({absorb_sell_pct:.0f}% Sellers)")
+        elif fp_coil_distrib:
             why_ps.append(f"Weak Coil + {absorb_sell_pct:.0f}% Seller Supply")
         elif absorb_sell_pct >= 52.5:
             why_ps.append(f"{absorb_sell_pct:.0f}% Taker Supply")
-        if fp_long_trap:
+        if rs_weak_short and len(why_ps) < 3:
+            why_ps.append(f"Weak RS {min(rs_15m, rs_5m):.1f}% vs BTC")
+        if fp_long_trap and len(why_ps) < 3:
             why_ps.append(f"Crowded Longs (+{fund:.3f}% Fund)")
         if fp_early_sell_vol and len(why_ps) < 3:
             why_ps.append(f"{eff_vol_mult:.1f}x Supply Wake-Up")
@@ -233,9 +470,9 @@ def evaluate_directional_mover(
                 "stage": "GETTING_READY",
                 "setup_type": "PRE_DUMP_DISTRIBUTION_SHORT",
                 "is_pre_pump": True,
-                "badge": "🪤 STEALTH DISTRIB → SHORT",
-                "score": min(95, sc),
-                "readiness_pct": min(95, sc),
+                "badge": "🪤 UPTHRUST TRAP → SHORT" if (utad_short and not fp_oi_short) else "🪤 STEALTH DISTRIB → SHORT",
+                "score": min(96, sc),
+                "readiness_pct": min(96, sc),
                 "reason": " • ".join(why_ps[:3]),
                 "playbook": "EARLY SHORT BEFORE BREAKDOWN: Place resting ask near 5m EMA9/21 ceiling; tight stop above 6-bar coil high.",
             }
@@ -256,7 +493,13 @@ def evaluate_directional_mover(
         or (brk_up_5m and chg5m_up >= 0.85 and eff_buy_pct >= 53.8)
         or (chg5m_up >= 1.30 and chg15m >= 0.85 and eff_buy_pct >= 54.0 and eff_vol_mult >= 1.45)
     )
-    healthy_long_structure = chg24h < 75.0 and rsi5 < 83.0 and (off_hi >= -11.0 or pos24 >= 55.0 or brk_up_5m or chg5m_up >= 1.30)
+    healthy_long_structure = (
+        chg24h < 75.0
+        and rsi5 < 83.0
+        and not upper_wick_rej
+        and not utad_short
+        and (off_hi >= -11.0 or pos24 >= 55.0 or brk_up_5m or chg5m_up >= 1.30)
+    )
     buyer_backed = eff_buy_pct >= 51.5 or eff_vol_mult >= 1.40 or s_liq >= 3000.0
     if not veto_long_trap and fresh_up_vel and vwap_or_force_reclaim_long and healthy_long_structure and buyer_backed:
         sc = 65
@@ -266,6 +509,11 @@ def evaluate_directional_mover(
         sc += 5 if eff_buy_pct >= 54.5 else 0
         sc += 4 if chg24h >= 12.0 and ema_bull else 0  # Momentum leader continuation bonus!
         sc += 4 if fund <= 0.012 else 0
+        sc += 4 if rs_alpha_long else (-5 if passive_beta_long else 0)
+        sc += 3 if clv_last >= 0.72 else 0
+        # Late-chase exhaustion penalty so climax spikes don't outrank fresh early breakouts!
+        if ema21_stretch_atr >= 2.2 or rsi5 >= 75.0 or chg5m_up >= 3.2:
+            sc -= 10
         why = [f"5m {chg5m_up:+.2f}% / 24h {chg24h:+.1f}%"]
         if eff_vol_mult >= 1.30:
             why.append(f"{eff_vol_mult:.1f}x Vol Surge")
@@ -397,7 +645,11 @@ def evaluate_directional_mover(
         or (brk_dn_5m and chg5m_dn <= -0.85 and eff_sell_pct >= 53.8)
         or (chg5m_dn <= -1.30 and chg15m <= -0.85 and eff_sell_pct >= 54.0 and eff_vol_mult >= 1.45)
     )
-    not_oversold_dn = (chg24h > -55.0 and rsi5 > 20.0 and (off_lo >= 1.0 or pos24 <= 48.0 or off_hi <= -2.2)) or brk_dn_5m
+    not_oversold_dn = (
+        not lower_wick_spr
+        and not spring_long
+        and ((chg24h > -55.0 and rsi5 > 20.0 and (off_lo >= 1.0 or pos24 <= 48.0 or off_hi <= -2.2)) or brk_dn_5m)
+    )
     seller_backed = eff_sell_pct >= 51.5 or eff_vol_mult >= 1.40 or l_liq >= 3000.0
     if not veto_short_trap and fresh_dn_vel and vwap_or_force_crack_short and not_oversold_dn and seller_backed:
         sc = 65
@@ -406,6 +658,10 @@ def evaluate_directional_mover(
         sc += 6 if brk_dn_5m or pos24 <= 24.0 else 0
         sc += 5 if eff_sell_pct >= 54.5 else 0
         sc += 5 if fund >= 0.015 else 0
+        sc += 4 if rs_weak_short else (-5 if passive_beta_short else 0)
+        sc += 3 if clv_last <= 0.28 else 0
+        if ema21_stretch_atr <= -2.2 or rsi5 <= 25.0 or chg5m_dn <= -3.2:
+            sc -= 10
         why = [f"5m {chg5m_dn:+.2f}% / 24h {chg24h:+.1f}%"]
         if eff_vol_mult >= 1.30:
             why.append(f"{eff_vol_mult:.1f}x Dump Vol")
@@ -521,7 +777,7 @@ def evaluate_directional_mover(
     winner = candidates[0]
     if "is_pre_pump" not in winner:
         winner["is_pre_pump"] = False
-    return winner
+    return _apply_institutional_post_overlays(winner, st, mc)
 
 
 def evaluate_liquid_major_mover(
@@ -574,8 +830,10 @@ def evaluate_liquid_major_mover(
     k_5m_imp = float(mc.get("k_chg_5m_impulse", 0.0) or 0.0)
     k_15m = float(mc.get("k_chg_15m", 0.0) or 0.0)
 
-    chg5m_up = max(ring_5m, k_5m_cur, k_5m_imp if k_5m_cur >= -0.25 else ring_5m)
-    chg5m_dn = min(ring_5m, k_5m_cur, k_5m_imp if k_5m_cur <= 0.25 else ring_5m)
+    prev_rej_up_m = bool(mc.get("prev_bar_rejected_up", False))
+    prev_rej_dn_m = bool(mc.get("prev_bar_rejected_dn", False))
+    chg5m_up = max(ring_5m, k_5m_cur, k_5m_imp if (k_5m_cur >= -0.22 and not prev_rej_up_m) else ring_5m)
+    chg5m_dn = min(ring_5m, k_5m_cur, k_5m_imp if (k_5m_cur <= 0.22 and not prev_rej_dn_m) else ring_5m)
     chg15m = k_15m if abs(k_15m) > abs(ring_15m) else ring_15m
 
     rvol5 = float(mc.get("rvol_5m", max(vol_pace, float(st.get("rvol_15m", 1.0) or 1.0))) or 1.0)
@@ -597,28 +855,49 @@ def evaluate_liquid_major_mover(
     lower_highs_3 = bool(mc.get("lower_highs_3", False))
     rsi5 = float(mc.get("rsi_5m", st.get("rsi_15m", 50.0)) or 50.0)
 
+    upper_wick_m = bool(mc.get("upper_wick_rejection", False))
+    lower_wick_m = bool(mc.get("lower_wick_spring", False))
+    bull_cvd_m = bool(mc.get("bull_cvd_absorption", False))
+    bear_cvd_m = bool(mc.get("bear_cvd_exhaustion", False))
+    spring_m = bool(mc.get("spring_reclaim_long", False))
+    utad_m = bool(mc.get("upthrust_trap_short", False))
+    rs_15m_m = float(st.get("rs_15m_vs_btc", 0.0) or 0.0)
+    btc_15m_m = float(st.get("btc_change_15m_pct", 0.0) or 0.0)
+    rs_alpha_m = rs_15m_m >= 0.45 and btc_15m_m <= 0.25
+    rs_weak_m = rs_15m_m <= -0.45 and btc_15m_m >= -0.25
+    trapped_m = str(st.get("trapped_oi_regime", "NONE"))
+    sp_reg_m = str(st.get("spot_perp_regime", "NEUTRAL"))
+
     sq_phase = str((st.get("squeeze_intel") or {}).get("phase", "NEUTRAL"))
-    veto_long = sq_phase == "FIRING_LONG_SQUEEZE" or fund >= 0.080 or (chg24h >= 42.0 and rsi5 >= 78.0)
-    veto_short = (sq_phase == "FIRING_SHORT_SQUEEZE" and off_hi > -5.0) or (fund <= -0.060 and chg15m > -1.5)
+    veto_long = sq_phase == "FIRING_LONG_SQUEEZE" or fund >= 0.080 or (chg24h >= 42.0 and rsi5 >= 78.0) or upper_wick_m or utad_m
+    veto_short = (sq_phase == "FIRING_SHORT_SQUEEZE" and off_hi > -5.0) or (fund <= -0.060 and chg15m > -1.5) or lower_wick_m or spring_m
 
     candidates: List[Dict[str, Any]] = []
 
-    # 0A. 🐋 MAJOR PRE-PUMP LOADING → LONG (Institutional OI Buildup + Tight Coil Absorption Before Move!)
+    # 0A. 🐋 MAJOR PRE-PUMP LOADING → LONG (Institutional OI Buildup + Tight Coil / CVD / Spring Absorption Before Move!)
     maj_quiet_long = -2.4 <= chg15m <= 1.05 and -0.30 <= k_5m_cur <= 0.70 and 20.0 <= pos24 <= 88.0 and 38.0 <= rsi5 <= 67.5
     maj_absorb_b = max(eff_buy, sus_tb)
     mfp_oi_l = (oi_d15m >= 0.70 or oi_d1h >= 1.50 or oi_d5m >= 0.40) and k_5m_cur >= -0.20
     mfp_coil_l = comp_ratio <= 0.80 and maj_absorb_b >= 52.8
-    mfp_fund_l = fund <= -0.012 and (above_vwap or higher_lows_3) and maj_absorb_b >= 51.2
+    mfp_fund_l = (fund <= -0.012 or trapped_m == "TRAPPED_SHORTS_UNDERWATER") and (above_vwap or higher_lows_3 or spring_m) and maj_absorb_b >= 51.2
     mfp_hl_l = higher_lows_3 and ema_bull and sus_tb >= 52.0 and comp_ratio <= 0.90
-    mfp_l_cnt = sum((mfp_oi_l, mfp_coil_l, mfp_fund_l, mfp_hl_l))
-    if not veto_long and maj_quiet_long and (above_vwap or ema_bull or higher_lows_3) and mfp_l_cnt >= 2:
-        sc = 68 + mfp_l_cnt * 4 + min(8, int(max(0.0, max(oi_d1h, oi_d15m * 1.8)) * 2.2)) + (4 if comp_ratio <= 0.70 else 2)
+    mfp_cvd_l = bull_cvd_m or spring_m or sp_reg_m in ("SPOT_ACCUMULATION_BULL", "SPOT_LED_BREAKOUT") or rs_alpha_m
+    has_maj_fuel_l = bool(mfp_oi_l or mfp_fund_l or mfp_cvd_l)
+    mfp_l_cnt = sum((mfp_oi_l, mfp_coil_l, mfp_fund_l, mfp_hl_l, mfp_cvd_l))
+    if not veto_long and maj_quiet_long and has_maj_fuel_l and (above_vwap or ema_bull or higher_lows_3 or spring_m) and mfp_l_cnt >= 2:
+        sc = 68 + min(5, mfp_l_cnt) * 4 + min(8, int(max(0.0, max(oi_d1h, oi_d15m * 1.8)) * 2.2)) + (4 if comp_ratio <= 0.70 else 2) + (3 if rs_alpha_m else 0)
         why_ml = []
+        if spring_m:
+            why_ml.append("5m Spring Reclaim")
         if mfp_oi_l:
             why_ml.append(f"OI +{max(oi_d1h, oi_d15m):.1f}% Whale Loading")
-        if mfp_coil_l:
+        if bull_cvd_m:
+            why_ml.append(f"CVD Bid Absorption ({maj_absorb_b:.0f}% Buyers)")
+        elif mfp_coil_l:
             why_ml.append(f"Tight Coil + {maj_absorb_b:.0f}% Buyers")
-        if mfp_fund_l:
+        if rs_alpha_m and len(why_ml) < 3:
+            why_ml.append(f"RS +{rs_15m_m:.1f}% vs BTC")
+        if mfp_fund_l and len(why_ml) < 3:
             why_ml.append(f"Neg Fund {fund:+.3f}%")
         if mfp_hl_l and len(why_ml) < 3:
             why_ml.append("Higher-Low Base > EMA21")
@@ -629,29 +908,37 @@ def evaluate_liquid_major_mover(
                 "setup_type": "MAJOR_PRE_PUMP_LONG",
                 "is_pre_pump": True,
                 "badge": "🐋 MAJOR PRE-PUMP → LONG",
-                "score": min(96, sc),
-                "readiness_pct": min(96, sc),
+                "score": min(97, sc),
+                "readiness_pct": min(97, sc),
                 "reason": " • ".join(why_ml[:3]),
                 "playbook": "Accumulate resting LONG at 5m EMA9/21 coil support before institutional breakout.",
             }
         )
 
     # 0B. 🪤 MAJOR STEALTH DISTRIB → SHORT
-    maj_quiet_short = -1.05 <= chg15m <= 2.4 and -0.70 <= k_5m_cur <= 0.30 and 12.0 <= pos24 <= 82.0 and 32.5 <= rsi5 <= 63.0
+    maj_quiet_short = -1.05 <= chg15m <= 2.4 and -0.70 <= k_5m_cur <= 0.30 and 12.0 <= pos24 <= 90.0 and 32.5 <= rsi5 <= 65.0
     maj_absorb_s = max(eff_sell, sus_sell)
-    mfp_oi_s = (oi_d15m >= 0.75 or oi_d1h >= 1.60) and (not above_vwap) and k_5m_cur <= 0.20
+    mfp_oi_s = (oi_d15m >= 0.75 or oi_d1h >= 1.60) and ((not above_vwap) or utad_m) and k_5m_cur <= 0.20
     mfp_coil_s = comp_ratio <= 0.80 and maj_absorb_s >= 53.0
-    mfp_fund_s = fund >= 0.015 and ((not above_vwap) or lower_highs_3) and maj_absorb_s >= 51.5
+    mfp_fund_s = (fund >= 0.015 or trapped_m == "TRAPPED_LONGS_UNDERWATER") and ((not above_vwap) or lower_highs_3 or utad_m) and maj_absorb_s >= 51.5
     mfp_lh_s = lower_highs_3 and ema_bear and sus_sell >= 52.0 and comp_ratio <= 0.90
-    mfp_s_cnt = sum((mfp_oi_s, mfp_coil_s, mfp_fund_s, mfp_lh_s))
-    if not veto_short and maj_quiet_short and ((not above_vwap) or ema_bear or lower_highs_3) and mfp_s_cnt >= 2:
-        sc = 68 + mfp_s_cnt * 4 + (4 if comp_ratio <= 0.70 else 2) + (4 if fund >= 0.02 else 0)
+    mfp_cvd_s = bear_cvd_m or utad_m or sp_reg_m in ("PERP_FOMO_BULL_TRAP", "SPOT_LED_DUMP") or rs_weak_m
+    has_maj_fuel_s = bool(mfp_oi_s or mfp_fund_s or mfp_cvd_s)
+    mfp_s_cnt = sum((mfp_oi_s, mfp_coil_s, mfp_fund_s, mfp_lh_s, mfp_cvd_s))
+    if not veto_short and maj_quiet_short and has_maj_fuel_s and ((not above_vwap) or ema_bear or lower_highs_3 or utad_m) and mfp_s_cnt >= 2:
+        sc = 68 + min(5, mfp_s_cnt) * 4 + (4 if comp_ratio <= 0.70 else 2) + (4 if fund >= 0.02 else 0) + (3 if rs_weak_m else 0)
         why_ms = []
+        if utad_m:
+            why_ms.append("5m Upthrust Trap")
         if mfp_oi_s:
             why_ms.append(f"OI +{max(oi_d1h, oi_d15m):.1f}% Stalling < VWAP")
-        if mfp_coil_s:
+        if bear_cvd_m:
+            why_ms.append(f"CVD Ask Ceiling ({maj_absorb_s:.0f}% Sellers)")
+        elif mfp_coil_s:
             why_ms.append(f"Weak Coil + {maj_absorb_s:.0f}% Sellers")
-        if mfp_fund_s:
+        if rs_weak_m and len(why_ms) < 3:
+            why_ms.append(f"Weak RS {rs_15m_m:.1f}% vs BTC")
+        if mfp_fund_s and len(why_ms) < 3:
             why_ms.append(f"Crowded +{fund:.3f}% Fund")
         candidates.append(
             {
@@ -660,8 +947,8 @@ def evaluate_liquid_major_mover(
                 "setup_type": "MAJOR_PRE_DUMP_SHORT",
                 "is_pre_pump": True,
                 "badge": "🪤 MAJOR DISTRIB → SHORT",
-                "score": min(95, sc),
-                "readiness_pct": min(95, sc),
+                "score": min(96, sc),
+                "readiness_pct": min(96, sc),
                 "reason": " • ".join(why_ms[:3]),
                 "playbook": "Place resting SHORT ask at 5m EMA9/21 ceiling before institutional breakdown.",
             }
@@ -861,7 +1148,7 @@ def evaluate_liquid_major_mover(
     win_m = candidates[0]
     if "is_pre_pump" not in win_m:
         win_m["is_pre_pump"] = False
-    return win_m
+    return _apply_institutional_post_overlays(win_m, st, mc)
 
 
 class MarketDirectionalMoverEngine:
@@ -878,13 +1165,20 @@ class MarketDirectionalMoverEngine:
         client: BinanceFuturesClient,
         radar: MarketRadar,
         on_update: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
+        persist_outcomes: bool = False,
+        outcomes_file: Optional[Path] = None,
     ) -> None:
         self.client = client
         self.radar = radar
         self.on_update = on_update
         self.learner = get_online_learner()
+        self.multi_ex: Optional[Any] = None
+        self.persist_outcomes = persist_outcomes
+        self.outcomes_file = outcomes_file or MOVER_OUTCOMES_FILE
 
         self.micro_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self.htf_room_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self.tracked_outcomes: Dict[str, Dict[str, Any]] = {}
         self.kline_5m_buffers: Dict[str, Deque[Dict[str, Any]]] = {}
         self._gap_reseed_set: set[str] = set()
         self.oi_rings: Dict[str, Deque[Tuple[float, float]]] = {}
@@ -900,6 +1194,8 @@ class MarketDirectionalMoverEngine:
         self._stop_evt = asyncio.Event()
         self._task: Optional[asyncio.Task] = None
         self._aux_tasks: List[asyncio.Task] = []
+        if self.persist_outcomes:
+            self._load_persisted_outcomes()
 
     async def start(self) -> None:
         self._stop_evt.clear()
@@ -1040,7 +1336,7 @@ class MarketDirectionalMoverEngine:
                 all_syms = sorted(self.radar.valid_symbols or set(self.radar.market_state.keys()))
                 if all_syms and not self.client.is_weight_high() and self.client.used_weight_1m < 1350:
                     n_all = len(all_syms)
-                    batch_sz = 12
+                    batch_sz = 18 if self.client.used_weight_1m < 1050 else 12
                     start = self._oi_sweep_cursor % n_all
                     batch = [all_syms[(start + i) % n_all] for i in range(min(batch_sz, n_all))]
                     self._oi_sweep_cursor = (start + batch_sz) % n_all
@@ -1057,7 +1353,7 @@ class MarketDirectionalMoverEngine:
             except Exception as exc:
                 logger.debug("Whole-market OI sweep warning: %s", exc)
             try:
-                await asyncio.wait_for(self._stop_evt.wait(), timeout=3.5)
+                await asyncio.wait_for(self._stop_evt.wait(), timeout=2.6)
             except asyncio.TimeoutError:
                 pass
 
@@ -1229,6 +1525,20 @@ class MarketDirectionalMoverEngine:
 
             await asyncio.gather(*(_bounded_fetch(sym) for sym in fetch_batch), return_exceptions=True)
 
+        # v4.8 Warm 4H / 1D Macro Ceiling & Floor Room Cache for Top 16 High-Heat Candidates (15m TTL -> ultra-low REST weight)
+        if not self.client.is_weight_high():
+            htf_targets = [
+                sym
+                for _, sym in scored_pre[:24]
+                if sym not in self.htf_room_cache or (now - self.htf_room_cache[sym][0]) >= 900.0
+            ][:6]
+            if htf_targets:
+                async def _warm_htf(s: str) -> None:
+                    async with self._fetch_sem:
+                        await self._refresh_htf_room(s)
+
+                await asyncio.gather(*(_warm_htf(sym) for sym in htf_targets), return_exceptions=True)
+
         self.last_deep_scan_ms = int(time.time() * 1000)
         self._snap_cache = (0.0, -1.0, {})  # Invalidate snapshot cache after fresh micro data
         self._majors_snap_cache = (0.0, -1.0, {})
@@ -1241,11 +1551,42 @@ class MarketDirectionalMoverEngine:
         return snap
 
     async def _fetch_5m_micro(self, symbol: str) -> None:
-        klines = await self.client.get_klines(symbol, "5m", limit=96)
+        sym_u = symbol.upper()
+        klines = await self.client.get_klines(sym_u, "5m", limit=96)
         if len(klines) < 18:
             return
-        self.kline_5m_buffers[symbol.upper()] = deque(klines, maxlen=192)
-        self._update_micro_from_klines(symbol.upper(), klines)
+        self.kline_5m_buffers[sym_u] = deque(klines, maxlen=192)
+        self._update_micro_from_klines(sym_u, klines)
+
+        # v4.7 Minute-0 Historical OI Backfill: eliminate the 45-minute cold-start OI blindness on unseeded top candidates!
+        st = self.radar.market_state.get(sym_u)
+        ring = self.oi_rings.get(sym_u)
+        if (
+            st is not None
+            and (not ring or len(ring) < 2)
+            and abs(float(st.get("oi_delta_15m_pct", 0.0) or 0.0)) < 1e-6
+            and not self.client.is_weight_high()
+            and len(getattr(self.client, "_futures_data_ts", ())) < 230
+        ):
+            try:
+                oi_hist = await self.client._get(
+                    "/futures/data/openInterestHist",
+                    params={"symbol": sym_u, "period": "5m", "limit": 13},
+                )
+                if isinstance(oi_hist, list) and len(oi_hist) >= 4:
+                    now_ts = time.time()
+                    for idx_h, item in enumerate(oi_hist):
+                        c_val = float(item.get("sumOpenInterest", 0.0) or 0.0)
+                        ts_h = float(item.get("timestamp", 0) or 0) / 1000.0
+                        if ts_h <= 0:
+                            ts_h = now_ts - (len(oi_hist) - 1 - idx_h) * 300.0
+                        if c_val > 0:
+                            self._record_oi_sample(sym_u, c_val, now_s=ts_h)
+                    latest_usd = float(oi_hist[-1].get("sumOpenInterestValue", 0.0) or 0.0)
+                    if latest_usd > 0:
+                        st["open_interest_usdt"] = round(latest_usd, 2)
+            except Exception:
+                pass
 
     def _update_micro_from_klines(self, symbol: str, klines: List[Dict[str, Any]], now_s: Optional[float] = None) -> None:
         if len(klines) < 18:
@@ -1278,6 +1619,8 @@ class MarketDirectionalMoverEngine:
         tb_pct = (float(np.sum(tb_qvols[-3:])) / tot_q3 * 100.0) if tot_q3 > 0 else 50.0
         tot_q6 = float(np.sum(qvols[-7:-1])) if len(qvols) >= 7 else tot_q3
         sustained_tb_6 = (float(np.sum(tb_qvols[-7:-1])) / tot_q6 * 100.0) if (len(qvols) >= 7 and tot_q6 > 0) else tb_pct
+        tot_q_prior6 = float(np.sum(qvols[-13:-7])) if len(qvols) >= 13 else tot_q6
+        prior_tb_6 = (float(np.sum(tb_qvols[-13:-7])) / tot_q_prior6 * 100.0) if (len(qvols) >= 13 and tot_q_prior6 > 0) else sustained_tb_6
         valid_tb_idx = [-3, -2] + ([-1] if float(qvols[-1]) >= 0.20 * base_q else [])
         bar_tb_pcts = [
             (float(tb_qvols[k]) / max(float(qvols[k]), 1e-9) * 100.0) if qvols[k] > 0 else 50.0
@@ -1288,6 +1631,10 @@ class MarketDirectionalMoverEngine:
         recent_rng = float(np.max(highs[-6:-1]) - np.min(lows[-6:-1]))
         prior_rng = float(np.max(highs[-18:-6]) - np.min(lows[-18:-6])) * 0.55
         comp_ratio = recent_rng / max(prior_rng, 1e-12)
+        atr_slice_base = atr14[-16:-4] if len(atr14) >= 16 else atr14[:-2]
+        valid_atr_base = atr_slice_base[~np.isnan(atr_slice_base)]
+        mean_atr_base = float(np.mean(valid_atr_base)) if len(valid_atr_base) > 0 else atr_val
+        vol_squeeze_tight = bool(comp_ratio <= 0.74 and atr_val <= mean_atr_base * 0.88)
 
         hi_12 = float(np.max(highs[-14:-1]))
         lo_12 = float(np.min(lows[-14:-1]))
@@ -1298,11 +1645,98 @@ class MarketDirectionalMoverEngine:
         higher_lows_3 = bool(len(lows) >= 5 and lows[-2] >= lows[-3] * 0.9995 and lows[-3] >= lows[-4] * 0.9995 and closes[-2] >= opens[-3])
         lower_highs_3 = bool(len(highs) >= 5 and highs[-2] <= highs[-3] * 1.0005 and highs[-3] <= highs[-4] * 1.0005 and closes[-2] <= opens[-3])
 
+        # v4.7 Candle Physics (CLV & Shooting-Star / Hammer Wick Rejection) + Wyckoff Spring / UTAD + CVD Absorption
+        rng_last = max(float(highs[-1] - lows[-1]), 1e-12)
+        rng_prev = max(float(highs[-2] - lows[-2]), 1e-12)
+        clv_last = float((closes[-1] - lows[-1]) / rng_last) if highs[-1] > lows[-1] else 0.5
+        clv_prev = float((closes[-2] - lows[-2]) / rng_prev) if highs[-2] > lows[-2] else 0.5
+        upper_wick_last = float((highs[-1] - max(opens[-1], closes[-1])) / rng_last) if highs[-1] > lows[-1] else 0.0
+        lower_wick_last = float((min(opens[-1], closes[-1]) - lows[-1]) / rng_last) if highs[-1] > lows[-1] else 0.0
+        upper_wick_prev = float((highs[-2] - max(opens[-2], closes[-2])) / rng_prev) if highs[-2] > lows[-2] else 0.0
+        lower_wick_prev = float((min(opens[-2], closes[-2]) - lows[-2]) / rng_prev) if highs[-2] > lows[-2] else 0.0
+
+        significant_bar_last = rng_last >= 0.75 * atr_val
+        significant_bar_prev = rng_prev >= 0.75 * atr_val
+        upper_wick_rejection = bool(
+            (significant_bar_last and upper_wick_last >= 0.50 and clv_last <= 0.40)
+            or (significant_bar_prev and upper_wick_prev >= 0.52 and clv_prev <= 0.38 and closes[-1] <= closes[-2])
+        )
+        lower_wick_spring = bool(
+            (significant_bar_last and lower_wick_last >= 0.50 and clv_last >= 0.60)
+            or (significant_bar_prev and lower_wick_prev >= 0.52 and clv_prev >= 0.62 and closes[-1] >= closes[-2])
+        )
+        prev_bar_rejected_up = bool(
+            k_chg_5m_prev > 0.35
+            and (
+                (upper_wick_prev >= 0.48 and clv_prev <= 0.44)
+                or (closes[-1] < opens[-2] + 0.35 * max(0.0, closes[-2] - opens[-2]))
+            )
+        )
+        prev_bar_rejected_dn = bool(
+            k_chg_5m_prev < -0.35
+            and (
+                (lower_wick_prev >= 0.48 and clv_prev >= 0.56)
+                or (closes[-1] > opens[-2] - 0.35 * max(0.0, opens[-2] - closes[-2]))
+            )
+        )
+
+        # Wyckoff 5m Liquidity Spring (sweeps prior 10-bar support low & reclaims) and Upthrust / UTAD (sweeps prior 10-bar high & rejects)
+        ref_sup_lo = float(np.min(lows[-13:-2])) if len(lows) >= 13 else float(np.min(lows[:-2]))
+        ref_res_hi = float(np.max(highs[-13:-2])) if len(highs) >= 13 else float(np.max(highs[:-2]))
+        spring_reclaim_long = bool(
+            (min(float(lows[-1]), float(lows[-2])) < ref_sup_lo - 0.04 * atr_val)
+            and px_now > ref_sup_lo
+            and clv_last >= 0.56
+            and tb_pct >= 51.5
+        )
+        upthrust_trap_short = bool(
+            (max(float(highs[-1]), float(highs[-2])) > ref_res_hi + 0.04 * atr_val)
+            and px_now < ref_res_hi
+            and clv_last <= 0.44
+            and tb_pct <= 48.5
+        )
+
+        # CVD Limit-Wall Absorption / Exhaustion Divergence (price held flat/dipped while net taker delta accelerated!)
+        chg_4bars = ((closes[-1] - closes[-5]) / max(closes[-5], 1e-12)) * 100.0 if len(closes) >= 5 else k_chg_15m
+        tb_accel = tb_pct - prior_tb_6
+        bull_cvd_absorption = bool(
+            -0.90 <= chg_4bars <= 0.55
+            and (tb_pct >= 55.2 or (tb_pct >= 53.5 and tb_accel >= 2.5))
+            and (higher_lows_3 or px_now >= float(e21[-1]) * 0.998)
+            and not upper_wick_rejection
+        )
+        bear_cvd_exhaustion = bool(
+            -0.55 <= chg_4bars <= 0.90
+            and (tb_pct <= 44.8 or (tb_pct <= 46.5 and tb_accel <= -2.5))
+            and (lower_highs_3 or px_now <= float(e21[-1]) * 1.002)
+            and not lower_wick_spring
+        )
+
+        coil_pressing_high = bool(comp_ratio <= 0.78 and higher_lows_3 and 0.0 <= (hi_12 - px_now) <= 0.38 * atr_val and tb_pct >= 52.5)
+        coil_pressing_low = bool(comp_ratio <= 0.78 and lower_highs_3 and 0.0 <= (px_now - lo_12) <= 0.38 * atr_val and tb_pct <= 47.5)
+        ema21_stretch_atr = float((px_now - float(e21[-1])) / max(atr_val, 1e-12))
+
+        # v4.8 Whale Block Trade Size Concentration (quote_volume / trades) & Macro Two-Sided Whipsaw Detection
+        ticket_sizes = qvols / np.maximum(trades_arr.astype(float), 1.0)
+        base_tickets = ticket_sizes[-16:-2] if len(ticket_sizes) >= 16 else ticket_sizes[:-2]
+        pos_tickets = base_tickets[base_tickets > 0]
+        med_ticket = float(np.median(pos_tickets)) if len(pos_tickets) > 0 else 1.0
+        cur_ticket = float(max(ticket_sizes[-1], ticket_sizes[-2])) if len(ticket_sizes) >= 2 else med_ticket
+        whale_ticket_mult = float(cur_ticket / max(med_ticket, 1.0)) if int(np.sum(trades_arr[-2:])) >= 20 else 1.0
+
+        last_bar_range_pct = float((highs[-1] - lows[-1]) / max(closes[-1], 1e-12) * 100.0)
+        prev_bar_range_pct = float((highs[-2] - lows[-2]) / max(closes[-2], 1e-12) * 100.0)
+        two_sided_whipsaw_bar = bool(
+            (last_bar_range_pct >= 1.05 and upper_wick_last >= 0.28 and lower_wick_last >= 0.28)
+            or (prev_bar_range_pct >= 1.05 and upper_wick_prev >= 0.28 and lower_wick_prev >= 0.28)
+        )
+
         micro_info = {
             "atr_5m": atr_val,
             "rsi_5m": round(rsi_val, 1),
             "ema9": float(e9[-1]),
             "ema21": float(e21[-1]),
+            "ema21_stretch_atr": round(ema21_stretch_atr, 3),
             "ema_bull_stack": bool(px_now >= e9[-1] and e9[-1] >= e21[-1] * 0.998),
             "ema_bear_stack": bool(px_now <= e9[-1] and e9[-1] <= e21[-1] * 1.002),
             "k_chg_5m_cur": round(float(k_chg_5m_cur), 3),
@@ -1310,14 +1744,30 @@ class MarketDirectionalMoverEngine:
             "k_chg_15m": round(float(k_chg_15m), 3),
             "taker_buy_pct": round(tb_pct, 1),
             "sustained_buy_pct_6": round(sustained_tb_6, 1),
+            "taker_buy_accel": round(float(tb_accel), 2),
             "impulse_taker_buy_pct": round(max(bar_tb_pcts), 1),
             "impulse_taker_sell_low_pct": round(min(bar_tb_pcts), 1),
             "rvol_5m": round(rvol_5m, 2),
             "compression_ratio": round(comp_ratio, 3),
+            "vol_squeeze_tight": vol_squeeze_tight,
             "breakout_up_12": bool(px_now > hi_12),
             "breakout_down_12": bool(px_now < lo_12),
             "higher_lows_3": higher_lows_3,
             "lower_highs_3": lower_highs_3,
+            "clv_last": round(clv_last, 3),
+            "upper_wick_rejection": upper_wick_rejection,
+            "lower_wick_spring": lower_wick_spring,
+            "prev_bar_rejected_up": prev_bar_rejected_up,
+            "prev_bar_rejected_dn": prev_bar_rejected_dn,
+            "spring_reclaim_long": spring_reclaim_long,
+            "upthrust_trap_short": upthrust_trap_short,
+            "bull_cvd_absorption": bull_cvd_absorption,
+            "bear_cvd_exhaustion": bear_cvd_exhaustion,
+            "coil_pressing_high": coil_pressing_high,
+            "coil_pressing_low": coil_pressing_low,
+            "whale_ticket_mult": round(whale_ticket_mult, 2),
+            "last_bar_range_pct": round(max(last_bar_range_pct, prev_bar_range_pct), 3),
+            "two_sided_whipsaw_bar": two_sided_whipsaw_bar,
             "trades_recent_3": int(np.sum(trades_arr[-3:])),
             "hi_12": hi_12,
             "lo_12": lo_12,
@@ -1325,6 +1775,221 @@ class MarketDirectionalMoverEngine:
             "lo_6": lo_6,
         }
         self.micro_cache[symbol] = (now_s if now_s is not None else time.time(), micro_info)
+
+    async def _refresh_htf_room(self, symbol: str) -> None:
+        """Compute silent 4H/1D nearest ceiling & floor distance % so Next Long/Short never buys into a 4H wall."""
+        sym_u = symbol.upper()
+        st = self.radar.market_state.get(sym_u, {})
+        px = float(st.get("last_price", 0.0) or 0.0)
+        if px <= 0:
+            return
+        try:
+            k4h, k1d = await self.client.get_macro_klines_cached(sym_u)
+            if len(k4h) < 15:
+                return
+            macro = analyze_silent_macro(k4h, k1d, current_price=px)
+            ceil = macro.get("nearest_ceiling")
+            flr = macro.get("nearest_floor")
+            ceil_dist = round(((float(ceil["bottom"]) - px) / px) * 100.0, 2) if (ceil and float(ceil.get("bottom", 0.0)) > px) else None
+            flr_dist = round(((px - float(flr["top"])) / px) * 100.0, 2) if (flr and 0.0 < float(flr.get("top", 0.0)) < px) else None
+            self.htf_room_cache[sym_u] = (
+                time.time(),
+                {
+                    "htf_ceiling_dist_pct": ceil_dist,
+                    "htf_ceiling_tf": str(ceil.get("timeframe", "4H")) if ceil else "4H",
+                    "htf_ceiling_price": float(ceil["bottom"]) if ceil else None,
+                    "htf_floor_dist_pct": flr_dist,
+                    "htf_floor_tf": str(flr.get("timeframe", "4H")) if flr else "4H",
+                    "htf_floor_price": float(flr["top"]) if flr else None,
+                    "trend_4h": str(macro.get("trend_4h", "RANGE")),
+                    "bias_1d": str(macro.get("bias_1d", "NEUTRAL")),
+                },
+            )
+        except Exception:
+            pass
+
+    def _load_persisted_outcomes(self) -> None:
+        try:
+            if self.outcomes_file.exists():
+                raw = json.loads(self.outcomes_file.read_text(encoding="utf-8"))
+                for rec in raw.get("outcomes", []):
+                    if isinstance(rec, dict) and rec.get("id"):
+                        self.tracked_outcomes[rec["id"]] = rec
+        except Exception as exc:
+            logger.debug("Could not load mover_outcomes.json: %s", exc)
+
+    def _save_persisted_outcomes(self) -> None:
+        if not self.persist_outcomes:
+            return
+        try:
+            self.outcomes_file.parent.mkdir(parents=True, exist_ok=True)
+            ordered = sorted(self.tracked_outcomes.values(), key=lambda x: int(x.get("created_ms", 0)), reverse=True)
+            active = [r for r in ordered if r.get("status") in ("ARMED", "IN_TRADE", "TP1_LOCKED")]
+            resolved = [r for r in ordered if r.get("status") in ("TP2_WON", "TP1_BE_WIN", "STOPPED")][:240]
+            keep = active + resolved
+            self.tracked_outcomes = {r["id"]: r for r in keep}
+            self.outcomes_file.write_text(json.dumps({"outcomes": keep}, indent=2), encoding="utf-8")
+        except Exception as exc:
+            logger.debug("Could not save mover_outcomes.json: %s", exc)
+
+    def _get_setup_calibration_shifts(self) -> Dict[str, int]:
+        """Compute per-badge Bayesian score shifts (+3 for proven >=58% WR winners, -5 for <36% WR underperformers)."""
+        by_type: Dict[str, List[float]] = {}
+        for rec in self.tracked_outcomes.values():
+            if rec.get("status") not in ("TP2_WON", "TP1_BE_WIN", "STOPPED"):
+                continue
+            st_t = str(rec.get("setup_type", "UNKNOWN"))
+            by_type.setdefault(st_t, []).append(float(rec.get("realized_r", 0.0) or 0.0))
+        shifts: Dict[str, int] = {}
+        for st_t, r_list in by_type.items():
+            if len(r_list) < 6:
+                continue
+            wr = sum(1 for r in r_list if r > 0) / float(len(r_list))
+            net_r = sum(r_list)
+            if wr >= 0.58 and net_r >= 2.0:
+                shifts[st_t] = 3
+            elif wr < 0.36 and net_r <= -1.5:
+                shifts[st_t] = -5
+        return shifts
+
+    def step_and_register_mover_outcomes(self, rows: List[Dict[str, Any]], now_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Step open Next-Long/Short tracked trades against live prices and register top >=76 conviction setups."""
+        ts_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+        changed = False
+
+        for rec in list(self.tracked_outcomes.values()):
+            status = rec.get("status", "")
+            if status not in ("ARMED", "IN_TRADE", "TP1_LOCKED"):
+                continue
+            sym = rec["symbol"]
+            st = self.radar.market_state.get(sym, {})
+            px = float(st.get("last_price", 0.0) or 0.0)
+            if px <= 0:
+                continue
+            is_l = rec["direction"] == "LONG"
+            entry = float(rec["entry_price"])
+            sl = float(rec["stop_loss"])
+            tp1 = float(rec["tp1"])
+            tp2 = float(rec["tp2"])
+            risk = max(abs(entry - sl), 1e-12)
+            tp1_r = abs(tp1 - entry) / risk
+            tp2_r = abs(tp2 - entry) / risk
+
+            if status == "ARMED":
+                if (is_l and px <= sl) or ((not is_l) and px >= sl) or (ts_ms - int(rec["created_ms"])) > 45 * 60 * 1000:
+                    rec["status"] = "EXPIRED"
+                    rec["resolved_ms"] = ts_ms
+                    changed = True
+                elif (is_l and px >= tp1) or ((not is_l) and px <= tp1):
+                    rec["status"] = "EXPIRED"
+                    rec["resolved_ms"] = ts_ms
+                    changed = True
+                elif (is_l and px <= entry * 1.0003) or ((not is_l) and px >= entry * 0.9997):
+                    rec["status"] = "IN_TRADE"
+                    rec["filled_ms"] = ts_ms
+                    changed = True
+            elif status == "IN_TRADE":
+                if (is_l and px <= sl) or ((not is_l) and px >= sl):
+                    rec["status"] = "STOPPED"
+                    rec["realized_r"] = -1.0
+                    rec["resolved_ms"] = ts_ms
+                    changed = True
+                elif (is_l and px >= tp2) or ((not is_l) and px <= tp2):
+                    rec["status"] = "TP2_WON"
+                    rec["realized_r"] = round(0.5 * tp1_r + 0.5 * tp2_r, 2)
+                    rec["resolved_ms"] = ts_ms
+                    changed = True
+                elif (is_l and px >= tp1) or ((not is_l) and px <= tp1):
+                    rec["status"] = "TP1_LOCKED"
+                    rec["active_sl"] = entry
+                    changed = True
+                elif (ts_ms - int(rec.get("filled_ms", ts_ms))) > 3 * 3600 * 1000:
+                    cur_r = ((px - entry) / risk) if is_l else ((entry - px) / risk)
+                    rec["status"] = "TP1_BE_WIN" if cur_r > 0 else "STOPPED"
+                    rec["realized_r"] = round(max(-1.0, min(1.5, cur_r)), 2)
+                    rec["resolved_ms"] = ts_ms
+                    changed = True
+            elif status == "TP1_LOCKED":
+                if (is_l and px >= tp2) or ((not is_l) and px <= tp2):
+                    rec["status"] = "TP2_WON"
+                    rec["realized_r"] = round(0.5 * tp1_r + 0.5 * tp2_r, 2)
+                    rec["resolved_ms"] = ts_ms
+                    changed = True
+                elif (is_l and px <= entry) or ((not is_l) and px >= entry):
+                    rec["status"] = "TP1_BE_WIN"
+                    rec["realized_r"] = round(0.5 * tp1_r, 2)
+                    rec["resolved_ms"] = ts_ms
+                    changed = True
+
+        open_keys = {
+            (r["symbol"], r["direction"])
+            for r in self.tracked_outcomes.values()
+            if r.get("status") in ("ARMED", "IN_TRADE", "TP1_LOCKED")
+        }
+        for row in rows[:14]:
+            if int(row.get("score", 0)) < 76 or row.get("htf_wall_blocked"):
+                continue
+            k = (row["symbol"], row["direction"])
+            if k in open_keys or len(open_keys) >= 24:
+                continue
+            oid = f"MOV_{row['symbol']}_{row['direction']}_{ts_ms // 1000}"
+            self.tracked_outcomes[oid] = {
+                "id": oid,
+                "symbol": row["symbol"],
+                "direction": row["direction"],
+                "setup_type": row["setup_type"],
+                "badge": row["badge"],
+                "is_pre_pump": bool(row.get("is_pre_pump")),
+                "score": int(row["score"]),
+                "entry_price": float(row["entry_price"]),
+                "stop_loss": float(row["stop_loss"]),
+                "tp1": float(row["tp1"]),
+                "tp2": float(row["tp2"]),
+                "status": "ARMED",
+                "realized_r": None,
+                "created_ms": ts_ms,
+                "filled_ms": None,
+                "resolved_ms": None,
+            }
+            open_keys.add(k)
+            changed = True
+
+        if changed:
+            self._save_persisted_outcomes()
+        return self.get_mover_performance_summary()
+
+    def get_mover_performance_summary(self) -> Dict[str, Any]:
+        resolved = [
+            r for r in self.tracked_outcomes.values()
+            if r.get("status") in ("TP2_WON", "TP1_BE_WIN", "STOPPED")
+        ]
+        active = [
+            r for r in self.tracked_outcomes.values()
+            if r.get("status") in ("ARMED", "IN_TRADE", "TP1_LOCKED")
+        ]
+        wins = sum(1 for r in resolved if float(r.get("realized_r", 0.0) or 0.0) > 0)
+        losses = len(resolved) - wins
+        net_r = round(sum(float(r.get("realized_r", 0.0) or 0.0) for r in resolved), 2)
+        wr = round((wins / len(resolved) * 100.0), 1) if resolved else 0.0
+        by_setup: Dict[str, Dict[str, Any]] = {}
+        for r in resolved:
+            st_k = str(r.get("setup_type", "OTHER"))
+            d = by_setup.setdefault(st_k, {"trades": 0, "wins": 0, "net_r": 0.0})
+            d["trades"] += 1
+            if float(r.get("realized_r", 0.0) or 0.0) > 0:
+                d["wins"] += 1
+            d["net_r"] = round(d["net_r"] + float(r.get("realized_r", 0.0) or 0.0), 2)
+        for d in by_setup.values():
+            d["win_rate_pct"] = round((d["wins"] / max(1, d["trades"])) * 100.0, 1)
+        return {
+            "active_tracked": len(active),
+            "resolved_trades": len(resolved),
+            "wins": wins,
+            "losses": losses,
+            "win_rate_pct": wr,
+            "net_r": net_r,
+            "by_setup_type": by_setup,
+        }
 
     async def _emit_new_ignition_alerts(self, snap: Dict[str, Any]) -> None:
         """Record newly igniting coins in the 45-minute history tape & broadcast instant Toast/Audio alerts."""
@@ -1410,10 +2075,52 @@ class MarketDirectionalMoverEngine:
         long_rows: List[Dict[str, Any]] = []
         short_rows: List[Dict[str, Any]] = []
 
+        btc_st = self.radar.market_state.get("BTCUSDT", {})
+        btc_mc = (self.micro_cache.get("BTCUSDT") or (0.0, {}))[1]
+        btc_5m_ref = float(btc_mc.get("k_chg_5m_cur", btc_st.get("change_5m_pct", 0.0)) or 0.0)
+        btc_15m_ref = float(btc_mc.get("k_chg_15m", btc_st.get("change_15m_pct", 0.0)) or 0.0)
+        macro_shock = detect_macro_whipsaw_shock(btc_st, btc_mc, now_s=now_s)
+        if btc_15m_ref <= -1.15 or btc_5m_ref <= -0.75:
+            btc_reg_state = "BTC_FLUSH_CASCADE"
+            btc_reg_banner = f"⚠️ BTC FLUSH CASCADE ({btc_15m_ref:+.2f}% 15m) — Weak Beta Longs Suppressed; Showing Decoupled RS Alpha & Shorts"
+        elif btc_15m_ref >= 1.15 or btc_5m_ref >= 0.75:
+            btc_reg_state = "BTC_SQUEEZE_RIP"
+            btc_reg_banner = f"🚀 BTC SQUEEZE RIP ({btc_15m_ref:+.2f}% 15m) — Counter-Trend Shorts Suppressed; Showing Leaders & Squeezes"
+        else:
+            btc_reg_state = "NORMAL"
+            btc_reg_banner = macro_shock["badge"] if macro_shock["active"] else ""
+        setup_shifts = self._get_setup_calibration_shifts()
+
         for sym, st in list(self.radar.market_state.items()):
             cached = self.micro_cache.get(sym)
             micro = cached[1] if (cached and (now_s - cached[0]) < 330.0) else None
-            verdict = evaluate_directional_mover(st, micro=micro, min_vol_usdt=eff_min_vol)
+            dv_cached = (self.client._deriv_cache.get(sym) or (0.0, {}))[1] if hasattr(self.client, "_deriv_cache") else {}
+            htf_cached = (self.htf_room_cache.get(sym) or (0.0, {}))[1]
+            coin_5m_v = float((micro or {}).get("k_chg_5m_cur", st.get("change_5m_pct", 0.0)) or 0.0)
+            coin_15m_v = float((micro or {}).get("k_chg_15m", st.get("change_15m_pct", 0.0)) or 0.0)
+            eval_st = {
+                **htf_cached,
+                **st,
+                "open_interest_usdt": float(dv_cached.get("open_interest_usdt", st.get("open_interest_usdt", 0.0)) or 0.0),
+                "oi_delta_5m_pct": float(st.get("oi_delta_5m_pct", 0.0) or dv_cached.get("oi_delta_5m_pct", 0.0) or 0.0),
+                "oi_delta_15m_pct": float(st.get("oi_delta_15m_pct", 0.0) or dv_cached.get("oi_delta_15m_pct", 0.0) or 0.0),
+                "oi_delta_1h_pct": float(st.get("oi_delta_1h_pct", 0.0) or dv_cached.get("oi_delta_1h_pct", 0.0) or 0.0),
+                "trapped_oi_regime": dv_cached.get("trapped_oi_regime", st.get("trapped_oi_regime", "NONE")),
+                "spot_perp_regime": dv_cached.get("spot_perp_regime", st.get("spot_perp_regime", "NEUTRAL")),
+                "smart_money_bias": dv_cached.get("smart_money_bias", st.get("smart_money_bias", "BALANCED")),
+                "btc_change_5m_pct": btc_5m_ref,
+                "btc_change_15m_pct": btc_15m_ref,
+                "btc_regime_state": btc_reg_state,
+                "macro_shock_active": macro_shock["active"],
+                "rs_5m_vs_btc": 0.0 if sym == "BTCUSDT" else round(coin_5m_v - btc_5m_ref, 3),
+                "rs_15m_vs_btc": 0.0 if sym == "BTCUSDT" else round(coin_15m_v - btc_15m_ref, 3),
+            }
+            if self.multi_ex is not None:
+                eval_st["multi_exchange"] = self.multi_ex.get_symbol_consensus(sym, eval_st, now_s=now_s)
+            verdict = evaluate_directional_mover(eval_st, micro=micro, min_vol_usdt=eff_min_vol)
+            st_shift = setup_shifts.get(str(verdict.get("setup_type", "")), 0)
+            if st_shift:
+                verdict = {**verdict, "score": max(0, min(99, int(verdict["score"]) + st_shift))}
             if sym in self.learner.quarantined_symbols:
                 verdict = {**verdict, "score": max(0, int(verdict["score"]) - 4)}
             # Strict >=70 quality floor cuts weak 1-factor noise while scanning 100% of all coins!
@@ -1430,32 +2137,50 @@ class MarketDirectionalMoverEngine:
             atr = float(micro["atr_5m"]) if micro and micro.get("atr_5m") else max(px * 0.006, (hi24 - lo24) * 0.05 if hi24 > lo24 else px * 0.006)
             is_long = verdict["direction"] == "LONG"
             is_pre = bool(verdict.get("is_pre_pump"))
-            # v4.5: Noise-safe >= 0.68% stop floor & structured EMA9 / 0.18x ATR resting retest (no 0.08x ATR tip-chasing!)
+            # v4.7: Noise-safe >= 0.68% stop floor + Non-Chasing EMA9/21 Pocket Anchor + 6-bar Swing Stop Guard!
             base_risk = max(1.12 * atr, px * 0.0068)
+            ema9_v = float(micro["ema9"]) if (micro and micro.get("ema9")) else (px - 0.20 * atr if is_long else px + 0.20 * atr)
+            ema21_v = float(micro["ema21"]) if (micro and micro.get("ema21")) else ema9_v
+            ema_pocket = 0.60 * ema9_v + 0.40 * ema21_v
+            stretch_atr = abs(float((micro or {}).get("ema21_stretch_atr", 0.0) or 0.0))
             if is_long:
-                ema_sup = float(micro["ema9"]) if (micro and micro.get("ema9")) else (px - 0.20 * atr)
                 entry_raw = (
-                    min(px - 0.10 * atr, max(px - 0.50 * atr, ema_sup))
+                    min(px - 0.10 * atr, max(px - 0.50 * atr, ema_pocket))
                     if is_pre
-                    else min(px - 0.18 * atr, max(px - 0.42 * atr, ema_sup))
+                    else (
+                        min(px - 0.25 * atr, max(px - 0.85 * atr, ema_pocket))
+                        if stretch_atr >= 1.5
+                        else min(px - 0.18 * atr, max(px - 0.48 * atr, ema9_v))
+                    )
                 )
                 entry = round(entry_raw, prec)
-                coil_sl = (float(micro["lo_6"]) - 0.32 * atr) if (is_pre and micro and micro.get("lo_6")) else (entry - base_risk)
-                risk = max(px * 0.0068, min(1.80 * atr, max(1.00 * atr, entry - coil_sl))) if is_pre else base_risk
+                swing_sl = (float(micro["lo_6"]) - 0.28 * atr) if (micro and micro.get("lo_6")) else (entry - base_risk)
+                risk = (
+                    max(px * 0.0068, min(1.85 * atr, max(1.00 * atr, entry - swing_sl)))
+                    if (is_pre or (0 < (entry - swing_sl) <= 1.85 * atr))
+                    else base_risk
+                )
                 sl = round(entry - risk, prec)
                 rr_mult = 2.60 if is_pre else 2.35
                 tp1 = round(entry + 1.45 * risk, prec)
                 tp2 = round(entry + rr_mult * risk, prec)
             else:
-                ema_res = float(micro["ema9"]) if (micro and micro.get("ema9")) else (px + 0.20 * atr)
                 entry_raw = (
-                    max(px + 0.10 * atr, min(px + 0.50 * atr, ema_res))
+                    max(px + 0.10 * atr, min(px + 0.50 * atr, ema_pocket))
                     if is_pre
-                    else max(px + 0.18 * atr, min(px + 0.42 * atr, ema_res))
+                    else (
+                        max(px + 0.25 * atr, min(px + 0.85 * atr, ema_pocket))
+                        if stretch_atr >= 1.5
+                        else max(px + 0.18 * atr, min(px + 0.48 * atr, ema9_v))
+                    )
                 )
                 entry = round(entry_raw, prec)
-                coil_sl = (float(micro["hi_6"]) + 0.32 * atr) if (is_pre and micro and micro.get("hi_6")) else (entry + base_risk)
-                risk = max(px * 0.0068, min(1.80 * atr, max(1.00 * atr, coil_sl - entry))) if is_pre else base_risk
+                swing_sl = (float(micro["hi_6"]) + 0.28 * atr) if (micro and micro.get("hi_6")) else (entry + base_risk)
+                risk = (
+                    max(px * 0.0068, min(1.85 * atr, max(1.00 * atr, swing_sl - entry)))
+                    if (is_pre or (0 < (swing_sl - entry) <= 1.85 * atr))
+                    else base_risk
+                )
                 sl = round(entry + risk, prec)
                 rr_mult = 2.60 if is_pre else 2.35
                 tp1 = round(max(px * 0.05, entry - 1.45 * risk), prec)
@@ -1518,8 +2243,20 @@ class MarketDirectionalMoverEngine:
                 "vol_surge_mult": round(max(float(st.get("vol_pace_5m_mult", 1.0) or 1.0), float(mc.get("rvol_5m", 1.0))), 2),
                 "taker_buy_pct": round(disp_tb, 1),
                 "funding_rate_pct": round(float(st.get("funding_rate_pct", 0.0) or 0.0), 4),
-                "oi_delta_15m_pct": round(float(st.get("oi_delta_15m_pct", 0.0) or 0.0), 2),
-                "oi_delta_1h_pct": round(float(st.get("oi_delta_1h_pct", 0.0) or 0.0), 2),
+                "oi_delta_15m_pct": round(float(eval_st.get("oi_delta_15m_pct", 0.0) or 0.0), 2),
+                "oi_delta_1h_pct": round(float(eval_st.get("oi_delta_1h_pct", 0.0) or 0.0), 2),
+                "rs_15m_vs_btc": eval_st["rs_15m_vs_btc"],
+                "basis_pct": verdict.get("basis_pct", 0.0),
+                "basis_badge": verdict.get("basis_badge", ""),
+                "htf_sky_badge": verdict.get("htf_sky_badge", ""),
+                "htf_wall_blocked": bool(verdict.get("htf_wall_blocked", False)),
+                "whale_ticket_mult": verdict.get("whale_ticket_mult", 1.0),
+                "whale_block_badge": verdict.get("whale_block_badge", ""),
+                "cross_ex_regime": verdict.get("cross_ex_regime", "NEUTRAL"),
+                "cross_ex_badge": verdict.get("cross_ex_badge", ""),
+                "venue_count": verdict.get("venue_count", 1),
+                "global_oi_usdt": verdict.get("global_oi_usdt", 0.0),
+                "hyperliquid_oi_usdt": verdict.get("hyperliquid_oi_usdt", 0.0),
             }
             if is_long:
                 long_rows.append(row)
@@ -1545,10 +2282,20 @@ class MarketDirectionalMoverEngine:
         top_longs = long_rows[:120]
         top_shorts = short_rows[:120]
         all_combined = sorted(top_longs + top_shorts, key=_early_priority, reverse=True)
+        perf_summary = self.step_and_register_mover_outcomes(all_combined, now_ms=now_ms)
         res = {
             "timestamp_ms": now_ms,
             "last_deep_scan_ms": self.last_deep_scan_ms,
             "min_volume_usdt": eff_min_vol,
+            "market_guard": {
+                "btc_regime_state": btc_reg_state,
+                "btc_change_5m_pct": round(btc_5m_ref, 2),
+                "btc_change_15m_pct": round(btc_15m_ref, 2),
+                "macro_shock": macro_shock,
+                "banner": btc_reg_banner,
+            },
+            "mover_performance": perf_summary,
+            "multi_exchange": self.multi_ex.get_health_summary() if self.multi_ex is not None else {"active_venues": 1},
             "summary": {
                 "tracked_perps": len(self.radar.market_state),
                 "seeded_5m_perps": len(self.kline_5m_buffers),
@@ -1580,6 +2327,11 @@ class MarketDirectionalMoverEngine:
         short_rows: List[Dict[str, Any]] = []
         tracked_majors = 0
 
+        btc_st_m = self.radar.market_state.get("BTCUSDT", {})
+        btc_mc_m = (self.micro_cache.get("BTCUSDT") or (0.0, {}))[1]
+        btc_5m_m = float(btc_mc_m.get("k_chg_5m_cur", btc_st_m.get("change_5m_pct", 0.0)) or 0.0)
+        btc_15m_m = float(btc_mc_m.get("k_chg_15m", btc_st_m.get("change_15m_pct", 0.0)) or 0.0)
+
         for sym, st in list(self.radar.market_state.items()):
             qvol = float(st.get("quote_volume_24h", 0.0) or 0.0)
             px = float(st.get("last_price", 0.0) or 0.0)
@@ -1588,7 +2340,28 @@ class MarketDirectionalMoverEngine:
             tracked_majors += 1
             cached = self.micro_cache.get(sym)
             micro = cached[1] if (cached and (now_s - cached[0]) < 120.0) else None
-            verdict = evaluate_liquid_major_mover(st, micro=micro, min_vol_usdt=eff_min_vol)
+            dv_cached = (self.client._deriv_cache.get(sym) or (0.0, {}))[1] if hasattr(self.client, "_deriv_cache") else {}
+            htf_cached_m = (self.htf_room_cache.get(sym) or (0.0, {}))[1]
+            coin_5m_m = float((micro or {}).get("k_chg_5m_cur", st.get("change_5m_pct", 0.0)) or 0.0)
+            coin_15m_m = float((micro or {}).get("k_chg_15m", st.get("change_15m_pct", 0.0)) or 0.0)
+            eval_st = {
+                **htf_cached_m,
+                **st,
+                "open_interest_usdt": float(dv_cached.get("open_interest_usdt", st.get("open_interest_usdt", 0.0)) or 0.0),
+                "oi_delta_5m_pct": float(st.get("oi_delta_5m_pct", 0.0) or dv_cached.get("oi_delta_5m_pct", 0.0) or 0.0),
+                "oi_delta_15m_pct": float(st.get("oi_delta_15m_pct", 0.0) or dv_cached.get("oi_delta_15m_pct", 0.0) or 0.0),
+                "oi_delta_1h_pct": float(st.get("oi_delta_1h_pct", 0.0) or dv_cached.get("oi_delta_1h_pct", 0.0) or 0.0),
+                "trapped_oi_regime": dv_cached.get("trapped_oi_regime", st.get("trapped_oi_regime", "NONE")),
+                "spot_perp_regime": dv_cached.get("spot_perp_regime", st.get("spot_perp_regime", "NEUTRAL")),
+                "smart_money_bias": dv_cached.get("smart_money_bias", st.get("smart_money_bias", "BALANCED")),
+                "btc_change_5m_pct": btc_5m_m,
+                "btc_change_15m_pct": btc_15m_m,
+                "rs_5m_vs_btc": 0.0 if sym == "BTCUSDT" else round(coin_5m_m - btc_5m_m, 3),
+                "rs_15m_vs_btc": 0.0 if sym == "BTCUSDT" else round(coin_15m_m - btc_15m_m, 3),
+            }
+            if self.multi_ex is not None:
+                eval_st["multi_exchange"] = self.multi_ex.get_symbol_consensus(sym, eval_st, now_s=now_s)
+            verdict = evaluate_liquid_major_mover(eval_st, micro=micro, min_vol_usdt=eff_min_vol)
             if sym in self.learner.quarantined_symbols:
                 verdict = {**verdict, "score": max(0, int(verdict["score"]) - 4)}
             if verdict["direction"] == "NEUTRAL" or verdict["score"] < 68:
@@ -1656,8 +2429,20 @@ class MarketDirectionalMoverEngine:
                 "vol_surge_mult": round(max(float(st.get("vol_pace_5m_mult", 1.0) or 1.0), float(mc.get("rvol_5m", 1.0))), 2),
                 "taker_buy_pct": round(disp_tb, 1),
                 "funding_rate_pct": round(float(st.get("funding_rate_pct", 0.0) or 0.0), 4),
-                "oi_delta_15m_pct": round(float(st.get("oi_delta_15m_pct", 0.0) or 0.0), 2),
-                "oi_delta_1h_pct": round(float(st.get("oi_delta_1h_pct", 0.0) or 0.0), 2),
+                "oi_delta_15m_pct": round(float(eval_st.get("oi_delta_15m_pct", 0.0) or 0.0), 2),
+                "oi_delta_1h_pct": round(float(eval_st.get("oi_delta_1h_pct", 0.0) or 0.0), 2),
+                "rs_15m_vs_btc": eval_st["rs_15m_vs_btc"],
+                "basis_pct": verdict.get("basis_pct", 0.0),
+                "basis_badge": verdict.get("basis_badge", ""),
+                "htf_sky_badge": verdict.get("htf_sky_badge", ""),
+                "htf_wall_blocked": bool(verdict.get("htf_wall_blocked", False)),
+                "whale_ticket_mult": verdict.get("whale_ticket_mult", 1.0),
+                "whale_block_badge": verdict.get("whale_block_badge", ""),
+                "cross_ex_regime": verdict.get("cross_ex_regime", "NEUTRAL"),
+                "cross_ex_badge": verdict.get("cross_ex_badge", ""),
+                "venue_count": verdict.get("venue_count", 1),
+                "global_oi_usdt": verdict.get("global_oi_usdt", 0.0),
+                "hyperliquid_oi_usdt": verdict.get("hyperliquid_oi_usdt", 0.0),
             }
             if is_long:
                 long_rows.append(row)

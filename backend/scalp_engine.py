@@ -508,6 +508,31 @@ def generate_scalp_verdict(
         short_micro -= 8
         notes.append(f"Top-10 Book Bid-Heavy Headwind ({ob_metrics.get('bid_share_pct', 50):.0f}% Bids)")
 
+    # v4.8 Real-Time @aggTrade Whale Sweep Prints & Order-Book Wall Eating vs Spoof Pulling!
+    wall_ev = str(ob_metrics.get("wall_event", "NONE"))
+    whale_bias = str(ob_metrics.get("whale_tape_bias", "BALANCED"))
+    if wall_ev == "ASK_WALL_EATEN":
+        long_micro += 6
+        short_micro -= 4
+        notes.insert(0, "🐋 Overhead Ask Wall Eaten by Aggressive Whale Buys")
+    elif wall_ev == "BID_WALL_EATEN":
+        short_micro += 6
+        long_micro -= 4
+        notes.insert(0, "🐋 Support Bid Wall Eaten by Aggressive Whale Sells")
+    elif wall_ev == "BID_WALL_SPOOF_PULLED":
+        long_micro -= 5
+        notes.append("⚠️ Spoof Bid Wall Pulled Without Fill")
+    elif wall_ev == "ASK_WALL_SPOOF_PULLED":
+        short_micro -= 5
+        notes.append("⚠️ Spoof Ask Wall Pulled Without Fill")
+
+    if whale_bias == "WHALE_SWEEPING_ASKS":
+        long_micro += 5
+        notes.append(f"🐋 Live Whale Ask Sweeps (+${float(ob_metrics.get('whale_net_flow_60s_usd', 0)):,.0f}/60s)")
+    elif whale_bias == "WHALE_DUMPING_BIDS":
+        short_micro += 5
+        notes.append(f"🐋 Live Whale Bid Dumps (${float(ob_metrics.get('whale_net_flow_60s_usd', 0)):,.0f}/60s)")
+
     sweeps3 = st3.get("sweeps", [])
     if sweeps3:
         ls = sweeps3[-1]
@@ -1097,6 +1122,12 @@ class OnDemandScalpStreamManager:
         self.live_bar_agg_delta_usd: float = 0.0
         self.tape_buy_usd_60s: float = 0.0
         self.tape_sell_usd_60s: float = 0.0
+        self.whale_prints_60s: List[Dict[str, Any]] = []
+        self.recent_trades_3s: List[Tuple[float, float, float, str]] = []  # (ts_s, price, usd, side)
+        self._tracked_ask_wall: Optional[Tuple[float, float, float]] = None  # (price, usd, ts_s)
+        self._tracked_bid_wall: Optional[Tuple[float, float, float]] = None
+        self.last_wall_event: str = "NONE"
+        self.last_wall_event_ts: float = 0.0
 
         self.market_url: str = ""
         self.public_url: str = ""
@@ -1124,12 +1155,121 @@ class OnDemandScalpStreamManager:
         self.cvd_base_prior_bars = float(last_pt["value"]) - float(last_pt["delta"])
         self.live_bar_agg_delta_usd = float(last_pt["delta"])
 
+    def record_trade_and_check_whale(self, px: float, qty: float, is_buyer_maker: bool, now_s: Optional[float] = None) -> None:
+        ts = now_s if now_s is not None else time.time()
+        usd = px * qty
+        side = "SELL" if is_buyer_maker else "BUY"
+        if is_buyer_maker:
+            self.live_bar_agg_delta_usd -= usd
+        else:
+            self.live_bar_agg_delta_usd += usd
+        self.recent_trades_3s = [t for t in self.recent_trades_3s if (ts - t[0]) <= 3.5]
+        self.recent_trades_3s.append((ts, px, usd, side))
+        min_w = 80_000.0 if self.symbol in ("BTCUSDT", "ETHUSDT") else 25_000.0
+        self.whale_prints_60s = [w for w in self.whale_prints_60s if (ts - float(w["ts_s"])) <= 60.0]
+        if usd >= min_w:
+            self.whale_prints_60s.append({"ts_s": ts, "price": px, "usd": usd, "side": side})
+
+    def update_depth_and_detect_wall_action(
+        self,
+        bids: List[Tuple[float, float]],
+        asks: List[Tuple[float, float]],
+        now_s: Optional[float] = None,
+    ) -> str:
+        """Distinguish real Order-Book Wall Eating (breakout/breakdown) from Spoof Wall Pulling (trap)."""
+        ts = now_s if now_s is not None else time.time()
+        self.bids_10 = bids[:10]
+        self.asks_10 = asks[:10]
+        if self.bids_10 and self.best_bid <= 0:
+            self.best_bid = self.bids_10[0][0]
+        if self.asks_10 and self.best_ask <= 0:
+            self.best_ask = self.asks_10[0][0]
+
+        def _dominant_wall(levels: List[Tuple[float, float]]) -> Optional[Tuple[float, float]]:
+            if len(levels) < 3:
+                return None
+            notional = [(p, p * q) for p, q in levels if p > 0 and q > 0]
+            if len(notional) < 3:
+                return None
+            vals = sorted(u for _, u in notional)
+            med = max(vals[len(vals) // 2], 1.0)
+            top_p, top_u = max(notional, key=lambda x: x[1])
+            if top_u >= max(25_000.0, med * 2.8):
+                return (top_p, top_u)
+            return None
+
+        # Check previously tracked Ask Wall
+        if self._tracked_ask_wall is not None:
+            wp, wu, wts = self._tracked_ask_wall
+            if (ts - wts) <= 20.0:
+                rem_u = sum(p * q for p, q in self.asks_10 if abs(p - wp) / max(wp, 1e-12) <= 0.0004)
+                if rem_u < wu * 0.35:
+                    traded_buy_u = sum(
+                        u for t_s, t_p, u, sd in self.recent_trades_3s
+                        if (ts - t_s) <= 3.5 and sd == "BUY" and t_p >= wp * 0.9996
+                    )
+                    if traded_buy_u >= wu * 0.28:
+                        self.last_wall_event = "ASK_WALL_EATEN"
+                        self.last_wall_event_ts = ts
+                    elif traded_buy_u <= wu * 0.08 and self.best_ask > 0 and self.best_ask <= wp * 1.001:
+                        self.last_wall_event = "ASK_WALL_SPOOF_PULLED"
+                        self.last_wall_event_ts = ts
+                    self._tracked_ask_wall = None
+
+        # Check previously tracked Bid Wall
+        if self._tracked_bid_wall is not None:
+            wp_b, wu_b, wts_b = self._tracked_bid_wall
+            if (ts - wts_b) <= 20.0:
+                rem_ub = sum(p * q for p, q in self.bids_10 if abs(p - wp_b) / max(wp_b, 1e-12) <= 0.0004)
+                if rem_ub < wu_b * 0.35:
+                    traded_sell_u = sum(
+                        u for t_s, t_p, u, sd in self.recent_trades_3s
+                        if (ts - t_s) <= 3.5 and sd == "SELL" and t_p <= wp_b * 1.0004
+                    )
+                    if traded_sell_u >= wu_b * 0.28:
+                        self.last_wall_event = "BID_WALL_EATEN"
+                        self.last_wall_event_ts = ts
+                    elif traded_sell_u <= wu_b * 0.08 and self.best_bid > 0 and self.best_bid >= wp_b * 0.999:
+                        self.last_wall_event = "BID_WALL_SPOOF_PULLED"
+                        self.last_wall_event_ts = ts
+                    self._tracked_bid_wall = None
+
+        dom_a = _dominant_wall(self.asks_10)
+        if dom_a is not None:
+            self._tracked_ask_wall = (dom_a[0], dom_a[1], ts)
+        dom_b = _dominant_wall(self.bids_10)
+        if dom_b is not None:
+            self._tracked_bid_wall = (dom_b[0], dom_b[1], ts)
+
+        if (ts - self.last_wall_event_ts) > 25.0:
+            self.last_wall_event = "NONE"
+        return self.last_wall_event
+
     def get_live_microstructure(self) -> Dict[str, Any]:
+        now_s = time.time()
         ob = evaluate_orderbook_and_spread(self.best_bid, self.best_ask, self.bids_10, self.asks_10)
+        active_w = [w for w in self.whale_prints_60s if (now_s - float(w["ts_s"])) <= 60.0]
+        w_buy = sum(float(w["usd"]) for w in active_w if w["side"] == "BUY")
+        w_sell = sum(float(w["usd"]) for w in active_w if w["side"] == "SELL")
+        w_buy_n = sum(1 for w in active_w if w["side"] == "BUY")
+        w_sell_n = sum(1 for w in active_w if w["side"] == "SELL")
+        w_net = w_buy - w_sell
+        if (w_buy_n >= 2 or w_buy >= 60_000.0) and w_net >= 40_000.0 and w_buy >= w_sell * 1.5:
+            w_bias = "WHALE_SWEEPING_ASKS"
+        elif (w_sell_n >= 2 or w_sell >= 60_000.0) and w_net <= -40_000.0 and w_sell >= w_buy * 1.5:
+            w_bias = "WHALE_DUMPING_BIDS"
+        else:
+            w_bias = "BALANCED"
+        wall_ev = self.last_wall_event if (now_s - self.last_wall_event_ts) <= 25.0 else "NONE"
         return {
             **ob,
             "cvd_live": round(self.cvd_base_prior_bars + self.live_bar_agg_delta_usd, 2),
             "bar_delta_live": round(self.live_bar_agg_delta_usd, 2),
+            "whale_buy_prints_60s": w_buy_n,
+            "whale_sell_prints_60s": w_sell_n,
+            "whale_net_flow_60s_usd": round(w_net, 0),
+            "whale_tape_bias": w_bias,
+            "wall_event": wall_ev,
             "current_bar_time": self.current_bar_open_sec,
             "is_streaming": self.is_running,
             "market_url": self.market_url,
@@ -1154,6 +1294,11 @@ class OnDemandScalpStreamManager:
             self.cvd_base_prior_bars = 0.0
             self.current_bar_open_sec = 0
             self.live_bar_agg_delta_usd = 0.0
+            self.whale_prints_60s = []
+            self.recent_trades_3s = []
+            self._tracked_ask_wall = None
+            self._tracked_bid_wall = None
+            self.last_wall_event = "NONE"
         self._stop_evt.clear()
         self.is_running = True
         logger.info("Activating Tab 2 On-Demand Scalp Streams for %s", sym)
@@ -1229,10 +1374,7 @@ class OnDemandScalpStreamManager:
                                 # m == True => buyer is market maker => aggressive SELL
                                 # m == False => buyer is taker => aggressive BUY
                                 is_buyer_maker = bool(data.get("m", False))
-                                if is_buyer_maker:
-                                    self.live_bar_agg_delta_usd -= usd
-                                else:
-                                    self.live_bar_agg_delta_usd += usd
+                                self.record_trade_and_check_whale(px, qty, is_buyer_maker)
                         elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
                             break
                 finally:
@@ -1275,12 +1417,10 @@ class OnDemandScalpStreamManager:
                                 self.frame_counts["depth10"] += 1
                                 b_raw = data.get("b", data.get("bids", []))
                                 a_raw = data.get("a", data.get("asks", []))
-                                self.bids_10 = [(float(p), float(q)) for p, q in b_raw[:10]]
-                                self.asks_10 = [(float(p), float(q)) for p, q in a_raw[:10]]
-                                if self.bids_10 and self.best_bid <= 0:
-                                    self.best_bid = self.bids_10[0][0]
-                                if self.asks_10 and self.best_ask <= 0:
-                                    self.best_ask = self.asks_10[0][0]
+                                self.update_depth_and_detect_wall_action(
+                                    [(float(p), float(q)) for p, q in b_raw[:10]],
+                                    [(float(p), float(q)) for p, q in a_raw[:10]],
+                                )
                         elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
                             break
                 finally:

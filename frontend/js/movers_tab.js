@@ -167,6 +167,30 @@
       const navCnt = document.getElementById('nav-mov-count');
       if (navCnt) navCnt.textContent = combined.length;
 
+      // v4.8 Institutional Market Regime Banner & Live Persistent Mover Win-Rate Proof Strip
+      let guardStrip = document.getElementById('mov-v48-guard-strip');
+      if (!guardStrip && longBox.parentElement?.parentElement) {
+        guardStrip = document.createElement('div');
+        guardStrip.id = 'mov-v48-guard-strip';
+        guardStrip.className = 'mono';
+        guardStrip.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin:0 0 8px 0;padding:6px 10px;border-radius:6px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);font-size:11.5px';
+        longBox.parentElement.parentElement.insertBefore(guardStrip, longBox.parentElement.parentElement.firstChild);
+      }
+      if (guardStrip) {
+        const mg = this.payload.market_guard || {};
+        const mp = this.payload.mover_performance || {};
+        const mex = this.payload.multi_exchange || {};
+        const venuesTag = Number(mex.active_venues || 1) >= 2 ? ` • 🌐 ${mex.active_venues}-EX Global Feed (BIN+BYB+OKX+HL)` : '';
+        const bannerHtml = mg.banner
+          ? `<span style="color:#f0b90b;font-weight:700">${mg.banner}${venuesTag}</span>`
+          : `<span class="muted">🟢 BTC 15m ${Number(mg.btc_change_15m_pct || 0) >= 0 ? '+' : ''}${Number(mg.btc_change_15m_pct || 0).toFixed(2)}% • Normal Regime${venuesTag}</span>`;
+        const perfHtml =
+          Number(mp.resolved_trades || 0) > 0
+            ? `<span>📊 Live Mover Proof: <strong class="${Number(mp.win_rate_pct || 0) >= 50 ? 'bull-txt' : 'bear-txt'}">${Number(mp.win_rate_pct || 0).toFixed(1)}% WR</strong> (${mp.wins}W/${mp.losses}L • <strong class="${Number(mp.net_r || 0) >= 0 ? 'bull-txt' : 'bear-txt'}">${Number(mp.net_r || 0) >= 0 ? '+' : ''}${Number(mp.net_r || 0).toFixed(2)}R</strong>) • ${mp.active_tracked || 0} Tracked</span>`
+            : `<span class="muted">📊 Live Outcome Tracker: ${mp.active_tracked || 0} setups armed/in-trade</span>`;
+        guardStrip.innerHTML = `${bannerHtml}${perfHtml}`;
+      }
+
       const longWrap = document.getElementById('mov-col-long-wrap');
       const shortWrap = document.getElementById('mov-col-short-wrap');
       if (longWrap && shortWrap) {
@@ -238,14 +262,39 @@
       const oiDeltaTxt = Math.abs(oi1h) >= 0.1 ? ` (${oi1h >= 0 ? '+' : ''}${oi1h.toFixed(1)}% OI)` : '';
       const preTag = r.is_pre_pump ? '<span class="tf-badge" style="color:#00f5d4;border-color:rgba(0,245,212,0.5)">🐋 EARLY PRE-PUMP</span>' : '';
       const microTag = Number(r.min_notional || 5) <= 6 ? '<span class="tf-badge" style="color:#0ecb81">$10-SLOT OK</span>' : '';
+      const rs15 = Number(r.rs_15m_vs_btc || 0);
+      const rsTag =
+        Math.abs(rs15) >= 0.4
+          ? `<span class="tf-badge" style="color:${rs15 > 0 ? '#0ecb81' : '#f6465d'}">RS ${rs15 > 0 ? '+' : ''}${rs15.toFixed(1)}% vs BTC</span>`
+          : '';
+      const htfTag = r.htf_sky_badge
+        ? `<span class="tf-badge" style="color:${r.htf_wall_blocked ? '#f0b90b' : '#0ecb81'}">${r.htf_sky_badge}</span>`
+        : '';
+      const basisTag = r.basis_badge ? `<span class="tf-badge">${r.basis_badge}</span>` : '';
+      const blockTag = r.whale_block_badge
+        ? `<span class="tf-badge" style="color:#00f5d4">${r.whale_block_badge}</span>`
+        : '';
+      const crossExTag = r.cross_ex_badge
+        ? `<span class="tf-badge" style="color:#38bdf8;border-color:rgba(56,189,248,0.45)">${r.cross_ex_badge}</span>`
+        : '';
+      const dispOiVal = Number(r.global_oi_usdt || 0) > Number(r.open_interest_usdt || 0) && Number(r.venue_count || 1) >= 2
+        ? `${r.venue_count}-EX OI ${fmtUsdShort(r.global_oi_usdt)}`
+        : r.open_interest_usdt > 0
+        ? `OI ${fmtUsdShort(r.open_interest_usdt)}`
+        : '';
 
       return `<article class="sqz-board-card ${isLong ? 'long-card' : 'short-card'} ${stgClass}">
         <div class="sqz-card-hdr">
-          <div class="sqz-sym-row">
+          <div class="sqz-sym-row" style="flex-wrap:wrap">
             <span class="sqz-score-badge ${isLong ? 'long' : 'short'}">${r.score}</span>
             <strong class="mono" style="font-size:13.5px">${r.symbol}</strong>
             <span class="side-tag ${isLong ? 'bull' : 'bear'}">${isLong ? '🟢 WILL GO LONG' : '🔴 WILL GO SHORT'}</span>
             ${preTag}
+            ${crossExTag}
+            ${rsTag}
+            ${htfTag}
+            ${basisTag}
+            ${blockTag}
             ${microTag}
           </div>
           <span class="sqz-stage-tag ${stgClass}">${r.badge}</span>
@@ -272,7 +321,7 @@
 
         <div class="sqz-metrics-grid mono">
           <div><span class="k">1m / 5m / 15m Velocity</span><strong class="v ${c5 >= 0 ? 'bull-txt' : 'bear-txt'}">${c1 >= 0 ? '+' : ''}${c1}% / ${c5 >= 0 ? '+' : ''}${c5}% / ${c15 >= 0 ? '+' : ''}${c15}%</strong></div>
-          <div><span class="k">Vol Surge / 24h Vol / OI</span><strong class="v accent-txt">${Number(r.vol_surge_mult || 1).toFixed(1)}x • ${fmtUsdShort(r.quote_volume_24h)}${r.open_interest_usdt > 0 ? ' • OI ' + fmtUsdShort(r.open_interest_usdt) + oiDeltaTxt : oiDeltaTxt}</strong></div>
+          <div><span class="k">Vol Surge / 24h Vol / OI</span><strong class="v accent-txt">${Number(r.vol_surge_mult || 1).toFixed(1)}x • ${fmtUsdShort(r.quote_volume_24h)}${dispOiVal ? ' • ' + dispOiVal + oiDeltaTxt : oiDeltaTxt}</strong></div>
           <div><span class="k">Taker Tape Flow</span><strong class="v ${tb >= 52 ? 'bull-txt' : tb <= 48 ? 'bear-txt' : ''}">${tb.toFixed(0)}% Buy / ${(100 - tb).toFixed(0)}% Sell</strong></div>
           <div><span class="k">AI Win Prob • E[R]</span><strong class="v bull-txt">${r.win_prob_pct}% • ${r.expected_r >= 0 ? '+' : ''}${r.expected_r}R</strong></div>
         </div>
