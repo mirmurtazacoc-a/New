@@ -133,6 +133,7 @@
     _matchesFilter(r) {
       if (this.searchQuery && !r.symbol.includes(this.searchQuery)) return false;
       if (this.minVol > 0 && Number(r.quote_volume_24h || 0) > 0 && Number(r.quote_volume_24h || 0) < this.minVol) return false;
+      if (this.filter === 'CONTINUOUS_TREND') return Boolean(r.is_continuous_trend) || r.stage === 'CONTINUOUS_TREND';
       if (this.filter === 'PRE_PUMP') return Boolean(r.is_pre_pump);
       if (this.filter === 'IGNITING_NOW') return r.stage === 'IGNITING_NOW';
       if (this.filter === 'GETTING_READY') return r.stage === 'GETTING_READY';
@@ -181,9 +182,11 @@
         const mp = this.payload.mover_performance || {};
         const mex = this.payload.multi_exchange || {};
         const venuesTag = Number(mex.active_venues || 1) >= 2 ? ` • 🌐 ${mex.active_venues}-EX Global Feed (BIN+BYB+OKX+HL)` : '';
+        const contCnt = combined.filter((r) => r.is_continuous_trend || r.stage === 'CONTINUOUS_TREND').length;
+        const contPart = ` • <span style="color:#00f5d4">🌊 ${contCnt} Continuous Trends</span>`;
         const bannerHtml = mg.banner
-          ? `<span style="color:#f0b90b;font-weight:700">${mg.banner}${venuesTag}</span>`
-          : `<span class="muted">🟢 BTC 15m ${Number(mg.btc_change_15m_pct || 0) >= 0 ? '+' : ''}${Number(mg.btc_change_15m_pct || 0).toFixed(2)}% • Normal Regime${venuesTag}</span>`;
+          ? `<span style="color:#f0b90b;font-weight:700">${mg.banner}${venuesTag}${contPart}</span>`
+          : `<span class="muted">🟢 BTC 15m ${Number(mg.btc_change_15m_pct || 0) >= 0 ? '+' : ''}${Number(mg.btc_change_15m_pct || 0).toFixed(2)}% • Anti-Chop Hysteresis Active${venuesTag}${contPart}</span>`;
         const perfHtml =
           Number(mp.resolved_trades || 0) > 0
             ? `<span>📊 Live Mover Proof: <strong class="${Number(mp.win_rate_pct || 0) >= 50 ? 'bull-txt' : 'bear-txt'}">${Number(mp.win_rate_pct || 0).toFixed(1)}% WR</strong> (${mp.wins}W/${mp.losses}L • <strong class="${Number(mp.net_r || 0) >= 0 ? 'bull-txt' : 'bear-txt'}">${Number(mp.net_r || 0) >= 0 ? '+' : ''}${Number(mp.net_r || 0).toFixed(2)}R</strong>) • ${mp.active_tracked || 0} Tracked</span>`
@@ -253,7 +256,12 @@
 
     _renderCard(r, isLong) {
       const p = r.price_precision ?? 4;
-      const stgClass = r.stage === 'IGNITING_NOW' ? 'firing' : r.stage === 'GETTING_READY' ? 'ready' : 'exhausted';
+      const stgClass =
+        r.stage === 'CONTINUOUS_TREND' || r.stage === 'IGNITING_NOW'
+          ? 'firing'
+          : r.stage === 'GETTING_READY'
+          ? 'ready'
+          : 'exhausted';
       const c1 = Number(r.change_1m_pct || 0);
       const c5 = Number(r.change_5m_pct || 0);
       const c15 = Number(r.change_15m_pct || 0);
@@ -261,6 +269,15 @@
       const oi1h = Number(r.oi_delta_1h_pct || r.oi_delta_15m_pct || 0);
       const oiDeltaTxt = Math.abs(oi1h) >= 0.1 ? ` (${oi1h >= 0 ? '+' : ''}${oi1h.toFixed(1)}% OI)` : '';
       const preTag = r.is_pre_pump ? '<span class="tf-badge" style="color:#00f5d4;border-color:rgba(0,245,212,0.5)">🐋 EARLY PRE-PUMP</span>' : '';
+      const contTag = r.continuity_badge
+        ? `<span class="tf-badge" style="color:#2aff9e;border-color:rgba(42,255,158,0.45)">${r.continuity_badge}</span>`
+        : '';
+      const heldMin = Number(r.held_minutes || 0);
+      const mvSpot = Number(r.move_since_spotted_pct || 0);
+      const heldTag =
+        heldMin >= 1.0
+          ? `<span class="tf-badge" style="color:#93c5fd">⏱️ Held ${Math.round(heldMin)}m (${mvSpot >= 0 ? '+' : ''}${mvSpot.toFixed(2)}%)</span>`
+          : '';
       const microTag = Number(r.min_notional || 5) <= 6 ? '<span class="tf-badge" style="color:#0ecb81">$10-SLOT OK</span>' : '';
       const rs15 = Number(r.rs_15m_vs_btc || 0);
       const rsTag =
@@ -295,6 +312,8 @@
             <strong class="mono" style="font-size:13.5px">${r.symbol}</strong>
             <span class="side-tag ${isLong ? 'bull' : 'bear'}">${isLong ? '🟢 WILL GO LONG' : '🔴 WILL GO SHORT'}</span>
             ${preTag}
+            ${contTag}
+            ${heldTag}
             ${sectorTag}
             ${rotTag}
             ${crossExTag}

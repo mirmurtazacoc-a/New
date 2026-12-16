@@ -487,9 +487,22 @@ def _apply_institutional_post_overlays(
     # 7) Learned Setup-Type Self-Calibration Shift
     sc += int(st.get("setup_calibration_shift", 0) or 0)
 
+    er_val = float(mc.get("er_12", 0.0) or 0.0) if "er_12" in mc else 0.0
+    bars_held = int(mc.get("bars_above_e21_8", 0) if is_long else mc.get("bars_below_e21_8", 0)) if "er_12" in mc else 0
+    cont_pct = min(99, int(round(er_val * 65.0 + (bars_held / 8.0) * 35.0))) if "er_12" in mc else 0
+    cont_badge = ""
+    if winner.get("stage") == "CONTINUOUS_TREND" or (cont_pct >= 58 and bars_held >= 6):
+        side_sym = ">" if is_long else "<"
+        cont_badge = f"🌊 {bars_held}/8 Bars {side_sym} EMA21 • {int(round(er_val * 100))}% Smooth"
+
     out = dict(winner)
     out["score"] = max(0, min(99, sc))
     out["readiness_pct"] = max(0, min(99, sc))
+    out["continuity_pct"] = cont_pct
+    out["bars_on_trend_8"] = bars_held
+    out["continuity_badge"] = cont_badge
+    out["chg_30m_pct"] = round(float(mc.get("k_chg_30m", 0.0) or 0.0), 2)
+    out["chg_1h_pct"] = round(float(mc.get("k_chg_1h", 0.0) or 0.0), 2)
     out["sector"] = classify_coin_sector(sym_s)
     out["alt_rotation_regime"] = rot_reg
     out["alt_rotation_badge"] = rot_badge
@@ -613,6 +626,23 @@ def evaluate_directional_mover(
     coil_bot_prox = bool(mc.get("coil_pressing_low", False))
     ema21_stretch_atr = float(mc.get("ema21_stretch_atr", 0.0) or 0.0)
 
+    # v5.1 Multi-Candle Trend Continuity & Anti-Sawtooth Chop Physics (from 96x5m klines)
+    has_kline_continuity = "er_12" in mc
+    er_6 = float(mc.get("er_6", 0.42) or 0.42)
+    er_12 = float(mc.get("er_12", 0.42) or 0.42)
+    k_chg_30m = float(mc.get("k_chg_30m", chg15m) or 0.0)
+    k_chg_1h = float(mc.get("k_chg_1h", k_chg_30m) or 0.0)
+    sustained_buy_pct_12 = float(mc.get("sustained_buy_pct_12", sustained_buy_pct) or sustained_buy_pct)
+    sustained_sell_pct_12 = 100.0 - sustained_buy_pct_12
+    bars_above_e21_8 = int(mc.get("bars_above_e21_8", 6 if ema_bull else 2))
+    bars_below_e21_8 = int(mc.get("bars_below_e21_8", 6 if ema_bear else 2))
+    green_bars_6 = int(mc.get("green_bars_6", 4 if chg15m > 0 else 2))
+    red_bars_6 = int(mc.get("red_bars_6", 4 if chg15m < 0 else 2))
+    chop_alternations_6 = int(mc.get("chop_alternations_6", 2))
+    e21_slope_30m_pct = float(mc.get("e21_slope_30m_pct", 0.25 if ema_bull else (-0.25 if ema_bear else 0.0)) or 0.0)
+    ema_ribbon_bull = bool(mc.get("ema_ribbon_bull", ema_bull))
+    ema_ribbon_bear = bool(mc.get("ema_ribbon_bear", ema_bear))
+
     rs_5m = float(st.get("rs_5m_vs_btc", 0.0) or 0.0)
     rs_15m = float(st.get("rs_15m_vs_btc", 0.0) or 0.0)
     btc_5m = float(st.get("btc_change_5m_pct", 0.0) or 0.0)
@@ -629,6 +659,18 @@ def evaluate_directional_mover(
     # Block dead/frozen ghost tickers (1 random $10 trade on an inactive perp) without blocking real small-cap awakenings!
     if "quote_volume_24h" in st and 0 < vol24 < 120_000.0 and trades_recent_3 < 15 and eff_vol_mult < 1.8:
         return neutral
+
+    # v5.1 Hard Anti-Sawtooth Chop Veto: eliminate back-and-forth green/red whipsaw coins unless coiling tightly with real OI/Whale flow!
+    if has_kline_continuity:
+        is_sawtooth_chop = er_12 < 0.20 and er_6 < 0.24 and chop_alternations_6 >= 4
+        is_whipsaw_noise = bool(mc.get("two_sided_whipsaw_bar", False)) and er_12 < 0.26
+        has_whale_coil_override = (
+            (comp_ratio <= 0.68 and (oi_d1h >= 1.8 or oi_d15m >= 0.9 or bull_cvd_abs or bear_cvd_exh))
+            or spring_long
+            or utad_short
+        )
+        if (is_sawtooth_chop or is_whipsaw_noise) and not has_whale_coil_override:
+            return neutral
 
     sq_phase = str((st.get("squeeze_intel") or {}).get("phase", "NEUTRAL"))
     # Directional trap vetoes: never buy blow-off tops / active long-liquidation cascades, never short rocket short-squeezes!
@@ -785,6 +827,63 @@ def evaluate_directional_mover(
         )
 
     # ------------------------------------------------------------------
+    # 1A. 🌊 CONTINUOUS MULTI-CANDLE LONG TREND (Sustained Smooth Institutional Staircase — Zero Chop!)
+    # ------------------------------------------------------------------
+    # Note: Smooth low-wick staircases naturally pin RSI high (70-92) and shrink ATR; guard blow-off tops via % stretch & single-bar pace!
+    ema21_px_ref = float(mc.get("ema21", 0.0) or 0.0)
+    ema21_dist_pct = (abs(px - ema21_px_ref) / ema21_px_ref * 100.0) if (ema21_px_ref > 0 and px > 0) else 0.0
+    not_parabolic_climax_long = (
+        chg24h < 42.0
+        and k_5m_cur <= 1.55
+        and k_chg_1h <= 8.5
+        and ema21_dist_pct <= 4.2
+        and not (chg24h >= 28.0 and rsi5 >= 84.0)
+    )
+    if (
+        has_kline_continuity
+        and not veto_long_trap
+        and not_parabolic_climax_long
+        and chg15m >= 0.22
+        and k_chg_30m >= 0.45
+        and k_chg_1h >= 0.80
+        and k_5m_cur >= -0.32
+        and above_vwap
+        and (ema_ribbon_bull or ema_bull)
+        and e21_slope_30m_pct >= 0.14
+        and (er_12 >= 0.36 or er_6 >= 0.44)
+        and bars_above_e21_8 >= 6
+        and green_bars_6 >= 4
+        and chop_alternations_6 <= 3
+        and (max(sustained_buy_pct, sustained_buy_pct_12) >= 51.5 or oi_d1h >= 0.8)
+        and rsi5 >= 42.0
+        and not upper_wick_rej
+        and not utad_short
+    ):
+        flow_b12 = max(sustained_buy_pct, sustained_buy_pct_12)
+        sc = 72
+        sc += min(10, int(er_12 * 14.0))
+        sc += min(7, int(max(0.0, k_chg_1h - 0.8) * 2.2))
+        sc += 4 if bars_above_e21_8 >= 7 else 2
+        sc += 4 if flow_b12 >= 53.2 else (2 if flow_b12 >= 51.8 else 0)
+        sc += 3 if oi_d1h >= 1.0 else 0
+        sc += 3 if rs_alpha_long else (-4 if passive_beta_long else 0)
+        candidates.append(
+            {
+                "direction": "LONG",
+                "stage": "CONTINUOUS_TREND",
+                "setup_type": "CONTINUOUS_TREND_LONG",
+                "badge": "🌊 CONTINUOUS LONG",
+                "score": min(98, sc),
+                "readiness_pct": min(97, sc),
+                "reason": (
+                    f"Smooth 1h {k_chg_1h:+.1f}% (30m {k_chg_30m:+.1f}%) • "
+                    f"{bars_above_e21_8}/8 Bars > EMA21 ({int(round(er_12 * 100))}% Smooth) • {flow_b12:.0f}% Buyers"
+                ),
+                "playbook": "CONTINUOUS UPTREND: Enter LONG on shallow 5m EMA9/21 pullback pocket; trail stop below rising EMA21 spine.",
+            }
+        )
+
+    # ------------------------------------------------------------------
     # 1. ⚡ IGNITING LONG NOW (Catches Fresh Gems, Multi-Wave Leaders, AND High-Force Breakouts Reclaiming From Below VWAP!)
     # ------------------------------------------------------------------
     fresh_up_vel = (
@@ -799,14 +898,16 @@ def evaluate_directional_mover(
         or (brk_up_5m and chg5m_up >= 0.85 and eff_buy_pct >= 53.8)
         or (chg5m_up >= 1.30 and chg15m >= 0.85 and eff_buy_pct >= 54.0 and eff_vol_mult >= 1.45)
     )
+    clv_ok_long = (not has_kline_continuity) or clv_last >= 0.46 or k_5m_impulse >= 1.40
     healthy_long_structure = (
         chg24h < 75.0
         and rsi5 < 83.0
+        and clv_ok_long
         and not upper_wick_rej
         and not utad_short
         and (off_hi >= -11.0 or pos24 >= 55.0 or brk_up_5m or chg5m_up >= 1.30)
     )
-    buyer_backed = eff_buy_pct >= 51.5 or eff_vol_mult >= 1.40 or s_liq >= 3000.0
+    buyer_backed = (eff_buy_pct >= 51.8 and sustained_buy_pct >= 50.5) or eff_vol_mult >= 1.45 or s_liq >= 3000.0
     if not veto_long_trap and fresh_up_vel and vwap_or_force_reclaim_long and healthy_long_structure and buyer_backed:
         sc = 65
         sc += min(15, int(chg5m_up * 4.2 + max(0.0, chg1m) * 3.5))
@@ -817,6 +918,11 @@ def evaluate_directional_mover(
         sc += 4 if fund <= 0.012 else 0
         sc += 4 if rs_alpha_long else (-5 if passive_beta_long else 0)
         sc += 3 if clv_last >= 0.72 else 0
+        if has_kline_continuity:
+            if er_12 >= 0.36 and bars_above_e21_8 >= 6:
+                sc += 4
+            elif k_chg_1h <= -1.50 and not (brk_up_5m and eff_vol_mult >= 1.80):
+                sc -= 9
         # Late-chase exhaustion penalty so climax spikes don't outrank fresh early breakouts!
         if ema21_stretch_atr >= 2.2 or rsi5 >= 75.0 or chg5m_up >= 3.2:
             sc -= 10
@@ -843,16 +949,15 @@ def evaluate_directional_mover(
         )
 
     # ------------------------------------------------------------------
-    # 2. 🔋 COILING / BULL-FLAG FOR LONG (Catches Pre-Breakout Coils & Hot Leader Bull Flags like IDOL!)
+    # 2. 🔋 COILING / BULL-FLAG FOR LONG (De-Noised: Requires Real Tight Coil or Hot-Leader Flag + Sustained Buyer Flow!)
     # ------------------------------------------------------------------
-    coiling_near_highs = 56.0 <= pos24 <= 96.0 and above_vwap and -1.20 <= chg15m <= 3.20 and chg24h < 78.0
+    coiling_near_highs = 58.0 <= pos24 <= 99.8 and above_vwap and -0.95 <= chg15m <= 3.20 and chg24h < 78.0
     is_hot_leader_flag = chg24h >= 14.0 and vol24 >= 10_000_000.0 and pos24 >= 65.0 and ema_bull and k_5m_cur >= -0.60
     stealth_accumulation = (
         is_hot_leader_flag
-        or (comp_ratio <= 0.80 and (eff_buy_pct >= 51.5 or ema_bull))
-        or (eff_buy_pct >= 53.5 and eff_vol_mult >= 1.20 and chg5m_up >= 0.12)
-        or (fund <= -0.015 and chg5m_up >= 0.0)
-        or (oi_d1h >= 1.0 and chg5m_up >= 0.08 and eff_buy_pct >= 50.8)
+        or (comp_ratio <= 0.78 and ema_bull and max(eff_buy_pct, sustained_buy_pct) >= 52.0)
+        or (comp_ratio <= 0.82 and eff_buy_pct >= 54.0 and eff_vol_mult >= 1.25 and chg5m_up >= 0.15)
+        or (comp_ratio <= 0.82 and oi_d1h >= 1.2 and chg5m_up >= 0.08 and max(eff_buy_pct, sustained_buy_pct) >= 51.5)
     )
     if not veto_long_trap and coiling_near_highs and stealth_accumulation and rsi5 < 76.0:
         sc = 61
@@ -884,9 +989,15 @@ def evaluate_directional_mover(
         )
 
     # ------------------------------------------------------------------
-    # 3. 🌱 SWEEP & RECLAIM LONG (Closes -6%..-2.2% & 28%..48% Range Bottom-Turn Dead Zone!)
+    # 3. 🌱 SWEEP & RECLAIM LONG (De-Noised: Requires Real Volume/Spring Confirmation, Not Mild Mid-Day Drift)
     # ------------------------------------------------------------------
-    if not veto_long_trap and (chg24h <= -2.0 or pos24 <= 48.0) and chg5m_up >= 0.52 and chg15m >= 0.32 and (eff_buy_pct >= 52.5 or eff_vol_mult >= 1.45):
+    if (
+        not veto_long_trap
+        and (chg24h <= -2.0 or pos24 <= 46.0)
+        and chg5m_up >= 0.58
+        and chg15m >= 0.38
+        and ((eff_buy_pct >= 53.5 and eff_vol_mult >= 1.25) or eff_vol_mult >= 1.60 or spring_long)
+    ):
         sc = 64 + min(12, int(chg5m_up * 4.8)) + (6 if eff_buy_pct >= 55.0 else 2) + (5 if fund <= -0.01 else 0) + (3 if eff_vol_mult >= 1.6 else 0)
         candidates.append(
             {
@@ -905,15 +1016,18 @@ def evaluate_directional_mover(
     # 3B. 📈 TREND PULLBACK CONTINUATION LONG (Healthy Uptrend Dip Bounce in 28%-68% Range)
     # ------------------------------------------------------------------
     in_healthy_uptrend_dip = (
-        2.2 <= chg24h <= 34.0
+        2.5 <= chg24h <= 34.0
         and 28.0 <= pos24 <= 68.0
         and -7.5 <= off_hi <= -1.0
-        and 36.0 <= rsi5 <= 65.0
+        and 38.0 <= rsi5 <= 64.0
+        and ((not has_kline_continuity) or (er_12 >= 0.24 and k_chg_1h >= -0.45))
     )
     dip_buyers_stepping_in = (
-        chg5m_up >= 0.22
-        and chg15m >= -0.60
-        and (eff_buy_pct >= 51.2 or ema_bull or above_vwap)
+        chg5m_up >= 0.28
+        and chg15m >= -0.45
+        and above_vwap
+        and (ema_bull or bull_cvd_abs)
+        and eff_buy_pct >= 52.2
         and fund < 0.06
     )
     if in_healthy_uptrend_dip and dip_buyers_stepping_in:
@@ -937,6 +1051,60 @@ def evaluate_directional_mover(
         )
 
     # ------------------------------------------------------------------
+    # 4A. 🌊 CONTINUOUS MULTI-CANDLE SHORT TREND (Sustained Smooth Institutional Downtrend — Zero Chop!)
+    # ------------------------------------------------------------------
+    not_parabolic_climax_short = (
+        chg24h > -42.0
+        and k_5m_cur >= -1.55
+        and k_chg_1h >= -8.5
+        and ema21_dist_pct <= 4.2
+        and not (chg24h <= -28.0 and rsi5 <= 16.0)
+    )
+    if (
+        has_kline_continuity
+        and not veto_short_trap
+        and not_parabolic_climax_short
+        and chg15m <= -0.22
+        and k_chg_30m <= -0.45
+        and k_chg_1h <= -0.80
+        and k_5m_cur <= 0.32
+        and (not above_vwap)
+        and (ema_ribbon_bear or ema_bear)
+        and e21_slope_30m_pct <= -0.14
+        and (er_12 >= 0.36 or er_6 >= 0.44)
+        and bars_below_e21_8 >= 6
+        and red_bars_6 >= 4
+        and chop_alternations_6 <= 3
+        and (max(sustained_sell_pct, sustained_sell_pct_12) >= 51.5 or fund >= 0.014)
+        and rsi5 <= 58.0
+        and not lower_wick_spr
+        and not spring_long
+    ):
+        flow_s12 = max(sustained_sell_pct, sustained_sell_pct_12)
+        sc = 72
+        sc += min(10, int(er_12 * 14.0))
+        sc += min(7, int(max(0.0, abs(k_chg_1h) - 0.8) * 2.2))
+        sc += 4 if bars_below_e21_8 >= 7 else 2
+        sc += 4 if flow_s12 >= 53.2 else (2 if flow_s12 >= 51.8 else 0)
+        sc += 3 if fund >= 0.015 else 0
+        sc += 3 if rs_weak_short else (-4 if passive_beta_short else 0)
+        candidates.append(
+            {
+                "direction": "SHORT",
+                "stage": "CONTINUOUS_TREND",
+                "setup_type": "CONTINUOUS_TREND_SHORT",
+                "badge": "🌊 CONTINUOUS SHORT",
+                "score": min(98, sc),
+                "readiness_pct": min(97, sc),
+                "reason": (
+                    f"Smooth 1h {k_chg_1h:+.1f}% (30m {k_chg_30m:+.1f}%) • "
+                    f"{bars_below_e21_8}/8 Bars < EMA21 ({int(round(er_12 * 100))}% Smooth) • {flow_s12:.0f}% Sellers"
+                ),
+                "playbook": "CONTINUOUS DOWNTREND: Enter SHORT on 5m EMA9/21 lower-high bounce; trail stop above falling EMA21 spine.",
+            }
+        )
+
+    # ------------------------------------------------------------------
     # 4. 🩸 DUMPING SHORT NOW (Catches Fresh Breakdowns AND Sudden High-Volume Crashes Cracking From Above VWAP!)
     # ------------------------------------------------------------------
     fresh_dn_vel = (
@@ -951,12 +1119,14 @@ def evaluate_directional_mover(
         or (brk_dn_5m and chg5m_dn <= -0.85 and eff_sell_pct >= 53.8)
         or (chg5m_dn <= -1.30 and chg15m <= -0.85 and eff_sell_pct >= 54.0 and eff_vol_mult >= 1.45)
     )
+    clv_ok_short = (not has_kline_continuity) or clv_last <= 0.54 or k_5m_impulse <= -1.40
     not_oversold_dn = (
-        not lower_wick_spr
+        clv_ok_short
+        and not lower_wick_spr
         and not spring_long
         and ((chg24h > -55.0 and rsi5 > 20.0 and (off_lo >= 1.0 or pos24 <= 48.0 or off_hi <= -2.2)) or brk_dn_5m)
     )
-    seller_backed = eff_sell_pct >= 51.5 or eff_vol_mult >= 1.40 or l_liq >= 3000.0
+    seller_backed = (eff_sell_pct >= 51.8 and sustained_sell_pct >= 50.5) or eff_vol_mult >= 1.45 or l_liq >= 3000.0
     if not veto_short_trap and fresh_dn_vel and vwap_or_force_crack_short and not_oversold_dn and seller_backed:
         sc = 65
         sc += min(15, int(abs(chg5m_dn) * 4.2 + abs(min(0.0, chg1m)) * 3.5))
@@ -966,6 +1136,11 @@ def evaluate_directional_mover(
         sc += 5 if fund >= 0.015 else 0
         sc += 4 if rs_weak_short else (-5 if passive_beta_short else 0)
         sc += 3 if clv_last <= 0.28 else 0
+        if has_kline_continuity:
+            if er_12 >= 0.36 and bars_below_e21_8 >= 6:
+                sc += 4
+            elif k_chg_1h >= 1.50 and not (brk_dn_5m and eff_vol_mult >= 1.80):
+                sc -= 9
         if ema21_stretch_atr <= -2.2 or rsi5 <= 25.0 or chg5m_dn <= -3.2:
             sc -= 10
         why = [f"5m {chg5m_dn:+.2f}% / 24h {chg24h:+.1f}%"]
@@ -989,15 +1164,15 @@ def evaluate_directional_mover(
         )
 
     # ------------------------------------------------------------------
-    # 5. ⚠️ COILING FOR SHORT (Heavy Distribution / Bear-Flag Shelf About to Crack)
+    # 5. ⚠️ COILING FOR SHORT (De-Noised: Requires Real Weak Compression or Bear-Flag + Sustained Seller Supply!)
     # ------------------------------------------------------------------
-    coiling_near_lows = 4.0 <= pos24 <= 42.0 and (not above_vwap) and -3.0 <= chg15m <= 0.65 and chg24h > -55.0
+    coiling_near_lows = 0.2 <= pos24 <= 40.0 and (not above_vwap) and -3.0 <= chg15m <= 0.45 and chg24h > -55.0
     is_bear_flag = chg24h <= -10.0 and vol24 >= 8_000_000.0 and pos24 <= 35.0 and ema_bear and k_5m_cur <= 0.50
     stealth_distribution = (
         is_bear_flag
-        or (comp_ratio <= 0.80 and (eff_sell_pct >= 51.5 or ema_bear))
-        or (eff_sell_pct >= 54.0 and eff_vol_mult >= 1.20 and chg5m_dn <= -0.12)
-        or (fund >= 0.018 and chg5m_dn <= -0.05)
+        or (comp_ratio <= 0.78 and ema_bear and max(eff_sell_pct, sustained_sell_pct) >= 52.0)
+        or (comp_ratio <= 0.82 and eff_sell_pct >= 54.5 and eff_vol_mult >= 1.25 and chg5m_dn <= -0.15)
+        or (comp_ratio <= 0.82 and oi_d1h >= 1.2 and chg5m_dn <= -0.08 and max(eff_sell_pct, sustained_sell_pct) >= 51.8)
     )
     if not veto_short_trap and coiling_near_lows and stealth_distribution and rsi5 > 24.0:
         sc = 61 + (6 if is_bear_flag else 0)
@@ -1024,9 +1199,15 @@ def evaluate_directional_mover(
         )
 
     # ------------------------------------------------------------------
-    # 6. 🥀 PUMP REJECTION SHORT (Closes +2.5%..+9.0% & -2.0%..-3.2% Top-Rollover Dead Zone!)
+    # 6. 🥀 PUMP REJECTION SHORT (De-Noised: Requires Confirmed Seller/Volume Rejection)
     # ------------------------------------------------------------------
-    if not veto_short_trap and (chg24h >= 2.5 or (off_hi <= -2.0 and pos24 >= 52.0)) and chg5m_dn <= -0.52 and chg15m <= -0.40 and (eff_sell_pct >= 52.5 or eff_vol_mult >= 1.45):
+    if (
+        not veto_short_trap
+        and (chg24h >= 2.5 or (off_hi <= -2.0 and pos24 >= 54.0))
+        and chg5m_dn <= -0.58
+        and chg15m <= -0.42
+        and ((eff_sell_pct >= 53.5 and eff_vol_mult >= 1.25) or eff_vol_mult >= 1.60 or utad_short)
+    ):
         sc = 64 + min(12, int(abs(chg5m_dn) * 4.6)) + (6 if eff_sell_pct >= 55.0 else 2) + (6 if fund >= 0.015 else 0) + (3 if eff_vol_mult >= 1.6 else 0)
         candidates.append(
             {
@@ -1045,15 +1226,18 @@ def evaluate_directional_mover(
     # 6B. 📉 DOWNTREND BOUNCE REJECTION SHORT (Healthy Downtrend Lower-High in 32%-72% Range)
     # ------------------------------------------------------------------
     in_healthy_downtrend_bounce = (
-        -34.0 <= chg24h <= -2.2
+        -34.0 <= chg24h <= -2.5
         and 32.0 <= pos24 <= 72.0
         and 1.0 <= off_lo <= 7.5
-        and 35.0 <= rsi5 <= 64.0
+        and 36.0 <= rsi5 <= 62.0
+        and ((not has_kline_continuity) or (er_12 >= 0.24 and k_chg_1h <= 0.45))
     )
     bounce_sellers_stepping_in = (
-        chg5m_dn <= -0.22
-        and chg15m <= 0.60
-        and (eff_sell_pct >= 51.2 or ema_bear or not above_vwap)
+        chg5m_dn <= -0.28
+        and chg15m <= 0.45
+        and (not above_vwap)
+        and (ema_bear or bear_cvd_exh)
+        and eff_sell_pct >= 52.2
         and fund > -0.045
     )
     if in_healthy_downtrend_bounce and bounce_sellers_stepping_in:
@@ -1485,6 +1669,8 @@ class MarketDirectionalMoverEngine:
         self.micro_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self.htf_room_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self.tracked_outcomes: Dict[str, Dict[str, Any]] = {}
+        # v5.1 Signal Persistence & Anti-Flicker Hysteresis Memory: symbol -> active directional thesis lock
+        self._signal_persistence: Dict[str, Dict[str, Any]] = {}
         self.kline_5m_buffers: Dict[str, Deque[Dict[str, Any]]] = {}
         self._gap_reseed_set: set[str] = set()
         self.oi_rings: Dict[str, Deque[Tuple[float, float]]] = {}
@@ -1907,17 +2093,37 @@ class MarketDirectionalMoverEngine:
 
         e9 = compute_ema(closes, 9)
         e21 = compute_ema(closes, 21)
+        e50 = compute_ema(closes, 50)
         atr14 = compute_atr(highs, lows, closes, 14)
         rsi14 = compute_rsi(closes, 14)
 
         atr_val = float(atr14[-1]) if not np.isnan(atr14[-1]) and atr14[-1] > 0 else float(closes[-1]) * 0.004
         rsi_val = 50.0 if np.isnan(rsi14[-1]) else float(rsi14[-1])
 
-        # Exact kline 5m & 15m returns (strictly 5m single-bar impulse, never conflated with 10m!)
+        # Exact kline 5m, 15m, 30m & 1h returns (strictly 5m single-bar impulse, plus smooth 30m/1h trend horizons)
         k_chg_5m_cur = ((closes[-1] - opens[-1]) / max(opens[-1], 1e-12)) * 100.0
         k_chg_5m_prev = ((closes[-2] - opens[-2]) / max(opens[-2], 1e-12)) * 100.0
         k_chg_15m = ((closes[-1] - closes[-4]) / max(closes[-4], 1e-12)) * 100.0
+        k_chg_30m = ((closes[-1] - closes[-7]) / max(closes[-7], 1e-12)) * 100.0 if len(closes) >= 7 else k_chg_15m
+        k_chg_1h = ((closes[-1] - closes[-13]) / max(closes[-13], 1e-12)) * 100.0 if len(closes) >= 13 else k_chg_30m
         k_chg_5m_impulse = k_chg_5m_prev if abs(k_chg_5m_prev) > abs(k_chg_5m_cur) else k_chg_5m_cur
+
+        # v5.1 Kaufman Directional Efficiency Ratio (ER = |net_move| / sum(|bar_moves|)): 0.0 = pure chop, >= 0.40 = smooth continuous trend!
+        diffs_6 = np.abs(np.diff(closes[-7:])) if len(closes) >= 7 else np.abs(np.diff(closes))
+        er_6 = float(abs(closes[-1] - closes[-7]) / max(float(np.sum(diffs_6)), 1e-12)) if len(closes) >= 7 else 0.35
+        diffs_12 = np.abs(np.diff(closes[-13:])) if len(closes) >= 13 else diffs_6
+        er_12 = float(abs(closes[-1] - closes[-13]) / max(float(np.sum(diffs_12)), 1e-12)) if len(closes) >= 13 else er_6
+
+        idx_e8 = slice(-9, -1) if len(closes) >= 9 else slice(0, -1)
+        bars_above_e21_8 = int(np.sum(closes[idx_e8] >= e21[idx_e8] * 0.9992))
+        bars_below_e21_8 = int(np.sum(closes[idx_e8] <= e21[idx_e8] * 1.0008))
+        c6_sl = closes[-7:-1] if len(closes) >= 7 else closes[:-1]
+        o6_sl = opens[-7:-1] if len(opens) >= 7 else opens[:-1]
+        signs_6 = np.where(c6_sl >= o6_sl, 1, -1)
+        green_bars_6 = int(np.sum(signs_6 > 0))
+        red_bars_6 = int(np.sum(signs_6 < 0))
+        chop_alternations_6 = int(np.sum(signs_6[1:] != signs_6[:-1])) if len(signs_6) >= 2 else 0
+        e21_slope_30m_pct = ((float(e21[-1]) - float(e21[-7])) / max(float(e21[-7]), 1e-12)) * 100.0 if len(e21) >= 7 else 0.0
 
         base_q = float(np.mean(qvols[-18:-2])) if len(qvols) >= 18 else max(float(np.mean(qvols)), 1.0)
         # Exclude immature live unclosed 5m candle (<20% avg volume) from single-bar taker dominance to prevent 0%/100% 1-trade spikes
@@ -1925,6 +2131,8 @@ class MarketDirectionalMoverEngine:
         tb_pct = (float(np.sum(tb_qvols[-3:])) / tot_q3 * 100.0) if tot_q3 > 0 else 50.0
         tot_q6 = float(np.sum(qvols[-7:-1])) if len(qvols) >= 7 else tot_q3
         sustained_tb_6 = (float(np.sum(tb_qvols[-7:-1])) / tot_q6 * 100.0) if (len(qvols) >= 7 and tot_q6 > 0) else tb_pct
+        tot_q12 = float(np.sum(qvols[-13:-1])) if len(qvols) >= 13 else tot_q6
+        sustained_tb_12 = (float(np.sum(tb_qvols[-13:-1])) / tot_q12 * 100.0) if (len(qvols) >= 13 and tot_q12 > 0) else sustained_tb_6
         tot_q_prior6 = float(np.sum(qvols[-13:-7])) if len(qvols) >= 13 else tot_q6
         prior_tb_6 = (float(np.sum(tb_qvols[-13:-7])) / tot_q_prior6 * 100.0) if (len(qvols) >= 13 and tot_q_prior6 > 0) else sustained_tb_6
         valid_tb_idx = [-3, -2] + ([-1] if float(qvols[-1]) >= 0.20 * base_q else [])
@@ -2042,14 +2250,28 @@ class MarketDirectionalMoverEngine:
             "rsi_5m": round(rsi_val, 1),
             "ema9": float(e9[-1]),
             "ema21": float(e21[-1]),
+            "ema50": float(e50[-1]),
             "ema21_stretch_atr": round(ema21_stretch_atr, 3),
+            "ema21_slope_30m_pct": round(float(e21_slope_30m_pct), 3),
             "ema_bull_stack": bool(px_now >= e9[-1] and e9[-1] >= e21[-1] * 0.998),
             "ema_bear_stack": bool(px_now <= e9[-1] and e9[-1] <= e21[-1] * 1.002),
+            "ema_ribbon_bull": bool(px_now >= e9[-1] * 0.999 and e9[-1] >= e21[-1] * 0.999 and e21[-1] >= e50[-1] * 0.998),
+            "ema_ribbon_bear": bool(px_now <= e9[-1] * 1.001 and e9[-1] <= e21[-1] * 1.001 and e21[-1] <= e50[-1] * 1.002),
             "k_chg_5m_cur": round(float(k_chg_5m_cur), 3),
             "k_chg_5m_impulse": round(float(k_chg_5m_impulse), 3),
             "k_chg_15m": round(float(k_chg_15m), 3),
+            "k_chg_30m": round(float(k_chg_30m), 3),
+            "k_chg_1h": round(float(k_chg_1h), 3),
+            "er_6": round(float(er_6), 3),
+            "er_12": round(float(er_12), 3),
+            "bars_above_e21_8": bars_above_e21_8,
+            "bars_below_e21_8": bars_below_e21_8,
+            "green_bars_6": green_bars_6,
+            "red_bars_6": red_bars_6,
+            "chop_alternations_6": chop_alternations_6,
             "taker_buy_pct": round(tb_pct, 1),
             "sustained_buy_pct_6": round(sustained_tb_6, 1),
+            "sustained_buy_pct_12": round(sustained_tb_12, 1),
             "taker_buy_accel": round(float(tb_accel), 2),
             "impulse_taker_buy_pct": round(max(bar_tb_pcts), 1),
             "impulse_taker_sell_low_pct": round(min(bar_tb_pcts), 1),
@@ -2334,11 +2556,12 @@ class MarketDirectionalMoverEngine:
         self.recent_ignitions = deque(fresh_hist, maxlen=40)
 
         for r in snap.get("rows", [])[:20]:
-            is_pre_alert = bool(r.get("is_pre_pump")) and int(r["score"]) >= 75
+            is_pre_alert = bool(r.get("is_pre_pump")) and int(r["score"]) >= 78
             is_urgent = (
                 is_pre_alert
-                or (r["stage"] == "IGNITING_NOW" and int(r["score"]) >= 75)
-                or (r["setup_type"] == "BULL_FLAG_COIL_LONG" and int(r["score"]) >= 77)
+                or (r["stage"] == "CONTINUOUS_TREND" and int(r["score"]) >= 79)
+                or (r["stage"] == "IGNITING_NOW" and int(r["score"]) >= 78)
+                or (r["setup_type"] == "BULL_FLAG_COIL_LONG" and int(r["score"]) >= 79)
             )
             if not is_urgent:
                 continue
@@ -2413,12 +2636,21 @@ class MarketDirectionalMoverEngine:
             btc_reg_state = "NORMAL"
             btc_reg_banner = macro_shock["badge"] if macro_shock["active"] else alt_rotation["badge"]
         setup_shifts = self._get_setup_calibration_shifts()
+        live_5m_mesh_ready = len(self.kline_5m_buffers) >= 20
+        # Prune stale persistence locks unseen for > 12 minutes
+        for p_sym, p_rec in list(self._signal_persistence.items()):
+            if (now_ms - int(p_rec.get("last_seen_ms", 0))) > 12 * 60 * 1000:
+                self._signal_persistence.pop(p_sym, None)
 
         for sym, st in list(self.radar.market_state.items()):
             if sym == "BTCDOMUSDT":
                 continue
             cached = self.micro_cache.get(sym)
             micro = cached[1] if (cached and (now_s - cached[0]) < 330.0) else None
+            # v5.1 Anti-Noise Guard: when 5m kline mesh is active, suppress unseeded blind ticker-ring guesses unless massive >=2.2x surge!
+            if live_5m_mesh_ready and micro is None:
+                if float(st.get("vol_pace_5m_mult", 1.0) or 1.0) < 2.2 or abs(float(st.get("change_5m_pct", 0.0) or 0.0)) < 1.0:
+                    continue
             dv_cached = (self.client._deriv_cache.get(sym) or (0.0, {}))[1] if hasattr(self.client, "_deriv_cache") else {}
             htf_cached = (self.htf_room_cache.get(sym) or (0.0, {}))[1]
             coin_5m_v = float((micro or {}).get("k_chg_5m_cur", st.get("change_5m_pct", 0.0)) or 0.0)
@@ -2449,9 +2681,58 @@ class MarketDirectionalMoverEngine:
                 verdict = {**verdict, "score": max(0, min(99, int(verdict["score"]) + st_shift))}
             if sym in self.learner.quarantined_symbols:
                 verdict = {**verdict, "score": max(0, int(verdict["score"]) - 4)}
-            # Strict >=70 quality floor cuts weak 1-factor noise while scanning 100% of all coins!
-            if verdict["direction"] == "NEUTRAL" or verdict["score"] < 70:
+            if verdict["direction"] == "NEUTRAL":
                 continue
+
+            # v5.1 Signal Persistence Hysteresis & Opposite-Side Anti-Flip Lock:
+            #   - Brand-new signals must clear >= 74 conviction (eliminates marginal 70-73 flicker spam!)
+            #   - Already-active signals in the SAME direction hold smoothly down to raw >= 70 (smoothed >= 72)
+            #   - Opposite-direction flips within 12 minutes are blocked unless raw >= 84!
+            raw_sc = int(verdict["score"])
+            v_dir = str(verdict["direction"])
+            px_cur = float(st.get("last_price", 0.0) or 0.0)
+            prev_lock = self._signal_persistence.get(sym)
+            held_min = 0.0
+            scans_held = 1
+            move_since_spotted = 0.0
+
+            if prev_lock and prev_lock.get("direction") != v_dir and (now_ms - int(prev_lock.get("last_seen_ms", 0))) < 12 * 60 * 1000:
+                if raw_sc < 86:
+                    continue
+                prev_lock = None
+
+            if prev_lock and prev_lock.get("direction") == v_dir and not bool(verdict.get("htf_wall_blocked", False)):
+                smoothed_f = 0.65 * float(raw_sc) + 0.35 * float(prev_lock.get("smoothed_score", raw_sc))
+                eff_sc = int(round(smoothed_f))
+                if raw_sc < 70 or eff_sc < 72:
+                    continue
+                first_ms = int(prev_lock.get("first_seen_ms", now_ms))
+                anchor_px = float(prev_lock.get("anchor_price", px_cur) or px_cur)
+                scans_held = int(prev_lock.get("scans_held", 1)) + 1
+                held_min = round(max(0.0, (now_ms - first_ms) / 60000.0), 1)
+                if anchor_px > 0 and px_cur > 0:
+                    raw_mv_sp = ((px_cur - anchor_px) / anchor_px) * 100.0
+                    move_since_spotted = round(raw_mv_sp if v_dir == "LONG" else -raw_mv_sp, 2)
+                self._signal_persistence[sym] = {
+                    "direction": v_dir,
+                    "first_seen_ms": first_ms,
+                    "last_seen_ms": now_ms,
+                    "anchor_price": anchor_px,
+                    "smoothed_score": smoothed_f,
+                    "scans_held": scans_held,
+                }
+                verdict = {**verdict, "score": max(0, min(99, eff_sc))}
+            else:
+                if raw_sc < 74:
+                    continue
+                self._signal_persistence[sym] = {
+                    "direction": v_dir,
+                    "first_seen_ms": now_ms,
+                    "last_seen_ms": now_ms,
+                    "anchor_price": px_cur,
+                    "smoothed_score": float(raw_sc),
+                    "scans_held": 1,
+                }
 
             meta = self.client.symbols_meta.get(sym, {})
             prec = int(meta.get("pricePrecision", 4))
@@ -2547,6 +2828,15 @@ class MarketDirectionalMoverEngine:
                 "stage": verdict["stage"],
                 "setup_type": verdict["setup_type"],
                 "is_pre_pump": is_pre,
+                "is_continuous_trend": verdict["stage"] == "CONTINUOUS_TREND" or int(verdict.get("continuity_pct", 0)) >= 62,
+                "continuity_pct": int(verdict.get("continuity_pct", 0)),
+                "continuity_badge": verdict.get("continuity_badge", ""),
+                "bars_on_trend_8": int(verdict.get("bars_on_trend_8", 0)),
+                "held_minutes": held_min,
+                "scans_held": scans_held,
+                "move_since_spotted_pct": move_since_spotted,
+                "change_30m_pct": verdict.get("chg_30m_pct", 0.0),
+                "change_1h_pct": verdict.get("chg_1h_pct", 0.0),
                 "badge": verdict["badge"],
                 "score": verdict["score"],
                 "win_prob_pct": ml_eval["calibrated_win_prob_pct"],
@@ -2592,17 +2882,19 @@ class MarketDirectionalMoverEngine:
             else:
                 short_rows.append(row)
 
-        # Rank PRE-PUMP & EARLY COILS FIRST so users get signals BEFORE the big move instead of chasing late pumps!
-        def _early_priority(r: Dict[str, Any]) -> Tuple[int, int, float]:
-            if r.get("is_pre_pump"):
+        # v5.1 Rank CONTINUOUS MULTI-CANDLE TRENDS & VERIFIED PRE-PUMPS FIRST (eliminates choppy 1-bar spike churn!)
+        def _early_priority(r: Dict[str, Any]) -> Tuple[int, int, int, float]:
+            if r["stage"] == "CONTINUOUS_TREND":
+                pri = 5
+            elif r.get("is_pre_pump"):
                 pri = 4
+            elif r["stage"] == "IGNITING_NOW":
+                pri = 4 if int(r["score"]) >= 84 else 3
             elif r["stage"] == "GETTING_READY":
                 pri = 3
-            elif r["stage"] == "IGNITING_NOW":
-                pri = 3 if int(r["score"]) >= 86 else 2
             else:
-                pri = 1
-            return (pri, int(r["score"]), float(r["vol_surge_mult"]))
+                pri = 2
+            return (pri, int(r["score"]), int(r.get("continuity_pct", 0)), float(r["vol_surge_mult"]))
 
         long_rows.sort(key=_early_priority, reverse=True)
         short_rows.sort(key=_early_priority, reverse=True)
@@ -2633,6 +2925,7 @@ class MarketDirectionalMoverEngine:
                 "total_movers": len(all_combined),
                 "going_long_count": len(top_longs),
                 "going_short_count": len(top_shorts),
+                "continuous_trend_count": sum(1 for r in all_combined if r.get("is_continuous_trend")),
                 "pre_pump_count": sum(1 for r in all_combined if r.get("is_pre_pump")),
                 "igniting_now_count": sum(1 for r in all_combined if r["stage"] == "IGNITING_NOW"),
                 "coiling_ready_count": sum(1 for r in all_combined if r["stage"] == "GETTING_READY"),

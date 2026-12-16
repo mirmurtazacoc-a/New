@@ -47,7 +47,8 @@
           <option value="50000000">Min Vol: $50M+</option>
         </select>
         <div class="pred-filter-bar" id="m-filters">
-          <button class="pf-btn active" data-f="ALL">All Setups</button>
+          <button class="pf-btn active" data-f="ALL">All Clean</button>
+          <button class="pf-btn" data-f="CONTINUOUS_TREND">🌊 Continuous Trend</button>
           <button class="pf-btn" data-f="PRE_PUMP">🐋 Pre-Pump (Early)</button>
           <button class="pf-btn" data-f="GETTING_READY">🔋 Coiling Next</button>
           <button class="pf-btn" data-f="IGNITING_NOW">⚡ Igniting NOW</button>
@@ -197,6 +198,7 @@
       function matches(r) {
         if (searchQ && !r.symbol.includes(searchQ)) return false;
         if (minVol > 0 && Number(r.quote_volume_24h || 0) > 0 && Number(r.quote_volume_24h || 0) < minVol) return false;
+        if (activeFilter === 'CONTINUOUS_TREND') return Boolean(r.is_continuous_trend) || r.stage === 'CONTINUOUS_TREND';
         if (activeFilter === 'PRE_PUMP') return Boolean(r.is_pre_pump);
         if (activeFilter === 'IGNITING_NOW') return r.stage === 'IGNITING_NOW';
         if (activeFilter === 'GETTING_READY') return r.stage === 'GETTING_READY';
@@ -208,17 +210,21 @@
 
       function renderCard(r, isLong) {
         const p = r.price_precision ?? 4;
-        const stgClass = r.stage === 'IGNITING_NOW' ? 'firing' : r.stage === 'GETTING_READY' ? 'ready' : 'exhausted';
+        const stgClass = (r.stage === 'CONTINUOUS_TREND' || r.stage === 'IGNITING_NOW') ? 'firing' : r.stage === 'GETTING_READY' ? 'ready' : 'exhausted';
         const c1 = Number(r.change_1m_pct || 0);
         const c5 = Number(r.change_5m_pct || 0);
         const c15 = Number(r.change_15m_pct || 0);
         const tb = Number(r.taker_buy_pct || 50);
+        const contPill = r.continuity_badge ? `<span class="tf-badge" style="color:#2aff9e">${r.continuity_badge}</span>` : '';
+        const heldPill = Number(r.held_minutes || 0) >= 1.0 ? `<span class="tf-badge" style="color:#93c5fd">⏱️ Held ${Math.round(r.held_minutes)}m</span>` : '';
         return `<article class="sqz-board-card ${isLong ? 'long-card' : 'short-card'} ${stgClass}">
           <div class="sqz-card-hdr">
-            <div class="sqz-sym-row">
+            <div class="sqz-sym-row" style="flex-wrap:wrap">
               <span class="sqz-score-badge ${isLong ? 'long' : 'short'}">${r.score}</span>
               <strong class="mono" style="font-size:14px">${r.symbol}</strong>
               <span class="side-tag ${isLong ? 'bull' : 'bear'}">${isLong ? '🟢 WILL GO LONG' : '🔴 WILL GO SHORT'}</span>
+              ${contPill}
+              ${heldPill}
             </div>
             <span class="sqz-stage-tag ${stgClass}">${r.badge}</span>
           </div>
