@@ -88,7 +88,7 @@
 
     _passesFilter(r) {
       if (this.searchQuery && !r.symbol.includes(this.searchQuery)) return false;
-      if (this.minVol > 0 && Number(r.quote_volume_24h || 0) > 0 && Number(r.quote_volume_24h || 0) < this.minVol) return false;
+      if (this.minVol > 0 && Number(r.quote_volume_24h || 0) < this.minVol) return false;
       if (this.filter === 'PRE_PUMP') return Boolean(r.is_pre_pump);
       if (this.filter === 'IGNITING_NOW') return r.stage === 'IGNITING_NOW';
       if (this.filter === 'TREND_GRIND') return r.stage === 'TREND_GRIND';
@@ -143,6 +143,7 @@
                 symbol: row.symbol,
                 side: row.direction,
                 tab_target: target,
+                fromMover5m: target !== 'scalp',
                 timeframe: target === 'scalp' ? '5m' : '15m',
                 entry_price: row.entry_price,
                 stop_loss: row.stop_loss,

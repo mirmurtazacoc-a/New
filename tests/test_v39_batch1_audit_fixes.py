@@ -165,8 +165,8 @@ def test_v39_fvg_micro_remnant_retirement_and_inverted_e1_e2_fill_accounting():
     assert math.isclose(sig["filled_weight"], 0.60)
     assert math.isclose(sig["fill_price"], 100.0)
 
-    # Dip deeper into E2 (99.35) -> upgrades to 100% blended fill (0.60*100.0 + 0.40*99.35 = 99.74)
+    # Dip deeper into E2 (99.35) -> upgrades to 100% honest limit blended fill (0.60*100.0 + 0.40*99.40 = 99.76)
     pred._step_single_signal(sig, live_px=99.35, now_ms=now_ms + 5_000, mark_px=99.35)
     assert sig["tranche_mode"] == "E1_E2_FULL"
     assert math.isclose(sig["filled_weight"], 1.0)
-    assert math.isclose(sig["fill_price"], 99.74, rel_tol=1e-4)
+    assert math.isclose(sig["fill_price"], 99.76, rel_tol=1e-4)

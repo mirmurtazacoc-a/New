@@ -155,11 +155,11 @@ async def test_v44_autobot_skips_stale_in_trade_and_attributes_tp1_partial_clean
     )
     assert "SOLUSDT" in bot.open_trades
 
-    # Hit TP1 (71.05): scales 35%, leaves 65% runner, records timeframe & archetype, and counts as 1 grouped win (not 2!)
+    # Hit TP1 (71.05): v5.2 scales 50%, leaves 50% runner, records timeframe & archetype, and counts as 1 grouped win (not 2!)
     radar.ingest_ticker_array([{"s": "SOLUSDT", "c": "71.05", "P": "2.5", "q": "150000000"}])
     await bot._manage_all_open_trades()
     assert bot.open_trades["SOLUSDT"]["tp1_banked"] is True
-    assert bot.trade_history[0]["reason"] == "TP1_35PCT_BANKED"
+    assert bot.trade_history[0]["reason"] == "TP1_50PCT_BANKED"
     assert bot.trade_history[0]["timeframe"] == "15m"
     assert bot.trade_history[0]["archetype"] == "TREND FVG RETEST"
 

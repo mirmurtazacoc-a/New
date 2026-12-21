@@ -22,6 +22,7 @@ from backend.analyzer import (
     _series_points,
     analyze_liquidity_map,
     cluster_sr_zones,
+    compute_adx_and_chop,
     compute_atr,
     compute_rsi,
     compute_session_vwap,
@@ -141,6 +142,7 @@ def analyze_scalp_timeframe(candles: List[Dict[str, Any]], timeframe: str) -> Di
     # Run micro Sweep, BOS/CHoCH, and FVG detectors strictly on CLOSED candles when live bar is still forming
     smc_candles = candles[:-1] if (len(candles) >= 12 and not bool(candles[-1].get("is_closed", True))) else candles
     sh, sl = detect_pivots(smc_candles, left=2, right=2)
+    adx_chop = compute_adx_and_chop(highs, lows, closes, period=14)
     atr_now = float(atr14[-1]) if not np.isnan(atr14[-1]) else float(closes[-1]) * 0.0025
     sr_zones = cluster_sr_zones(smc_candles, timeframe=timeframe, atr_val=atr_now, max_zones=4)
     sweeps = detect_liquidity_sweeps(smc_candles, sh, sl, vol_sma20[: len(smc_candles)], lookback_bars=45)
@@ -195,6 +197,10 @@ def analyze_scalp_timeframe(candles: List[Dict[str, Any]], timeframe: str) -> Di
         "summary": {
             "last_close": last_close,
             "trend": micro_trend,
+            "adx14": adx_chop["adx14"],
+            "chop14": adx_chop["chop14"],
+            "vol_regime": adx_chop["vol_regime"],
+            "market_regime": adx_chop["vol_regime"],
             "ema_alignment": ema_cross,
             "ema9": e9,
             "ema21": e21,
@@ -658,26 +664,27 @@ def generate_scalp_verdict(
         bull_struct_anchors.append(float(near_htf_flr["top"]))
 
     if price >= ema_pocket_a:
-        pullback_long = ema_pocket_a
+        pullback_long = min(ema_pocket_a, price - 0.26 * stop_atr)
         a_knife_falling = False
     elif s5.get("ema_alignment") == "BULL" and price >= e21:
         # Healthy 5m pullback inside the EMA9..EMA21 value pocket (still holding above EMA21!)
-        pullback_long = min(ema_pocket_a, price - 0.08 * stop_atr)
+        pullback_long = min(ema_pocket_a, price - 0.26 * stop_atr)
         a_knife_falling = False
     elif bull_struct_anchors:
         best_bull_anchor = min(bull_struct_anchors, key=lambda lv: abs(price - lv))
-        pullback_long = min(price - 0.18 * stop_atr, best_bull_anchor)
+        pullback_long = min(price - 0.26 * stop_atr, best_bull_anchor)
         a_knife_falling = (price < e21 - 0.55 * stop_atr) and not has_bull_swp
     elif has_bull_swp:
-        pullback_long = price - 0.20 * stop_atr
+        pullback_long = price - 0.26 * stop_atr
         a_knife_falling = False
     else:
-        pullback_long = min(e21 - 0.22 * stop_atr, price - 0.25 * stop_atr)
+        pullback_long = min(e21 - 0.26 * stop_atr, price - 0.28 * stop_atr)
         a_knife_falling = True
-    base_unit_a = max(1.05 * stop_atr, tick_size)
-    sl_long = pullback_long - 1.08 * stop_atr
+    min_sc_pct_a = 0.0038 if (stop_atr / max(price, 1e-12)) < 0.0024 else 0.0072
+    base_unit_a = max(1.18 * stop_atr, pullback_long * min_sc_pct_a, tick_size)
+    sl_long = pullback_long - base_unit_a
     a_sl_protected = False
-    a_sl_guard = "Micro 1.08x ATR Invalidation"
+    a_sl_guard = f"Micro {min_sc_pct_a * 100:.2f}% / 1.18x ATR Invalidation"
     if sc_wr_sig == "BOTTOM_REVERSAL" and sc_wr_score >= 62 and sc_whale_rev.get("invalidation_px"):
         sc_inv_a = float(sc_whale_rev["invalidation_px"])
         if 0 < sc_inv_a < pullback_long and (pullback_long - sc_inv_a) <= 2.20 * stop_atr:
@@ -827,26 +834,27 @@ def generate_scalp_verdict(
         bear_struct_anchors.append(float(near_htf_ceil["bottom"]))
 
     if price <= ema_pocket_b:
-        pullback_short = ema_pocket_b
+        pullback_short = max(ema_pocket_b, price + 0.26 * stop_atr)
         b_knife_ripping = False
     elif s5.get("ema_alignment") == "BEAR" and price <= e21:
         # Healthy 5m bounce inside the EMA9..EMA21 bearish value pocket (still holding below EMA21!)
-        pullback_short = max(ema_pocket_b, price + 0.08 * stop_atr)
+        pullback_short = max(ema_pocket_b, price + 0.26 * stop_atr)
         b_knife_ripping = False
     elif bear_struct_anchors:
         best_bear_anchor = min(bear_struct_anchors, key=lambda lv: abs(price - lv))
-        pullback_short = max(price + 0.18 * stop_atr, best_bear_anchor)
+        pullback_short = max(price + 0.26 * stop_atr, best_bear_anchor)
         b_knife_ripping = (price > e21 + 0.55 * stop_atr) and not has_bear_swp
     elif has_bear_swp:
-        pullback_short = price + 0.20 * stop_atr
+        pullback_short = price + 0.26 * stop_atr
         b_knife_ripping = False
     else:
-        pullback_short = max(e21 + 0.22 * stop_atr, price + 0.25 * stop_atr)
+        pullback_short = max(e21 + 0.26 * stop_atr, price + 0.28 * stop_atr)
         b_knife_ripping = True
-    base_unit_b = max(1.05 * stop_atr, tick_size)
-    sl_short = pullback_short + 1.08 * stop_atr
+    min_sc_pct_b = 0.0038 if (stop_atr / max(price, 1e-12)) < 0.0024 else 0.0072
+    base_unit_b = max(1.18 * stop_atr, pullback_short * min_sc_pct_b, tick_size)
+    sl_short = pullback_short + base_unit_b
     b_sl_protected = False
-    b_sl_guard = "Micro 1.08x ATR Invalidation"
+    b_sl_guard = f"Micro {min_sc_pct_b * 100:.2f}% / 1.18x ATR Invalidation"
     if sc_wr_sig == "TOP_REVERSAL" and sc_wr_score >= 62 and sc_whale_rev.get("invalidation_px"):
         sc_inv_b = float(sc_whale_rev["invalidation_px"])
         if sc_inv_b > pullback_short and (sc_inv_b - pullback_short) <= 2.20 * stop_atr:

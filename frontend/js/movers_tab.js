@@ -74,12 +74,21 @@
 
     update(data) {
       if (!data) return;
-      this.payload = data;
       const sum = data.summary || {};
-
       const navCnt = document.getElementById('nav-mov-count');
       if (navCnt) navCnt.textContent = sum.total_movers ?? 0;
 
+      // v5.2: Do not overwrite user's active minVol filter with unfiltered WS min_vol=0 snapshot
+      if (this.minVol > 0 && Number(data.min_volume_usdt || 0) < this.minVol) {
+        const now = Date.now();
+        if (!this._lastRefetchMs || (now - this._lastRefetchMs) > 4000) {
+          this._lastRefetchMs = now;
+          this.fetchLatest();
+        }
+        return;
+      }
+
+      this.payload = data;
       const view = document.getElementById('tab-movers-view');
       if (view && view.classList.contains('hidden')) return;
 
@@ -132,7 +141,7 @@
 
     _matchesFilter(r) {
       if (this.searchQuery && !r.symbol.includes(this.searchQuery)) return false;
-      if (this.minVol > 0 && Number(r.quote_volume_24h || 0) > 0 && Number(r.quote_volume_24h || 0) < this.minVol) return false;
+      if (this.minVol > 0 && Number(r.quote_volume_24h || 0) < this.minVol) return false;
       if (this.filter === 'CONTINUOUS_TREND') return Boolean(r.is_continuous_trend) || r.stage === 'CONTINUOUS_TREND';
       if (this.filter === 'PRE_PUMP') return Boolean(r.is_pre_pump);
       if (this.filter === 'IGNITING_NOW') return r.stage === 'IGNITING_NOW';
@@ -244,6 +253,7 @@
               symbol: row.symbol,
               side: row.direction,
               tab_target: mode,
+              fromMover5m: mode === 'swing',
               entry_price: row.entry_price,
               stop_loss: row.stop_loss,
               tp1: row.tp1,

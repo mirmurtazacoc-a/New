@@ -391,18 +391,38 @@ def _apply_institutional_post_overlays(
     if is_long and ceil_dist is not None:
         cd = float(ceil_dist)
         if 0.0 <= cd < 0.75:
-            sc -= 10
-            htf_wall_blocked = True
-            htf_sky_badge = f"⚠️ {cd:.2f}% Under {ceil_tf} Wall"
+            return {
+                "direction": "NEUTRAL",
+                "stage": "NONE",
+                "setup_type": "NONE",
+                "is_pre_pump": False,
+                "badge": "NEUTRAL",
+                "score": 0,
+                "readiness_pct": 0,
+                "reason": f"Blocked: {cd:.2f}% under {ceil_tf} resistance wall",
+                "playbook": "",
+                "htf_wall_blocked": True,
+                "htf_sky_badge": f"⚠️ {cd:.2f}% Under {ceil_tf} Wall",
+            }
         elif cd >= 3.0:
             sc += 3
             htf_sky_badge = f"🟢 +{cd:.1f}% {ceil_tf} Sky"
     elif (not is_long) and flr_dist is not None:
         fd = float(flr_dist)
         if 0.0 <= fd < 0.75:
-            sc -= 10
-            htf_wall_blocked = True
-            htf_sky_badge = f"⚠️ {fd:.2f}% Above {flr_tf} Floor"
+            return {
+                "direction": "NEUTRAL",
+                "stage": "NONE",
+                "setup_type": "NONE",
+                "is_pre_pump": False,
+                "badge": "NEUTRAL",
+                "score": 0,
+                "readiness_pct": 0,
+                "reason": f"Blocked: {fd:.2f}% above {flr_tf} support floor",
+                "playbook": "",
+                "htf_wall_blocked": True,
+                "htf_sky_badge": f"⚠️ {fd:.2f}% Above {flr_tf} Floor",
+            }
         elif fd >= 3.0:
             sc += 3
             htf_sky_badge = f"🟢 -{fd:.1f}% {flr_tf} Room"
@@ -484,8 +504,9 @@ def _apply_institutional_post_overlays(
             elif rot_reg == "ALTSEASON_ROTATION" and rs15 > -0.45:
                 sc += int(rot.get("alt_short_pts", -3))
 
-    # 7) Learned Setup-Type Self-Calibration Shift
-    sc += int(st.get("setup_calibration_shift", 0) or 0)
+    # v5.2: Cap total net overlay inflation at +10 points (and final score at 96) to prevent 99/100 saturation
+    base_sc_raw = int(winner["score"])
+    sc = min(base_sc_raw + 10, sc)
 
     er_val = float(mc.get("er_12", 0.0) or 0.0) if "er_12" in mc else 0.0
     bars_held = int(mc.get("bars_above_e21_8", 0) if is_long else mc.get("bars_below_e21_8", 0)) if "er_12" in mc else 0
@@ -496,8 +517,8 @@ def _apply_institutional_post_overlays(
         cont_badge = f"🌊 {bars_held}/8 Bars {side_sym} EMA21 • {int(round(er_val * 100))}% Smooth"
 
     out = dict(winner)
-    out["score"] = max(0, min(99, sc))
-    out["readiness_pct"] = max(0, min(99, sc))
+    out["score"] = max(0, min(96, sc))
+    out["readiness_pct"] = max(0, min(96, sc))
     out["continuity_pct"] = cont_pct
     out["bars_on_trend_8"] = bars_held
     out["continuity_badge"] = cont_badge
@@ -829,15 +850,19 @@ def evaluate_directional_mover(
     # ------------------------------------------------------------------
     # 1A. 🌊 CONTINUOUS MULTI-CANDLE LONG TREND (Sustained Smooth Institutional Staircase — Zero Chop!)
     # ------------------------------------------------------------------
-    # Note: Smooth low-wick staircases naturally pin RSI high (70-92) and shrink ATR; guard blow-off tops via % stretch & single-bar pace!
+    # v5.2: Tighten climax/overextension guard on CONTINUOUS_TREND_LONG (-18.50R bleed!) & block <$4.5M micro-caps
     ema21_px_ref = float(mc.get("ema21", 0.0) or 0.0)
     ema21_dist_pct = (abs(px - ema21_px_ref) / ema21_px_ref * 100.0) if (ema21_px_ref > 0 and px > 0) else 0.0
+    clv_last_ref = float(mc.get("clv_last", 0.5) or 0.5)
     not_parabolic_climax_long = (
-        chg24h < 42.0
+        (vol24 == 0.0 or vol24 >= 4_500_000.0)
+        and chg24h < 42.0
         and k_5m_cur <= 1.55
-        and k_chg_1h <= 8.5
-        and ema21_dist_pct <= 4.2
-        and not (chg24h >= 28.0 and rsi5 >= 84.0)
+        and chg15m <= 2.60
+        and k_chg_1h <= 4.50
+        and ema21_dist_pct <= 2.35
+        and not (rsi5 >= 76.0 and (chg24h >= 9.5 or k_chg_1h >= 3.1 or ema21_dist_pct >= 2.05 or clv_last_ref < 0.55))
+        and not (pos24 >= 96.0 and chg24h >= 9.5)
     )
     if (
         has_kline_continuity
@@ -1053,12 +1078,16 @@ def evaluate_directional_mover(
     # ------------------------------------------------------------------
     # 4A. 🌊 CONTINUOUS MULTI-CANDLE SHORT TREND (Sustained Smooth Institutional Downtrend — Zero Chop!)
     # ------------------------------------------------------------------
+    # v5.2: Tighten climax/overextension guard on CONTINUOUS_TREND_SHORT & block <$4.5M micro-caps
     not_parabolic_climax_short = (
-        chg24h > -42.0
+        (vol24 == 0.0 or vol24 >= 4_500_000.0)
+        and chg24h > -42.0
         and k_5m_cur >= -1.55
-        and k_chg_1h >= -8.5
-        and ema21_dist_pct <= 4.2
-        and not (chg24h <= -28.0 and rsi5 <= 16.0)
+        and chg15m >= -2.60
+        and k_chg_1h >= -4.50
+        and ema21_dist_pct <= 2.35
+        and not (rsi5 <= 24.0 and (chg24h <= -9.5 or k_chg_1h <= -3.1 or ema21_dist_pct >= 2.05 or clv_last_ref > 0.45))
+        and not (pos24 <= 4.0 and chg24h <= -9.5)
     )
     if (
         has_kline_continuity
@@ -1474,7 +1503,8 @@ def evaluate_liquid_major_mover(
 
     # 2. 🏛️ WHALE GRIND LONG (Smooth institutional trend without meme spike!)
     if (
-        (chg15m >= 0.85 or (chg24h >= 1.8 and chg5m_up >= 0.20 and chg15m >= 0.35))
+        not veto_long
+        and (chg15m >= 0.85 or (chg24h >= 1.8 and chg5m_up >= 0.20 and chg15m >= 0.35))
         and above_vwap
         and ema_bull
         and 42.0 <= rsi5 <= 76.0
@@ -1496,7 +1526,8 @@ def evaluate_liquid_major_mover(
 
     # 3. 🐋 MAJOR BOTTOM / MID-RANGE REVERSAL LONG (Closes the -6%..+2.2% dead zone!)
     if (
-        pos24 <= 46.0
+        not veto_long
+        and pos24 <= 46.0
         and chg5m_up >= 0.32
         and chg15m >= 0.20
         and (eff_buy >= 51.8 or eff_vol >= 1.30)
@@ -1518,7 +1549,8 @@ def evaluate_liquid_major_mover(
 
     # 4. 🔋 LIQUID COIL → NEXT LONG
     if (
-        54.0 <= pos24 <= 94.0
+        not veto_long
+        and 54.0 <= pos24 <= 94.0
         and above_vwap
         and comp_ratio <= 0.84
         and (ema_bull or eff_buy >= 51.5)
@@ -1568,7 +1600,8 @@ def evaluate_liquid_major_mover(
 
     # 6. 🏛️ WHALE GRIND SHORT
     if (
-        (chg15m <= -0.85 or (chg24h <= -1.8 and chg5m_dn <= -0.20 and chg15m <= -0.35))
+        not veto_short
+        and (chg15m <= -0.85 or (chg24h <= -1.8 and chg5m_dn <= -0.20 and chg15m <= -0.35))
         and (not above_vwap)
         and ema_bear
         and 24.0 <= rsi5 <= 58.0
@@ -1590,7 +1623,8 @@ def evaluate_liquid_major_mover(
 
     # 7. 🐋 MAJOR TOP / MID-RANGE REVERSAL SHORT
     if (
-        pos24 >= 54.0
+        not veto_short
+        and pos24 >= 54.0
         and chg5m_dn <= -0.32
         and chg15m <= -0.20
         and (eff_sell >= 51.8 or eff_vol >= 1.30)
@@ -1612,7 +1646,8 @@ def evaluate_liquid_major_mover(
 
     # 8. ⚠️ LIQUID COIL → NEXT SHORT
     if (
-        6.0 <= pos24 <= 46.0
+        not veto_short
+        and 6.0 <= pos24 <= 46.0
         and (not above_vwap)
         and comp_ratio <= 0.84
         and (ema_bear or eff_sell >= 51.5)
@@ -2414,16 +2449,19 @@ class MarketDirectionalMoverEngine:
             kbuf = self.kline_5m_buffers.get(sym)
             if kbuf and ts_ms > phase_ms:
                 for b in kbuf:
-                    if int(b.get("open_time", 0) or 0) > phase_ms:
+                    b_open = int(b.get("open_ms") or b.get("open_time") or (int(b.get("time", 0) or 0) * 1000))
+                    if b_open > phase_ms:
                         hi_env = max(hi_env, float(b.get("high", px) or px))
                         lo_env = min(lo_env, float(b.get("low", px) or px))
 
+            fee_r_m = round(min(0.35, (entry * 0.00075) / risk), 3)
+            cur_sl = float(rec.get("active_sl") or sl)
             if status == "ARMED":
                 if (is_l and lo_env <= sl) or ((not is_l) and hi_env >= sl) or (ts_ms - int(rec["created_ms"])) > 45 * 60 * 1000:
                     rec["status"] = "EXPIRED"
                     rec["resolved_ms"] = ts_ms
                     changed = True
-                elif (is_l and lo_env <= entry * 1.0003) or ((not is_l) and hi_env >= entry * 0.9997):
+                elif (is_l and lo_env <= entry) or ((not is_l) and hi_env >= entry):
                     rec["status"] = "IN_TRADE"
                     rec["filled_ms"] = ts_ms
                     changed = True
@@ -2432,14 +2470,20 @@ class MarketDirectionalMoverEngine:
                     rec["resolved_ms"] = ts_ms
                     changed = True
             elif status == "IN_TRADE":
-                if (is_l and lo_env <= sl) or ((not is_l) and hi_env >= sl):
-                    rec["status"] = "STOPPED"
-                    rec["realized_r"] = -1.0
+                mfe_now_m = ((hi_env - entry) / risk) if is_l else ((entry - lo_env) / risk)
+                rec["mfe_r"] = round(max(float(rec.get("mfe_r", 0.0) or 0.0), mfe_now_m), 3)
+                if (is_l and lo_env <= cur_sl) or ((not is_l) and hi_env >= cur_sl):
+                    if bool(rec.get("be_locked")):
+                        rec["status"] = "TP1_BE_WIN"
+                        rec["realized_r"] = round(max(0.01, 0.08 - fee_r_m), 2)
+                    else:
+                        rec["status"] = "STOPPED"
+                        rec["realized_r"] = round(-1.0 - fee_r_m, 2)
                     rec["resolved_ms"] = ts_ms
                     changed = True
                 elif (is_l and hi_env >= tp2) or ((not is_l) and lo_env <= tp2):
                     rec["status"] = "TP2_WON"
-                    rec["realized_r"] = round(0.5 * tp1_r + 0.5 * tp2_r, 2)
+                    rec["realized_r"] = round(0.5 * tp1_r + 0.5 * tp2_r - fee_r_m, 2)
                     rec["resolved_ms"] = ts_ms
                     changed = True
                 elif (is_l and hi_env >= tp1) or ((not is_l) and lo_env <= tp1):
@@ -2447,21 +2491,27 @@ class MarketDirectionalMoverEngine:
                     rec["tp1_ms"] = ts_ms
                     rec["active_sl"] = entry
                     changed = True
+                elif float(rec["mfe_r"]) >= 0.85 and not bool(rec.get("be_locked")):
+                    be_sl_m = (entry + 0.08 * risk) if is_l else (entry - 0.08 * risk)
+                    rec["active_sl"] = be_sl_m
+                    rec["be_locked"] = True
+                    changed = True
                 elif (ts_ms - int(rec.get("filled_ms", ts_ms))) > 3 * 3600 * 1000:
                     cur_r = ((px - entry) / risk) if is_l else ((entry - px) / risk)
-                    rec["status"] = "TP1_BE_WIN" if cur_r > 0 else "STOPPED"
-                    rec["realized_r"] = round(max(-1.0, min(1.5, cur_r)), 2)
+                    net_r_t = cur_r - fee_r_m
+                    rec["status"] = "TP1_BE_WIN" if net_r_t > 0 else "STOPPED"
+                    rec["realized_r"] = round(max(-1.25, min(1.5, net_r_t)), 2)
                     rec["resolved_ms"] = ts_ms
                     changed = True
             elif status == "TP1_LOCKED":
                 if (is_l and lo_env <= entry) or ((not is_l) and hi_env >= entry):
                     rec["status"] = "TP1_BE_WIN"
-                    rec["realized_r"] = round(0.5 * tp1_r, 2)
+                    rec["realized_r"] = round(max(0.05, 0.5 * tp1_r - fee_r_m), 2)
                     rec["resolved_ms"] = ts_ms
                     changed = True
                 elif (is_l and hi_env >= tp2) or ((not is_l) and lo_env <= tp2):
                     rec["status"] = "TP2_WON"
-                    rec["realized_r"] = round(0.5 * tp1_r + 0.5 * tp2_r, 2)
+                    rec["realized_r"] = round(0.5 * tp1_r + 0.5 * tp2_r - fee_r_m, 2)
                     rec["resolved_ms"] = ts_ms
                     changed = True
 
@@ -2744,67 +2794,67 @@ class MarketDirectionalMoverEngine:
             atr = float(micro["atr_5m"]) if micro and micro.get("atr_5m") else max(px * 0.006, (hi24 - lo24) * 0.05 if hi24 > lo24 else px * 0.006)
             is_long = verdict["direction"] == "LONG"
             is_pre = bool(verdict.get("is_pre_pump"))
-            # v4.7: Noise-safe >= 0.68% stop floor + Non-Chasing EMA9/21 Pocket Anchor + 6-bar Swing Stop Guard!
-            base_risk = max(1.12 * atr, px * 0.0068)
-            ema9_v = float(micro["ema9"]) if (micro and micro.get("ema9")) else (px - 0.20 * atr if is_long else px + 0.20 * atr)
+            # v5.2: Noise-safe stop floor (>=0.52% Mega-Majors, >=0.92% Alts) + Non-Chasing EMA9/21 Pocket + Structural Swing SL!
+            is_mega_m = sym in ("BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT")
+            base_risk = max(1.35 * atr, px * (0.0052 if is_mega_m else 0.0092))
+            ema9_v = float(micro["ema9"]) if (micro and micro.get("ema9")) else (px - 0.30 * atr if is_long else px + 0.30 * atr)
             ema21_v = float(micro["ema21"]) if (micro and micro.get("ema21")) else ema9_v
-            ema_pocket = 0.60 * ema9_v + 0.40 * ema21_v
-            stretch_atr = abs(float((micro or {}).get("ema21_stretch_atr", 0.0) or 0.0))
+            ema_pocket = 0.50 * ema9_v + 0.50 * ema21_v
+            max_struct_cap = max(2.60 * atr, px * 0.024)
+            max_risk_cap = max(2.45 * atr, px * 0.022)
             if is_long:
                 entry_raw = (
-                    min(px - 0.10 * atr, max(px - 0.50 * atr, ema_pocket))
+                    min(px - 0.14 * atr, max(px - 0.55 * atr, ema_pocket))
                     if is_pre
-                    else (
-                        min(px - 0.25 * atr, max(px - 0.85 * atr, ema_pocket))
-                        if stretch_atr >= 1.5
-                        else min(px - 0.18 * atr, max(px - 0.48 * atr, ema9_v))
-                    )
+                    else min(px - 0.30 * atr, max(px - 0.90 * atr, ema_pocket))
                 )
                 entry = round(entry_raw, prec)
                 swing_sl = (float(micro["lo_6"]) - 0.28 * atr) if (micro and micro.get("lo_6")) else (entry - base_risk)
-                risk = (
-                    max(px * 0.0068, min(1.85 * atr, max(1.00 * atr, entry - swing_sl)))
-                    if (is_pre or (0 < (entry - swing_sl) <= 1.85 * atr))
-                    else base_risk
-                )
+                struct_dist = entry - swing_sl
+                if not is_pre and struct_dist > max_struct_cap:
+                    continue
+                risk = max(base_risk, min(max_risk_cap, struct_dist)) if struct_dist > 0 else base_risk
                 sl = round(entry - risk, prec)
                 rr_mult = 2.60 if is_pre else 2.35
                 tp1 = round(entry + 1.45 * risk, prec)
                 tp2 = round(entry + rr_mult * risk, prec)
             else:
                 entry_raw = (
-                    max(px + 0.10 * atr, min(px + 0.50 * atr, ema_pocket))
+                    max(px + 0.14 * atr, min(px + 0.55 * atr, ema_pocket))
                     if is_pre
-                    else (
-                        max(px + 0.25 * atr, min(px + 0.85 * atr, ema_pocket))
-                        if stretch_atr >= 1.5
-                        else max(px + 0.18 * atr, min(px + 0.48 * atr, ema9_v))
-                    )
+                    else max(px + 0.30 * atr, min(px + 0.90 * atr, ema_pocket))
                 )
                 entry = round(entry_raw, prec)
                 swing_sl = (float(micro["hi_6"]) + 0.28 * atr) if (micro and micro.get("hi_6")) else (entry + base_risk)
-                risk = (
-                    max(px * 0.0068, min(1.85 * atr, max(1.00 * atr, swing_sl - entry)))
-                    if (is_pre or (0 < (swing_sl - entry) <= 1.85 * atr))
-                    else base_risk
-                )
+                struct_dist = swing_sl - entry
+                if not is_pre and struct_dist > max_struct_cap:
+                    continue
+                risk = max(base_risk, min(max_risk_cap, struct_dist)) if struct_dist > 0 else base_risk
                 sl = round(entry + risk, prec)
                 rr_mult = 2.60 if is_pre else 2.35
                 tp1 = round(max(px * 0.05, entry - 1.45 * risk), prec)
                 tp2 = round(max(px * 0.05, entry - rr_mult * risk), prec)
 
+            mc = micro or {}
+            dist_atr_m = abs(px - entry) / max(atr, 1e-12)
             ml_eval = self.learner.score_setup(
                 symbol=sym,
                 side=verdict["direction"],
                 timeframe="5m",
-                heuristic_prob=min(0.84, 0.42 + verdict["score"] * 0.0042),
-                heuristic_expected_r=round(0.25 + (verdict["score"] - 60) * 0.022, 2),
+                heuristic_prob=min(0.80, 0.38 + verdict["score"] * 0.0040),
+                heuristic_expected_r=round(0.18 + (verdict["score"] - 62) * 0.020, 2),
                 archetype=str(verdict.get("setup_type", "BREAKOUT_IGNITION_LONG" if is_long else "BREAKDOWN_IGNITION_SHORT")),
                 confluence_score=float(verdict["score"]),
+                counter_score=max(30.0, 102.0 - float(verdict["score"])),
                 rr_ratio=rr_mult,
+                entry_distance_atr=dist_atr_m,
+                alpha_context={
+                    "archetype": str(verdict.get("setup_type", "")),
+                    "spot_perp_regime": str(eval_st.get("spot_perp_regime", "NEUTRAL")),
+                    "cross_ex_regime": str(verdict.get("cross_ex_regime", "NEUTRAL")),
+                    "micro_5m": mc,
+                },
             )
-
-            mc = micro or {}
             disp_5m = float(mc.get("k_chg_5m_impulse", st.get("change_5m_pct", 0.0)) or 0.0)
             if abs(float(st.get("change_5m_pct", 0.0) or 0.0)) > abs(disp_5m):
                 disp_5m = float(st.get("change_5m_pct", 0.0) or 0.0)
@@ -2882,11 +2932,11 @@ class MarketDirectionalMoverEngine:
             else:
                 short_rows.append(row)
 
-        # v5.1 Rank CONTINUOUS MULTI-CANDLE TRENDS & VERIFIED PRE-PUMPS FIRST (eliminates choppy 1-bar spike churn!)
+        # v5.2 Rank Verified PRE-PUMPS & Bull/Bear-Flag Coils FIRST above CONTINUOUS_TREND
         def _early_priority(r: Dict[str, Any]) -> Tuple[int, int, int, float]:
-            if r["stage"] == "CONTINUOUS_TREND":
+            if r.get("is_pre_pump") or r.get("setup_type") in ("BULL_FLAG_COIL_LONG", "BEAR_FLAG_COIL_SHORT"):
                 pri = 5
-            elif r.get("is_pre_pump"):
+            elif r["stage"] == "CONTINUOUS_TREND":
                 pri = 4
             elif r["stage"] == "IGNITING_NOW":
                 pri = 4 if int(r["score"]) >= 84 else 3
@@ -3002,16 +3052,24 @@ class MarketDirectionalMoverEngine:
             atr = float(micro["atr_5m"]) if micro and micro.get("atr_5m") else max(px * 0.005, (hi24 - lo24) * 0.05 if hi24 > lo24 else px * 0.005)
             is_long = verdict["direction"] == "LONG"
             is_pre_m = bool(verdict.get("is_pre_pump"))
-            risk = max(1.15 * atr, px * 0.0068)
+            is_mega_mj = sym in ("BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT")
+            base_risk_mj = max(1.25 * atr, px * (0.0050 if is_mega_mj else 0.0078))
+            ema9_m = float(micro["ema9"]) if (micro and micro.get("ema9")) else (px - 0.26 * atr if is_long else px + 0.26 * atr)
+            ema21_m = float(micro["ema21"]) if (micro and micro.get("ema21")) else ema9_m
+            ema_pocket_m = 0.55 * ema9_m + 0.45 * ema21_m
             if is_long:
-                ema_m = float(micro["ema9"]) if (micro and micro.get("ema9")) else (px - 0.18 * atr)
-                entry = round(min(px - 0.14 * atr, max(px - 0.42 * atr, ema_m)), prec)
+                entry = round(min(px - 0.26 * atr, max(px - 0.72 * atr, ema_pocket_m)), prec)
+                swing_sl_m = (float(micro["lo_6"]) - 0.24 * atr) if (micro and micro.get("lo_6")) else (entry - base_risk_mj)
+                struct_dist_m = entry - swing_sl_m
+                risk = max(base_risk_mj, min(max(2.35 * atr, px * 0.020), struct_dist_m)) if struct_dist_m > 0 else base_risk_mj
                 sl = round(entry - risk, prec)
                 tp1 = round(entry + 1.45 * risk, prec)
                 tp2 = round(entry + (2.55 if is_pre_m else 2.35) * risk, prec)
             else:
-                ema_m = float(micro["ema9"]) if (micro and micro.get("ema9")) else (px + 0.18 * atr)
-                entry = round(max(px + 0.14 * atr, min(px + 0.42 * atr, ema_m)), prec)
+                entry = round(max(px + 0.26 * atr, min(px + 0.72 * atr, ema_pocket_m)), prec)
+                swing_sl_m = (float(micro["hi_6"]) + 0.24 * atr) if (micro and micro.get("hi_6")) else (entry + base_risk_mj)
+                struct_dist_m = swing_sl_m - entry
+                risk = max(base_risk_mj, min(max(2.35 * atr, px * 0.020), struct_dist_m)) if struct_dist_m > 0 else base_risk_mj
                 sl = round(entry + risk, prec)
                 tp1 = round(max(px * 0.05, entry - 1.45 * risk), prec)
                 tp2 = round(max(px * 0.05, entry - (2.55 if is_pre_m else 2.35) * risk), prec)

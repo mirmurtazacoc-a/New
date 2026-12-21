@@ -446,6 +446,7 @@ class PerpPulseHub:
             },
             "guardrails": guardrails,  # Silent 15m/1H/4H badges & nearest zones ONLY
             "orderbook": ob_metrics,
+            "multi_exchange": mex_scalp,
             "verdict": verdict,
         }
         if sym == self.active_symbol:
@@ -586,6 +587,10 @@ class PerpPulseHub:
             await self._broadcast_to_tab("movers", message)
             tot = message.get("data", {}).get("summary", {}).get("total_movers", 0)
             await self._broadcast({"type": "nav_counts", "data": {"movers_count": tot}})
+        elif mtype == "majors_update":
+            await self._broadcast_to_tab("majors", message)
+            mtot = message.get("data", {}).get("summary", {}).get("total_movers", 0)
+            await self._broadcast({"type": "nav_counts", "data": {"majors_count": mtot}})
         else:
             await self._broadcast(message)
 
@@ -608,6 +613,8 @@ class PerpPulseHub:
                     await self._broadcast({"type": "nav_counts", "data": {"squeezes_count": sq_cnt, "movers_count": mv_cnt}})
                 if "movers" in active_tabs:
                     await self._broadcast_to_tab("movers", {"type": "movers_update", "data": self.movers.get_session_snapshot()})
+                if "majors" in active_tabs:
+                    await self._broadcast_to_tab("majors", {"type": "majors_update", "data": self.movers.get_majors_session_snapshot()})
                 if (self.autobot.is_running or self.autobot.open_trades) and "autobot" in active_tabs:
                     await self._broadcast_to_tab("autobot", {"type": "autobot_update", "data": self.autobot.get_status_payload()})
 

@@ -116,7 +116,7 @@ def test_v34_autobot_min_safe_stop_and_post_sl_45m_cooldown(tmp_path: Path):
         max_leverage=3,
     )
     assert tight_res["eligible"] is False
-    assert "too tight vs fees & tick size" in tight_res["reason"]
+    assert "too tight vs fees" in tight_res["reason"]
 
     # Healthy 1.0% stop (70.00 -> 69.30 = 70 ticks) passes cleanly
     good_res = size_micro_account_trade(

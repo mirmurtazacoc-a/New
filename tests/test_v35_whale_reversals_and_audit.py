@@ -87,7 +87,13 @@ def test_v35_whale_utad_top_reversal_and_intel_enrichment():
     assert enriched["score"] > rev["score"]
     assert "Perp FOMO Trap" in enriched["confirmations"]
 
-    arch = classify_setup_archetype("SHORT", {"whale_reversals": enriched}, {"last_close": 104.1}, 0.035, False)
+    arch = classify_setup_archetype(
+        "SHORT",
+        {"whale_reversals": enriched, "bos_choch": [{"direction": "BEAR", "bars_ago": 2}]},
+        {"last_close": 104.1},
+        0.035,
+        False,
+    )
     assert arch == "🐋 WHALE TOP REVERSAL (UTAD)"
 
 
@@ -132,7 +138,13 @@ def test_v35_whale_spring_bottom_reversal_and_washout_enrichment():
     assert enriched["score"] > rev["score"]
     assert "OI Flush Washout" in enriched["confirmations"]
 
-    arch = classify_setup_archetype("LONG", {"whale_reversals": enriched}, {"last_close": 95.9}, -0.03, False)
+    arch = classify_setup_archetype(
+        "LONG",
+        {"whale_reversals": enriched, "bos_choch": [{"direction": "BULL", "bars_ago": 2}]},
+        {"last_close": 95.9},
+        -0.03,
+        False,
+    )
     assert arch == "🐋 WHALE BOTTOM SPRING"
 
 

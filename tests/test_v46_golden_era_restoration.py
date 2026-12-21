@@ -226,8 +226,8 @@ def test_v46_archetype_fvg_beats_90d_label_and_zone_upper_anchor_prevents_missed
     ez = verdict["play_a"]["entry_zone"]
     ep = verdict["play_a"]["entry_price"]
     if ez[1] > ez[0] and 103.6 > ez[1]:
-        # Entry sits in the upper half (> 50% midpoint) of the zone so shallow taps fill 100% Core instead of MISSED_RUN!
-        assert ep > (ez[0] + ez[1]) * 0.5
+        # v5.2 non-chasing midpoint anchor (>= 50% midpoint, never chasing upper edge!)
+        assert ep >= (ez[0] + ez[1]) * 0.5 and ep < ez[1]
 
 
 def test_v46_trend_aligned_short_allowed_in_mild_btc_uptrend_and_microcap_slot_cap() -> None:
@@ -237,7 +237,7 @@ def test_v46_trend_aligned_short_allowed_in_mild_btc_uptrend_and_microcap_slot_c
     radar.set_valid_symbols(syms)
     radar.market_state["WEAKALTUSDT"] = {"symbol": "WEAKALTUSDT", "last_price": 10.0, "quote_volume_24h": 45_000_000.0}
     for m in ("MICRO1USDT", "MICRO2USDT", "MICRO3USDT"):
-        radar.market_state[m] = {"symbol": m, "last_price": 1.0, "quote_volume_24h": 2_200_000.0}
+        radar.market_state[m] = {"symbol": m, "last_price": 1.0, "quote_volume_24h": 12_000_000.0}
 
     pred = MarketSignalPredictor(client, radar, persist=False)
     wf_good = {"posterior_win_prob": 0.66, "sample_trades": 12, "profit_factor": 1.90, "wins": 8, "losses": 4, "win_rate_pct": 66.7}

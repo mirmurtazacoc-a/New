@@ -405,6 +405,9 @@
         document.getElementById('sc-sl').value = fmtS(sig.active_stop_loss || sig.stop_loss);
         document.getElementById('sc-tp').value = fmtS(sig.tp2);
         window.PerpPulseScalpTab.recalculateSizer();
+      } else if (sig.fromMover5m) {
+        // v5.2: Never inject tight 5m Mover/Major scalp stop into 15m/1H Swing risk/leverage calculator!
+        this.selectPlay(playKey, true);
       } else {
         this.selectPlay(playKey, false);
         window.PerpPulseCharts.setPinnedSignal(sig);

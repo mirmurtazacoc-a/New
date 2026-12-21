@@ -392,7 +392,7 @@ def test_v50_subsecond_tick_ring_and_post_event_wick_envelope_tracking() -> None
 
     pred.update_live_lifecycles(now_ms=2200)
     assert sig["lifecycle"] == "IN_TRADE"
-    assert sig["fill_price"] == 19.98
+    assert sig["fill_price"] == 20.0
 
     # Intra-interval wick at t=2700 taps TP1 (20.78 >= 20.75) and pulls back to 20.55 at t=3300 -> TP1_LOCKED!
     radar.ingest_ticker_array([{"s": "LINKUSDT", "c": "20.78", "P": "4.0", "q": "50500000"}], now_ms=2700)

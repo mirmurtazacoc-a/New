@@ -114,7 +114,7 @@ async def test_multi_slot_concurrent_10_dollar_trades_trailing_and_kill_switch()
     await bot._open_position_order({"grade": "A"}, s_xrp, 1.5000, 1.5000, slot_usd=10.0)
     assert len(bot.open_trades) == 2
 
-    # Rally SOL to +1.4R (70.98) => activates Dynamic Trailing Profit Lock!
+    # Rally SOL to +1.4R (70.98) => v5.2 locks BE+Fees defensively at +0.85R (trailing arms at +1.40R+ single-target)
     radar.ingest_ticker_array(
         [
             {"s": "SOLUSDT", "c": "70.98", "P": "3.2", "q": "120000000"},
@@ -123,8 +123,13 @@ async def test_multi_slot_concurrent_10_dollar_trades_trailing_and_kill_switch()
     )
     await bot._manage_all_open_trades()
     assert bot.open_trades["SOLUSDT"]["be_locked"] is True
+    assert bot.open_trades["SOLUSDT"]["stop_loss"] >= 70.07
+
+    # Rally SOL to +1.45R (71.02) => activates Dynamic Trailing Profit Lock!
+    radar.ingest_ticker_array([{"s": "SOLUSDT", "c": "71.02", "P": "3.4", "q": "122000000"}])
+    await bot._manage_all_open_trades()
     assert bot.open_trades["SOLUSDT"]["trailing_active"] is True
-    assert bot.open_trades["SOLUSDT"]["stop_loss"] > 70.40
+    assert bot.open_trades["SOLUSDT"]["stop_loss"] >= 70.30
 
     # SOL hits Take-Profit (71.55) => SOL slot banks profit while XRP $10 slot stays open!
     radar.ingest_ticker_array([{"s": "SOLUSDT", "c": "71.55", "P": "4.2", "q": "125000000"}])

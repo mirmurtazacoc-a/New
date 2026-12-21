@@ -1016,6 +1016,10 @@ class OnlineTradingModelLearner:
                     if pos_feat in FEATURE_NAMES:
                         fi = FEATURE_NAMES.index(pos_feat)
                         w_out[fi] = max(flr, float(w_out[fi]))
+                # v5.2: Zero missingness-indicator weights so historical missing-OBI epochs never penalize live setups!
+                for mf in ("has_full_context", "has_walk_forward", "has_obi"):
+                    if mf in FEATURE_NAMES:
+                        w_out[FEATURE_NAMES.index(mf)] = 0.0
                 return w_out
 
             best_inner_brier = 999.0
@@ -1300,9 +1304,14 @@ class OnlineTradingModelLearner:
                 continue
             if (
                 st["trades"] >= 6
-                and st["raw_win_rate_pct"] <= 30.0
-                and st["posterior_win_prob"] <= 0.455
+                and st["raw_win_rate_pct"] <= 33.0
+                and st["posterior_win_prob"] <= 0.46
                 and st["cumulative_r"] <= -2.50
+            ) or (
+                st["trades"] >= 15
+                and st["raw_win_rate_pct"] <= 38.0
+                and st["posterior_expected_r"] <= -0.04
+                and st["cumulative_r"] <= -8.0
             ):
                 q_archs[arch] = f"{st['wins']}W-{st['losses']}L ({st['cumulative_r']:+.2f}R)"
                 if live_clock_active and st["last_resolved_ms"] > 0:

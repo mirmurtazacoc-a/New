@@ -84,11 +84,13 @@ def size_micro_account_trade(
 
     side = "LONG" if entry_price > stop_loss else "SHORT"
     stop_dist = abs(entry_price - stop_loss)
-    min_safe_stop = max(entry_price * 0.0062, 20.0 * tick_size)
+    _mega_auto = {"BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT"}
+    min_stop_pct_auto = 0.0044 if symbol.upper() in _mega_auto else 0.0080
+    min_safe_stop = max(entry_price * min_stop_pct_auto, 20.0 * tick_size)
     if stop_dist < min_safe_stop:
         return {
             "eligible": False,
-            "reason": f"Skipped {symbol}: Stop distance ({stop_dist / entry_price * 100:.2f}%) too tight vs fees & tick size.",
+            "reason": f"Skipped {symbol}: Stop distance ({stop_dist / entry_price * 100:.2f}%) too tight vs fees & noise ({min_stop_pct_auto * 100:.2f}% floor).",
         }
     tp_dist = (take_profit - entry_price) if side == "LONG" else (entry_price - take_profit)
     if tp_dist <= 0:
@@ -247,6 +249,10 @@ class BinanceSignedExecutor:
         side: str,
         price_str: str,
         qty_str: str,
+        tick_size: float = 0.0,
+        price_precision: int = 4,
+        best_bid: float = 0.0,
+        best_ask: float = 0.0,
     ) -> Dict[str, Any]:
         order_side = "BUY" if side == "LONG" else "SELL"
         try:
@@ -264,18 +270,23 @@ class BinanceSignedExecutor:
             )
         except RuntimeError as exc:
             if "-5022" in str(exc):
-                return await self._signed_request(
-                    "POST",
-                    "/fapi/v1/order",
-                    {
-                        "symbol": symbol,
-                        "side": order_side,
-                        "type": "LIMIT",
-                        "timeInForce": "GTC",
-                        "price": price_str,
-                        "quantity": qty_str,
-                    },
-                )
+                # v5.2: Re-quote 1 tick passive as GTX post-only first (never silently pay 2.5x Taker fee!)
+                if tick_size > 0 and best_bid > 0 and best_ask > 0:
+                    passive_px = (best_bid - tick_size) if side == "LONG" else (best_ask + tick_size)
+                    passive_str = format_step(passive_px, tick_size, price_precision, round_down=(side == "LONG"))
+                    return await self._signed_request(
+                        "POST",
+                        "/fapi/v1/order",
+                        {
+                            "symbol": symbol,
+                            "side": order_side,
+                            "type": "LIMIT",
+                            "timeInForce": "GTX",
+                            "price": passive_str,
+                            "quantity": qty_str,
+                        },
+                    )
+                raise
             raise
 
     async def place_protective_brackets(
@@ -483,7 +494,9 @@ class MicroAutoScalpBot:
 
                 ots = raw.get("open_trades", {})
                 if isinstance(ots, dict):
-                    self.open_trades = {k: v for k, v in ots.items() if isinstance(v, dict) and v.get("mode") == "PAPER"}
+                    self.open_trades = {
+                        k: v for k, v in ots.items() if isinstance(v, dict) and v.get("mode") in ("PAPER", "LIVE")
+                    }
         except Exception as exc:
             logger.debug("AutoBot state load skipped: %s", exc)
 
@@ -492,12 +505,14 @@ class MicroAutoScalpBot:
             return
         try:
             config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-            paper_ots = {k: v for k, v in self.open_trades.items() if v.get("mode") == "PAPER"}
+            persisted_ots = {
+                k: v for k, v in self.open_trades.items() if v.get("mode") in ("PAPER", "LIVE")
+            }
             payload = {
                 "starting_equity": self.starting_equity,
                 "paper_equity": round(self.paper_equity, 4),
                 "settings": self.settings,
-                "open_trades": paper_ots,
+                "open_trades": persisted_ots,
                 "trade_history": self.trade_history[:100],
                 "equity_curve": self.equity_curve[-200:],
                 "decision_log": self.decision_log[:60],
@@ -806,8 +821,13 @@ class MicroAutoScalpBot:
             c_sym = cand["symbol"]
             c_side = str(cand.get("side", "LONG")).upper()
             c_arch = str(cand.get("archetype", ""))
-            # v4.4: Block 0%-WR Auto-Bot bleed archetypes & high two-sided conflict (counter_score >= 48)
-            if c_arch in ("🥀 EXHAUSTED TOP REVERSAL SHORT", "💎 90D BOTTOM REVERSAL LONG", "BOS STRUCTURE CONTINUATION"):
+            # v5.2: Block 0%-WR Auto-Bot bleed archetypes & high two-sided conflict (counter_score >= 48)
+            if c_arch in (
+                "🥀 EXHAUSTED TOP REVERSAL SHORT",
+                "💎 90D BOTTOM REVERSAL LONG",
+                "BOS STRUCTURE CONTINUATION",
+                "MULTI-TF CONFLUENCE PULLBACK",
+            ):
                 continue
             if float(cand.get("counter_score", 30.0) or 30.0) >= 48.0:
                 continue
@@ -820,6 +840,20 @@ class MicroAutoScalpBot:
                 continue
 
             lc_cand = cand.get("liquidity_context") or {}
+            cap_cand = cand.get("capital_context") or {}
+            alpha_cand = cand.get("alpha_context") if isinstance(cand.get("alpha_context"), dict) else {
+                "archetype": c_arch,
+                "adx14": cap_cand.get("adx14"),
+                "chop14": cap_cand.get("chop14"),
+                "market_regime": cap_cand.get("market_regime", ""),
+                "rs_regime": cap_cand.get("rs_regime", "IN_LINE"),
+                "rs_vs_btc_pct": cap_cand.get("rs_vs_btc_pct", 0.0),
+                "rs_zscore": cap_cand.get("rs_zscore", 0.0),
+                "trapped_oi_regime": cap_cand.get("trapped_oi_regime", "NONE"),
+                "spot_perp_regime": cap_cand.get("spot_perp_regime", "NEUTRAL"),
+                "basis_pct": cap_cand.get("basis_pct", 0.0),
+                "cross_ex_regime": cap_cand.get("cross_ex_regime", "NEUTRAL"),
+            }
             ml_eval = self.learner.score_setup(
                 symbol=c_sym,
                 side=c_side,
@@ -835,14 +869,19 @@ class MicroAutoScalpBot:
                 liquidity_context=lc_cand,
                 funding_rate_pct=float(lc_cand.get("funding_rate_pct", 0.0) or 0.0),
                 obi=lc_cand.get("obi"),
-                squeeze_intel=radar_sq,
+                squeeze_intel=lc_cand.get("squeeze_intel") or radar_sq,
+                alpha_context=alpha_cand,
             )
             if ml_eval["quarantined"]:
                 continue
             cand_grade = str(cand.get("grade", "A"))
             is_gpu_cand = str(cand.get("archetype", "")) == "GPU TENSOR SCALP"
-            min_req_r = 0.44 if is_gpu_cand else (0.42 if cand_grade == "A+" else 0.36)
-            min_req_prob = 65.5 if is_gpu_cand else (64.5 if cand_grade == "A+" else 62.5)
+            is_15m_cand = str(cand.get("timeframe", "5m")) == "15m"
+            min_req_r = 0.45 if is_15m_cand else (0.44 if is_gpu_cand else (0.42 if cand_grade == "A+" else 0.36))
+            min_req_prob = 65.5 if (is_gpu_cand or is_15m_cand) else (64.5 if cand_grade == "A+" else 62.5)
+            qvol_cand = float(cap_cand.get("quote_volume_24h", 0.0) or 0.0)
+            if is_15m_cand and 0.0 < qvol_cand < 15_000_000.0:
+                continue
             if float(ml_eval["calibrated_expected_r"]) < min_req_r or float(ml_eval["calibrated_win_prob_pct"]) < min_req_prob:
                 continue
 
@@ -895,11 +934,15 @@ class MicroAutoScalpBot:
             is_decoupled_mover = vol_mult >= 2.2
             sig_wr = sig.get("whale_reversal") or {}
             has_whale_top_rev = sig_wr.get("signal") == "TOP_REVERSAL" and int(sig_wr.get("score", 0) or 0) >= 78
-            # v4.1 Auto-Bot 5m Spring Guard: 5m WHALE BOTTOM SPRING went 23.5% WR (-$4.58) — require strong volume & >=65% win prob!
+            # v5.2 Auto-Bot Whale Spring Guard (both 5m AND 15m): require A+ & walk-forward PF >= 1.25
+            wf_pf_bot = float((sig.get("walk_forward") or {}).get("profit_factor", 1.0) or 1.0)
+            if "WHALE BOTTOM SPRING" in str(sig.get("archetype", "")).upper() and (
+                sig.get("grade") != "A+" or wf_pf_bot < 1.25
+            ):
+                continue
             if (
-                str(sig.get("timeframe", "")) == "5m"
-                and "WHALE" in str(sig.get("archetype", "")).upper()
-                and (vol_mult < 1.65 or float(sig.get("win_prob_pct", 0.0) or 0.0) < 65.0)
+                "WHALE" in str(sig.get("archetype", "")).upper()
+                and (vol_mult < 1.55 or float(sig.get("win_prob_pct", 0.0) or 0.0) < 65.0)
             ):
                 continue
 
@@ -1054,7 +1097,10 @@ class MicroAutoScalpBot:
 
         if self.mode == "LIVE":
             await self.executor.configure_isolated_leverage(sym, sized["leverage"])
-            order_resp = await self.executor.place_maker_limit_entry(sym, side, entry_str, sized["qty_str"])
+            order_resp = await self.executor.place_maker_limit_entry(
+                sym, side, entry_str, sized["qty_str"],
+                tick_size=tick, price_precision=p_prec, best_bid=best_bid, best_ask=best_ask,
+            )
             order_id = int(order_resp.get("orderId", 0))
             self.open_trades[sym] = {
                 "id": f"LIVE_{sym}_{now_ms}",
@@ -1108,10 +1154,13 @@ class MicroAutoScalpBot:
                 f"[LIVE ${slot_usd:.0f} SLOT] GTX {side} {sym} @ {entry_str} | Notional ${sized['notional_usd']} ({sized['leverage']}x Iso)",
             )
         else:
-            # PAPER mode: if entry sits at best_bid (LONG) / best_ask (SHORT) within tight book, fill immediately on active tape or rest
-            immediate_fill = (side == "LONG" and best_ask <= float(entry_str) * 1.0004) or (
-                side == "SHORT" and best_bid >= float(entry_str) * 0.9996
-            )
+            # PAPER mode (v5.2): realistic GTX maker immediate-fill check (must actually touch/cross passive price!)
+            if best_bid > 0 and best_ask > 0:
+                immediate_fill = (side == "LONG" and best_ask <= float(entry_str)) or (
+                    side == "SHORT" and best_bid >= float(entry_str)
+                )
+            else:
+                immediate_fill = False
             fill_px = float(entry_str)
             self.open_trades[sym] = {
                 "id": f"PAPER_{sym}_{now_ms}",
@@ -1281,12 +1330,20 @@ class MicroAutoScalpBot:
 
         slot_changed = False
 
-        # 2b. TP1 Stage (v4.4): Bank 35% realized cash at Maker fee & keep 65% runner for TP2 with breathing room at BE+0.08R!
+        # 2b. v5.2 Pre-TP1 +0.85R Defensive Breakeven+Fees Lock (prevents +0.85R..+1.30R winners turning into -1R losses!)
         tp1_px = ot.get("tp1")
+        if not ot.get("tp1_banked") and not ot.get("be_locked") and cur_r >= 0.85:
+            ot["stop_loss"] = float(ot["breakeven_price"])
+            ot["be_locked"] = True
+            ot["status"] = "BE_LOCKED"
+            self._log("PROTECT", f"[{sym}] Hit +{cur_r:.2f}R -> Defensive BE+Fees lock ({ot['stop_loss']})!")
+            slot_changed = True
+
+        # 2c. TP1 Stage (v5.2): Bank 50% realized cash at Maker fee & keep 50% runner at BE+Fees (guarantees >=+0.68R!)
         if tp1_px and not ot.get("tp1_banked"):
             hit_tp1 = (side == "LONG" and live_px >= float(tp1_px)) or (side == "SHORT" and live_px <= float(tp1_px))
             if hit_tp1:
-                scale_qty = round(qty * 0.35, 8)
+                scale_qty = round(qty * 0.50, 8)
                 rem_qty = max(0.0, round(qty - scale_qty, 8))
                 if scale_qty > 0 and rem_qty > 0:
                     tp1_f = float(tp1_px)
@@ -1300,14 +1357,7 @@ class MicroAutoScalpBot:
                     ot["margin_usd"] = round(float(ot.get("margin_usd", 0.0)) * (rem_qty / max(qty, 1e-12)), 2)
                     ot["tp1_banked"] = True
                     ot["tp1_realized_pnl_usd"] = round(float(ot.get("tp1_realized_pnl_usd", 0.0)) + net_part, 4)
-                    p_prec = ot["price_precision"]
-                    tick = ot["tick_size"]
-                    plus_sl = (
-                        float(format_step(fill + 0.08 * init_risk_px, tick, p_prec, round_down=True))
-                        if side == "LONG"
-                        else float(format_step(fill - 0.08 * init_risk_px, tick, p_prec, round_down=False))
-                    )
-                    ot["stop_loss"] = max(float(ot["breakeven_price"]), plus_sl) if side == "LONG" else min(float(ot["breakeven_price"]), plus_sl)
+                    ot["stop_loss"] = float(ot["breakeven_price"])
                     ot["be_locked"] = True
                     ot["status"] = "TP1_LOCKED"
                     self.trade_history.insert(
@@ -1320,7 +1370,7 @@ class MicroAutoScalpBot:
                             "timeframe": ot.get("timeframe", "5m"),
                             "archetype": ot.get("archetype", "PREDICTED_SETUP"),
                             "is_partial_tp1": True,
-                            "slot_usd": round(float(ot.get("slot_usd", 10.0)) * 0.35, 2),
+                            "slot_usd": round(float(ot.get("slot_usd", 10.0)) * 0.50, 2),
                             "grade": ot.get("grade", "A"),
                             "qty": scale_qty,
                             "leverage": ot["leverage"],
@@ -1328,19 +1378,17 @@ class MicroAutoScalpBot:
                             "exit_price": tp1_f,
                             "fees_usd": round(fee_part, 4),
                             "net_pnl_usd": net_part,
-                            "reason": "TP1_35PCT_BANKED",
+                            "reason": "TP1_50PCT_BANKED",
                             "closed_ms": now_ms,
                         },
                     )
-                    if net_part > 0.01:
-                        self.consecutive_losses = 0
                     self._log(
                         "WIN",
-                        f"[TP1 BANKED 35%] {side} {sym} @ {tp1_f} | Banked +${net_part:.3f} | 65% Runner SL->BE+0.08R ({ot['stop_loss']})",
+                        f"[TP1 BANKED 50%] {side} {sym} @ {tp1_f} | Banked +${net_part:.3f} | 50% Runner SL->BE+Fees ({ot['stop_loss']})",
                     )
                     slot_changed = True
 
-        # 3. Stage-1 Protection: only fire pre-TP1 BE lock if no TP1 exists (or after +1.30R) so trades aren't choked before TP1!
+        # 3. Stage-1 Protection fallback (already covered at +0.85R above)
         be_trig_r = 1.35 if tp1_px else 1.25
         if not ot.get("be_locked") and cur_r >= be_trig_r:
             p_prec = ot["price_precision"]
@@ -1356,10 +1404,10 @@ class MicroAutoScalpBot:
             self._log("PROTECT", f"[{sym}] Hit +{cur_r:.2f}R -> Stop locked at +0.22R Profit ({ot['stop_loss']})!")
             slot_changed = True
 
-        # 4. Stage-2 Trailing Profit Lock: wait until +1.75R when TP1 exists (+1.38R single-target) & leave ~0.85R ATR room to hit TP2!
-        trail_trig_r = 1.75 if tp1_px else 1.38
+        # 4. Stage-2 Trailing Profit Lock: lock +0.45R at +1.80R and trail 55% of peak above +1.95R
+        trail_trig_r = 1.80 if tp1_px else 1.40
         if cur_r >= trail_trig_r:
-            lock_r = max(0.58, float(ot["peak_r"]) * 0.52)
+            lock_r = max(0.45, float(ot["peak_r"]) * 0.55) if cur_r >= 1.95 else 0.45
             p_prec = ot["price_precision"]
             tick = ot["tick_size"]
             if side == "LONG":
@@ -1406,33 +1454,126 @@ class MicroAutoScalpBot:
         pos_amt = await self.executor.query_position_amt(sym)
         if abs(pos_amt) == 0:
             await self.executor.cancel_all_and_flatten(sym)
-            # Compute position-level PnL directly (immune to other concurrent open slots locking free margin!)
+            # v5.2: Query real /fapi/v1/userTrades for exact realized PnL + commission when available
             fill_live = float(ot.get("fill_price") or ot["entry_price"])
             qty_live = float(ot.get("qty", 0.0) or 0.0)
-            gross_live = qty_live * ((live_px - fill_live) if side == "LONG" else (fill_live - live_px))
             est_fee_live = qty_live * (fill_live + live_px) * (float(ot.get("taker_fee_pct", 0.05)) / 100.0)
+            gross_live = qty_live * ((live_px - fill_live) if side == "LONG" else (fill_live - live_px))
             pnl = round(gross_live - est_fee_live, 4)
+            actual_exit_px = live_px
+            try:
+                trades_raw = await self.executor._signed_request(
+                    "GET",
+                    "/fapi/v1/userTrades",
+                    {"symbol": sym, "startTime": max(0, int(ot.get("opened_ms") or now_ms) - 5000), "limit": 20},
+                )
+                if isinstance(trades_raw, list) and trades_raw:
+                    real_rpnl = sum(float(tr.get("realizedPnl", 0.0) or 0.0) for tr in trades_raw)
+                    real_comm = sum(float(tr.get("commission", 0.0) or 0.0) for tr in trades_raw)
+                    pnl = round(real_rpnl - real_comm, 4)
+                    est_fee_live = round(real_comm, 4)
+                    actual_exit_px = float(trades_raw[-1].get("price", live_px) or live_px)
+            except Exception:
+                pass
             avail_bal = await self.executor.fetch_usdt_balance()
             other_margin = sum(float(x.get("margin_usd", 0.0)) for k, x in self.open_trades.items() if k != sym and x.get("mode") == "LIVE")
             self.live_equity = round(avail_bal + other_margin, 4)
-            self._record_closed_trade(ot, live_px, pnl, round(est_fee_live, 4), "SERVER_BRACKET_EXIT")
+            self._record_closed_trade(ot, actual_exit_px, pnl, round(est_fee_live, 4), "SERVER_BRACKET_EXIT")
             self.open_trades.pop(sym, None)
             return
 
         fill = float(ot["fill_price"] or ot["entry_price"])
         init_risk_px = max(abs(fill - float(ot["initial_stop_loss"])), 1e-12)
         gross_diff = (live_px - fill) if side == "LONG" else (fill - live_px)
+        cur_r_live = gross_diff / init_risk_px
         ot["unrealized_pnl_usd"] = round(abs(pos_amt) * gross_diff, 4)
-        ot["unrealized_r"] = round(gross_diff / init_risk_px, 2)
+        ot["unrealized_r"] = round(cur_r_live, 2)
+        ot["peak_r"] = max(float(ot.get("peak_r", 0.0)), cur_r_live)
+        filled_ms_l = int(ot.get("filled_ms") or ot.get("opened_ms") or now_ms)
 
-        if not ot.get("be_locked") and ot["unrealized_r"] >= 1.0:
+        # v5.2 LIVE Parity: Early Thesis Abort & 45m Stale-Scalp Scratch
+        if (
+            not ot.get("tp1_banked")
+            and not ot.get("be_locked")
+            and self.predictor is not None
+            and hasattr(self.predictor, "_check_in_trade_thesis_abort")
+        ):
+            abort_live = self.predictor._check_in_trade_thesis_abort(
+                {"symbol": sym, "side": side, "timeframe": ot.get("timeframe", "5m"), "filled_ms": filled_ms_l, "mfe_r": ot["peak_r"]},
+                cur_r_live,
+                now_ms,
+            )
+            if abort_live:
+                await self.executor.cancel_all_and_flatten(sym)
+                self._log("PROTECT", f"[LIVE {sym}] {abort_live} (@ {cur_r_live:+.2f}R)")
+                self.open_trades.pop(sym, None)
+                return
+        if (
+            str(ot.get("timeframe", "5m")) in ("3m", "5m")
+            and not ot.get("tp1_banked")
+            and not ot.get("be_locked")
+            and (now_ms - filled_ms_l) >= 45 * 60 * 1000
+            and float(ot.get("peak_r", 0.0)) < 0.30
+            and -0.45 <= cur_r_live <= -0.08
+        ):
+            await self.executor.cancel_all_and_flatten(sym)
+            self._log("INFO", f"[LIVE {sym}] 45m STALE_SCALP_SCRATCH @ {cur_r_live:+.2f}R")
+            self.open_trades.pop(sym, None)
+            return
+
+        # v5.2 LIVE Parity: +0.85R Defensive Breakeven+Fees Lock
+        if not ot.get("be_locked") and cur_r_live >= 0.85:
             be_str = format_step(ot["breakeven_price"], tick, p_prec, round_down=(side != "LONG"))
             new_sl = await self.executor.move_stop_order(sym, side, ot.get("sl_order_id"), be_str)
             ot["sl_order_id"] = new_sl.get("orderId")
             ot["stop_loss"] = float(be_str)
             ot["be_locked"] = True
             ot["status"] = "BE_LOCKED"
-            self._log("PROTECT", f"[LIVE] {sym} Server STOP_MARKET moved to Breakeven+Fees ({be_str}).")
+            self._log("PROTECT", f"[LIVE] {sym} Hit +{cur_r_live:.2f}R -> Server SL moved to BE+Fees ({be_str}).")
+
+        # v5.2 LIVE Parity: Reduce-Only 50% TP1 partial exit
+        tp1_live = ot.get("tp1")
+        if tp1_live and not ot.get("tp1_banked"):
+            hit_tp1_l = (side == "LONG" and live_px >= float(tp1_live)) or (side == "SHORT" and live_px <= float(tp1_live))
+            if hit_tp1_l:
+                meta_l = self.client.symbols_meta.get(sym, {})
+                step_l = float(meta_l.get("stepSize", 0.001) or 0.001)
+                q_prec_l = int(meta_l.get("quantityPrecision", 3))
+                half_qty_s = format_step(abs(pos_amt) * 0.50, step_l, q_prec_l, round_down=True)
+                if float(half_qty_s) > 0:
+                    try:
+                        await self.executor._signed_request(
+                            "POST",
+                            "/fapi/v1/order",
+                            {
+                                "symbol": sym,
+                                "side": "SELL" if side == "LONG" else "BUY",
+                                "type": "MARKET",
+                                "quantity": half_qty_s,
+                                "reduceOnly": "true",
+                            },
+                        )
+                        ot["qty"] = max(0.0, round(abs(pos_amt) - float(half_qty_s), 8))
+                        ot["tp1_banked"] = True
+                        ot["status"] = "TP1_LOCKED"
+                        self._log("WIN", f"[LIVE TP1 50%] Reduced {half_qty_s} {sym} @ ~{live_px}.")
+                    except Exception as exc:
+                        self._log("WARN", f"[LIVE TP1] Partial close skipped on {sym}: {exc}")
+
+        # v5.2 LIVE Parity: +1.85R trailing server stop
+        if cur_r_live >= 1.85:
+            lock_r_l = max(0.45, float(ot["peak_r"]) * 0.55) if cur_r_live >= 1.95 else 0.45
+            cand_sl_l = (fill + lock_r_l * init_risk_px) if side == "LONG" else (fill - lock_r_l * init_risk_px)
+            better_l = (side == "LONG" and cand_sl_l > float(ot["stop_loss"]) + tick) or (
+                side == "SHORT" and cand_sl_l < float(ot["stop_loss"]) - tick
+            )
+            if better_l:
+                tr_str = format_step(cand_sl_l, tick, p_prec, round_down=(side == "LONG"))
+                new_sl_t = await self.executor.move_stop_order(sym, side, ot.get("sl_order_id"), tr_str)
+                ot["sl_order_id"] = new_sl_t.get("orderId")
+                ot["stop_loss"] = float(tr_str)
+                ot["trailing_active"] = True
+                ot["status"] = "PROFIT_TRAILING"
 
     def _close_paper_trade(self, sym: str, exit_price: float, reason: str, is_taker_exit: bool) -> None:
         ot = self.open_trades.pop(sym, None)
@@ -1470,12 +1611,14 @@ class MicroAutoScalpBot:
         reason: str,
     ) -> None:
         now_ms = int(time.time() * 1000)
-        if net_pnl < -0.01:
+        tot_slot_pnl = net_pnl + float(ot.get("tp1_realized_pnl_usd", 0.0) or 0.0)
+        init_r_usd = max(0.05, float(ot.get("initial_risk_usd", 0.18) or 0.18))
+        if tot_slot_pnl < -0.01:
             self.consecutive_losses += 1
             if self.consecutive_losses >= 4:
                 self.cooldown_until_ms = now_ms + 15 * 60 * 1000
                 self._log("WARN", "4 consecutive losses — 15-minute cooldown activated.")
-        elif net_pnl > 0.01:
+        elif tot_slot_pnl > 0.15 * init_r_usd:
             self.consecutive_losses = 0
 
         rec = {

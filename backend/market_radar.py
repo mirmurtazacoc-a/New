@@ -861,7 +861,7 @@ class MarketRadar:
         kbuf_15 = self.kline_15m_buffers.get(symbol)
         if kbuf_15 and since_ms > 0:
             for b in kbuf_15:
-                b_open = int(b.get("open_time", 0) or 0)
+                b_open = int(b.get("open_ms") or b.get("open_time") or (int(b.get("time", 0) or 0) * 1000))
                 if (b_open > since_ms) if exclusive else (b_open >= since_ms):
                     b_hi = float(b.get("high", fallback_px) or fallback_px)
                     b_lo = float(b.get("low", fallback_px) or fallback_px)

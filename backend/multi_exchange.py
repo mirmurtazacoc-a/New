@@ -33,37 +33,63 @@ OKX_SWAP_TICKERS_URL = "https://www.okx.com/api/v5/market/tickers?instType=SWAP"
 _K_PREFIX_COINS = {"PEPE", "BONK", "SHIB", "FLOKI", "LUNC", "XEC", "SATS", "RATS", "CAT", "MOG", "CHEEMS", "WHY"}
 
 
-def map_base_to_binance_symbol(base_coin: str, valid_symbols: Optional[Set[str]] = None) -> Tuple[str, float]:
-    """
-    Map external venue base coin (e.g. Hyperliquid `kPEPE`, OKX `PEPE`) to Binance USDT Perp symbol
-    and return `(binance_symbol, price_scale_factor_to_binance)`.
-    """
+def _parse_contract_scale(base_coin: str) -> Tuple[str, float]:
+    """Extract `(core_symbol, unit_multiplier)` from venue contract prefixes/suffixes (k, 1000, 10000, 100000, 1000000, 1M)."""
     b = str(base_coin or "").strip()
     if not b:
         return "", 1.0
-    is_k_scaled = False
     if len(b) >= 4 and b[0] == "k" and b[1:].isupper():
-        b_core = b[1:]
-        is_k_scaled = True
-    elif b.upper().startswith("1000") and len(b) > 4:
-        b_core = b[4:].upper()
-        is_k_scaled = True
-    else:
-        b_core = b.upper()
+        return b[1:], 1000.0
+    bu = b.upper()
+    for pfx, mult in (
+        ("1000000", 1_000_000.0),
+        ("100000", 100_000.0),
+        ("10000", 10_000.0),
+        ("1000", 1_000.0),
+        ("1M", 1_000_000.0),
+    ):
+        if bu.startswith(pfx) and len(bu) > len(pfx) and bu[len(pfx) :].isalpha():
+            return bu[len(pfx) :], mult
+    for sfx, mult in (("1000000", 1_000_000.0), ("10000", 10_000.0), ("1000", 1_000.0)):
+        if bu.endswith(sfx) and len(bu) > len(sfx) and bu[: -len(sfx)].isalpha():
+            return bu[: -len(sfx)], mult
+    return bu, 1.0
 
-    direct = f"{b_core}USDT"
-    scaled_1000 = f"1000{b_core}USDT"
 
+def map_base_to_binance_symbol(base_coin: str, valid_symbols: Optional[Set[str]] = None) -> Tuple[str, float]:
+    """
+    Map external venue base coin (e.g. Hyperliquid `kPEPE`, Bybit `10000SATS` / `1000000MOG`, OKX `PEPE`)
+    to Binance USDT Perp symbol and return `(binance_symbol, price_scale_factor_to_binance)`.
+    """
+    b_core, ext_mult = _parse_contract_scale(base_coin)
+    if not b_core:
+        return "", 1.0
+
+    candidates: List[Tuple[str, float]] = [
+        (f"{b_core}USDT", 1.0),
+        (f"1000{b_core}USDT", 1000.0),
+        (f"10000{b_core}USDT", 10_000.0),
+        (f"100000{b_core}USDT", 100_000.0),
+        (f"1000000{b_core}USDT", 1_000_000.0),
+        (f"1M{b_core}USDT", 1_000_000.0),
+    ]
     if valid_symbols:
-        if scaled_1000 in valid_symbols and direct not in valid_symbols:
-            px_mult = 1.0 if is_k_scaled else 1000.0
-            return scaled_1000, px_mult
-        if direct in valid_symbols:
-            px_mult = 0.001 if is_k_scaled else 1.0
-            return direct, px_mult
-    if is_k_scaled or b_core in _K_PREFIX_COINS:
-        return scaled_1000, (1.0 if is_k_scaled else 1000.0)
-    return direct, 1.0
+        # Prefer exact scale match if present
+        for sym_c, bin_mult in candidates:
+            if sym_c in valid_symbols and abs(bin_mult - ext_mult) < 1e-6:
+                return sym_c, 1.0
+        for sym_c, bin_mult in candidates:
+            if sym_c in valid_symbols:
+                return sym_c, (bin_mult / ext_mult)
+    if ext_mult > 1.0:
+        if ext_mult >= 1_000_000.0:
+            return f"1000000{b_core}USDT", 1.0
+        if ext_mult >= 10_000.0:
+            return f"{int(ext_mult)}{b_core}USDT", 1.0
+        return f"1000{b_core}USDT", 1.0
+    if b_core in _K_PREFIX_COINS:
+        return f"1000{b_core}USDT", 1000.0
+    return f"{b_core}USDT", 1.0
 
 
 def normalize_hyperliquid_payload(
@@ -243,7 +269,7 @@ def evaluate_cross_exchange_consensus(
     ext_oi = hl_oi + byb_oi + okx_oi
     global_oi = bin_oi + ext_oi
 
-    venues = (1 if bin_oi > 0 or bin_px > 0 else 0) + (1 if hl_oi > 0 else 0) + (1 if byb_oi > 0 else 0) + (1 if okx_oi > 0 else 0)
+    venues = (1 if bin_oi > 0 else 0) + (1 if hl_oi > 0 else 0) + (1 if byb_oi > 0 else 0) + (1 if okx_oi > 0 else 0)
     ext_share_pct = round((ext_oi / global_oi * 100.0), 1) if global_oi > 0 else 0.0
 
     # Weighted 4-Exchange Global OI 15m & 1h % change
@@ -262,8 +288,14 @@ def evaluate_cross_exchange_consensus(
     hl_fund = float(hl["funding_8h_pct"]) if hl else None
     byb_fund = float(bybit["funding_8h_pct"]) if bybit else None
 
-    # Cross-venue price premium (positive => Binance perp trading richer than external venues)
-    ext_marks = [float(x["mark_price"]) for x in (hl, bybit, okx) if x and float(x.get("mark_price", 0.0)) > 0]
+    # Cross-venue price premium (v5.2: sanity-reject any residual >5% multiplier mismatch!)
+    ext_marks = [
+        float(x["mark_price"])
+        for x in (hl, bybit, okx)
+        if x
+        and float(x.get("mark_price", 0.0)) > 0
+        and (bin_px <= 0 or abs(float(x["mark_price"]) - bin_px) / bin_px <= 0.05)
+    ]
     bin_vs_ext_prem_pct = 0.0
     if bin_px > 0 and ext_marks:
         med_ext = sorted(ext_marks)[len(ext_marks) // 2]
@@ -507,12 +539,36 @@ class MultiExchangeAggregator:
             if ring is None:
                 ring = deque(maxlen=96)
                 self.ext_oi_rings[sym] = ring
+            snap_tuple = (ts, hl_oi, byb_oi, okx_oi)
             if ring and (ts - ring[-1][0]) < 20.0:
-                ring[-1] = (ts, ext_oi, hl_oi)
+                ring[-1] = snap_tuple
             else:
-                ring.append((ts, ext_oi, hl_oi))
+                ring.append(snap_tuple)
 
-    def _get_ext_oi_deltas(self, symbol: str, cur_ext_oi: float, cur_hl_oi: float, now_s: Optional[float] = None) -> Tuple[float, float, float]:
+    @staticmethod
+    def _like_for_like_oi_delta(
+        cur_hl: float, cur_byb: float, cur_okx: float,
+        old_hl: float, old_byb: float, old_okx: float,
+    ) -> float:
+        cur_sum = 0.0
+        old_sum = 0.0
+        for c_v, o_v in ((cur_hl, old_hl), (cur_byb, old_byb), (cur_okx, old_okx)):
+            if c_v > 0 and o_v > 0:
+                cur_sum += c_v
+                old_sum += o_v
+        if old_sum <= 0:
+            return 0.0
+        return ((cur_sum - old_sum) / old_sum) * 100.0
+
+    def _get_ext_oi_deltas(
+        self,
+        symbol: str,
+        cur_ext_oi: float,
+        cur_hl_oi: float,
+        cur_byb_oi: float = 0.0,
+        cur_okx_oi: float = 0.0,
+        now_s: Optional[float] = None,
+    ) -> Tuple[float, float, float]:
         ring = self.ext_oi_rings.get(symbol)
         if not ring or cur_ext_oi <= 0:
             return 0.0, 0.0, 0.0
@@ -521,19 +577,39 @@ class MultiExchangeAggregator:
         ext_d1h = 0.0
         hl_d15 = 0.0
         got_15 = False
-        for t_old, e_old, h_old in reversed(ring):
+        for item in reversed(ring):
+            t_old = float(item[0])
             age = ts - t_old
-            if not got_15 and 600.0 <= age <= 1500.0 and e_old > 0:
-                ext_d15 = ((cur_ext_oi - e_old) / e_old) * 100.0
-                if cur_hl_oi > 0 and h_old > 0:
-                    hl_d15 = ((cur_hl_oi - h_old) / h_old) * 100.0
-                got_15 = True
-            if 2100.0 <= age <= 5400.0 and e_old > 0:
-                ext_d1h = ((cur_ext_oi - e_old) / e_old) * 100.0
-                break
+            if len(item) >= 4:
+                o_hl, o_byb, o_okx = float(item[1]), float(item[2]), float(item[3])
+                if not got_15 and 600.0 <= age <= 1500.0:
+                    ext_d15 = self._like_for_like_oi_delta(cur_hl_oi, cur_byb_oi, cur_okx_oi, o_hl, o_byb, o_okx)
+                    if cur_hl_oi > 0 and o_hl > 0:
+                        hl_d15 = ((cur_hl_oi - o_hl) / o_hl) * 100.0
+                    got_15 = True
+                if 2100.0 <= age <= 5400.0:
+                    ext_d1h = self._like_for_like_oi_delta(cur_hl_oi, cur_byb_oi, cur_okx_oi, o_hl, o_byb, o_okx)
+                    break
+            else:
+                e_old, h_old = float(item[1]), float(item[2])
+                if not got_15 and 600.0 <= age <= 1500.0 and e_old > 0:
+                    ext_d15 = ((cur_ext_oi - e_old) / e_old) * 100.0
+                    if cur_hl_oi > 0 and h_old > 0:
+                        hl_d15 = ((cur_hl_oi - h_old) / h_old) * 100.0
+                    got_15 = True
+                if 2100.0 <= age <= 5400.0 and e_old > 0:
+                    ext_d1h = ((cur_ext_oi - e_old) / e_old) * 100.0
+                    break
         if abs(ext_d1h) < 1e-6 and got_15:
             ext_d1h = ext_d15
         return ext_d15, ext_d1h, hl_d15
+
+    def _is_venue_fresh(self, venue_key: str, now_s: float, max_age_s: float = 150.0) -> bool:
+        vh = self.venue_health.get(venue_key) or {}
+        upd_ms = int(vh.get("updated_ms", 0) or 0)
+        if upd_ms <= 0:
+            return True
+        return (now_s * 1000.0 - float(upd_ms)) <= (max_age_s * 1000.0)
 
     def get_symbol_consensus(
         self,
@@ -541,14 +617,17 @@ class MultiExchangeAggregator:
         binance_st: Optional[Dict[str, Any]] = None,
         now_s: Optional[float] = None,
     ) -> Dict[str, Any]:
+        ts = now_s if now_s is not None else time.time()
         sym_u = symbol.upper()
         b_st = binance_st if binance_st is not None else (getattr(self.radar, "market_state", {}).get(sym_u, {}))
-        hl = self.hl_state.get(sym_u)
-        byb = self.bybit_state.get(sym_u)
-        okx = self.okx_state.get(sym_u)
-        ext_oi = (float(hl["oi_usd"]) if hl else 0.0) + (float(byb["oi_usd"]) if byb else 0.0) + (float(okx["oi_usd"]) if okx else 0.0)
+        hl = self.hl_state.get(sym_u) if self._is_venue_fresh("hyperliquid", ts) else None
+        byb = self.bybit_state.get(sym_u) if self._is_venue_fresh("bybit", ts) else None
+        okx = self.okx_state.get(sym_u) if self._is_venue_fresh("okx", ts) else None
         hl_oi = float(hl["oi_usd"]) if hl else 0.0
-        ext_d15, ext_d1h, hl_d15 = self._get_ext_oi_deltas(sym_u, ext_oi, hl_oi, now_s=now_s)
+        byb_oi = float(byb["oi_usd"]) if byb else 0.0
+        okx_oi = float(okx["oi_usd"]) if okx else 0.0
+        ext_oi = hl_oi + byb_oi + okx_oi
+        ext_d15, ext_d1h, hl_d15 = self._get_ext_oi_deltas(sym_u, ext_oi, hl_oi, byb_oi, okx_oi, now_s=ts)
         return evaluate_cross_exchange_consensus(
             sym_u,
             b_st,
