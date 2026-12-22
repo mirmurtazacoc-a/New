@@ -4102,7 +4102,7 @@ def generate_master_verdict(
         },
         "management": {
             "entry_plan": f"Scale Maker bids {_round_tick(a_entry_low)}–{_round_tick(a_entry_high)}",
-            "be_lock_price": _round_tick(a_entry_mid + 0.85 * a_risk),
+            "be_lock_price": _round_tick(a_tp1),
             "tp1_plan": f"Take 50% at {_round_tick(a_tp1)} (Short Liq) & move SL → Breakeven",
             "trail_trigger_price": _round_tick(a_entry_mid + 1.45 * a_risk),
             "tp2_plan": f"Trail 50% runner into {_round_tick(a_tp2)} ({a_target_magnet_lbl})",
@@ -4345,7 +4345,7 @@ def generate_master_verdict(
         },
         "management": {
             "entry_plan": f"Scale Maker asks {_round_tick(b_entry_low)}–{_round_tick(b_entry_high)}",
-            "be_lock_price": _round_tick(b_entry_mid - 0.85 * b_risk),
+            "be_lock_price": _round_tick(b_tp1),
             "tp1_plan": f"Take 50% at {_round_tick(b_tp1)} (Long Liq) & move SL → Breakeven",
             "trail_trigger_price": _round_tick(b_entry_mid - 1.45 * b_risk),
             "tp2_plan": f"Trail 50% runner into {_round_tick(b_tp2)} ({b_target_magnet_lbl})",

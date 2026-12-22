@@ -115,20 +115,22 @@ def test_v52_resting_limit_fill_and_085r_be_lock_and_060r_half_risk() -> None:
     assert sig["lifecycle"] == "IN_TRADE"
     assert sig["fill_price"] == 10.00
 
-    # 2) Reaches +0.90R (10.18 < TP1 10.30) -> locks BE+Fees defensively!
+    # 2) Reaches +0.90R (10.18 < TP1 10.30) -> v5.3 lets winners breathe (no premature +0.03R BE choke), then locks BE at TP1!
     pred._step_single_signal(sig, live_px=10.18, now_ms=1_030_000, mark_px=10.18)
     assert sig["lifecycle"] == "IN_TRADE"
-    assert sig["be_locked"] is True
-    assert sig["active_stop_loss"] > 10.00
-    assert sig["ratchet_stage"] == "BE_085R_LOCKED"
+    assert not bool(sig.get("be_locked"))
 
-    # Reverses all the way back past entry -> closes as small win `TP1_BE_WIN` instead of `-1.16R` `STOPPED`!
+    pred._step_single_signal(sig, live_px=10.31, now_ms=1_045_000, mark_px=10.31)
+    assert sig["lifecycle"] == "TP1_LOCKED"
+    assert sig["active_stop_loss"] == 10.00
+
+    # Reverses all the way back past entry after TP1 -> closes as real banked win `TP1_BE_WIN` (~+0.67R net)!
     pred._step_single_signal(sig, live_px=9.95, now_ms=1_060_000, mark_px=9.95)
     assert sig["lifecycle"] == "TP1_BE_WIN"
-    assert float(sig["realized_r"]) > 0.0
-    assert float(sig["realized_r_net"]) > 0.0
+    assert float(sig["realized_r"]) >= 0.70
+    assert float(sig["realized_r_net"]) >= 0.60
 
-    # 3) Half-risk shield: reaches +0.65R then fades to +0.20R -> SL tightens to -0.45R
+    # 3) Loose downside cushion shield (v5.3): reaches +1.10R then fades to +0.10R -> SL tightens to -0.35R (19.86)
     sig2 = {
         "id": "AVAXUSDT_15m_LONG_1000",
         "symbol": "AVAXUSDT",
@@ -146,13 +148,14 @@ def test_v52_resting_limit_fill_and_085r_be_lock_and_060r_half_risk() -> None:
         "filled_ms": 1_005_000,
         "lifecycle": "IN_TRADE",
     }
-    pred._step_single_signal(sig2, live_px=20.26, now_ms=1_015_000, mark_px=20.26)
-    pred._step_single_signal(sig2, live_px=20.08, now_ms=1_025_000, mark_px=20.08)
+    pred._step_single_signal(sig2, live_px=20.44, now_ms=1_015_000, mark_px=20.44)
+    pred._step_single_signal(sig2, live_px=20.04, now_ms=1_025_000, mark_px=20.04)
     assert sig2["half_risk_locked"] is True
-    assert sig2["active_stop_loss"] == 19.82
-    pred._step_single_signal(sig2, live_px=19.80, now_ms=1_035_000, mark_px=19.80)
+    assert sig2["ratchet_stage"] == "CUSHION_105R"
+    assert sig2["active_stop_loss"] == 19.86
+    pred._step_single_signal(sig2, live_px=19.84, now_ms=1_035_000, mark_px=19.84)
     assert sig2["lifecycle"] == "STOPPED"
-    assert abs(float(sig2["realized_r"]) - (-0.45)) < 0.01
+    assert abs(float(sig2["realized_r"]) - (-0.35)) < 0.01
 
 
 def test_v52_5m_scalp_summary_populates_adx_chop_and_market_regime() -> None:

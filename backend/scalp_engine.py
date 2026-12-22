@@ -805,7 +805,7 @@ def generate_scalp_verdict(
             "liquidity_draw": liq_3m["liquidity_draw"],
         },
         "management": {
-            "be_lock_price": _rt(pullback_long + 0.85 * risk_a),
+            "be_lock_price": _rt(tp1_a),
             "tp1_plan": f"Scale 50% at {_rt(tp1_a)} & lock SL → BE+Fees",
             "tp2_plan": f"Ride 50% into {_rt(tp2_a)} ({a_mag_lbl})",
             "time_stop_label": "15m Stale-Scalp Guard",
@@ -972,7 +972,7 @@ def generate_scalp_verdict(
             "liquidity_draw": liq_3m["liquidity_draw"],
         },
         "management": {
-            "be_lock_price": _rt(pullback_short - 0.85 * risk_b),
+            "be_lock_price": _rt(tp1_b),
             "tp1_plan": f"Scale 50% at {_rt(tp1_b)} & lock SL → BE+Fees",
             "tp2_plan": f"Ride 50% into {_rt(tp2_b)} ({b_mag_lbl})",
             "time_stop_label": "15m Stale-Scalp Guard",

@@ -1663,8 +1663,23 @@ class MarketSignalPredictor:
             return
         stop_dist_15_pct = (abs(entry_px - sl_px) / max(entry_px, 1e-12)) * 100.0
         min_15m_stop_pct = 0.44 if symbol in _mega_majors else 0.78
-        if stop_dist_15_pct < min_15m_stop_pct or stop_dist_15_pct > 3.20:
+        if stop_dist_15_pct < min_15m_stop_pct or stop_dist_15_pct > 2.45:
             return
+        # v5.3 Hard CHOPPY Regime Veto (CHOPPY went 46.2% WR / -5.72R = 64% of v5.2 losses vs 77.8% WR TRENDING!):
+        reg_15_now = str(summary.get("market_regime") or summary.get("vol_regime") or "")
+        adx_15_now = float(summary["adx14"]) if summary.get("adx14") is not None else None
+        chop_15_now = float(summary["chop14"]) if summary.get("chop14") is not None else None
+        is_choppy_15 = (
+            reg_15_now == "CHOPPY"
+            or (adx_15_now is not None and adx_15_now < 17.5)
+            or (chop_15_now is not None and chop_15_now >= 60.0)
+        )
+        if is_choppy_15:
+            # In choppy regimes, block all trend/FVG/squeeze/pullback plays; only permit A+ Sweep Reversals if not dead-flat
+            if archetype not in ("LIQUIDITY SWEEP REVERSAL", "4H/1D ZONE LIQ SWEEP"):
+                return
+            if (adx_15_now is not None and adx_15_now < 15.0) or (chop_15_now is not None and chop_15_now > 61.5):
+                return
         # v5.2: Never short relative-strength leaders (rs_vs_btc_pct > +0.35%) without >=86 reversal + Bear BOS
         rs_15_pre = float((macro or {}).get("rs_vs_btc_pct", 0.0) or 0.0)
         if side == "SHORT" and rs_15_pre > 0.35 and not (wr_sc_15 >= 86 and has_bear_bos_15):
@@ -1830,8 +1845,11 @@ class MarketSignalPredictor:
         )
         if ml_cal.get("quarantined"):
             return
-        # Hard ML Veto: if trained online model sees < 48% raw win prob (e.g. shorting squeeze fuel), veto immediately!
-        if self.learner.promoted_linear and float(ml_cal.get("ml_raw_prob_pct", 55.0)) < 48.0:
+        # Hard ML Veto: veto when promoted linear model actively downgrades setup well below base rate (<50% centered or <=-11% vs model base)
+        if self.learner.promoted_linear and (
+            float(ml_cal.get("ml_centered_prob_pct", 60.0)) < 50.0
+            or float(ml_cal.get("ml_edge_vs_base_pct", 0.0)) <= -11.0
+        ):
             return
         win_prob = float(ml_cal["calibrated_win_prob_pct"])
         exp_r = float(ml_cal["calibrated_expected_r"])
@@ -1872,6 +1890,12 @@ class MarketSignalPredictor:
             grade = "A"
         else:
             return
+        if is_choppy_15 and grade != "A+":
+            return
+        # v5.3: Protect 15m LONG against macro 4H DOWNTREND + 1D BEARISH headwind unless A+ Sweep or strong RS leader
+        if side == "LONG" and trend_4h_15 == "DOWNTREND" and bias_1d_15 == "BEARISH":
+            if grade != "A+" or ("SWEEP" not in archetype.upper() and rs_15_pre < 0.65):
+                return
 
         # v5.2 Strict Liquidity Gate: block <$8M thin pairs; require A+ & strong WF on $8M-$25M; cap $8M-$25M to <=2 slots
         qvol_15 = float(st_15.get("quote_volume_24h", 0.0) or 0.0)
@@ -1970,7 +1994,7 @@ class MarketSignalPredictor:
 
         record = {
             "id": sig_id,
-            "engine_version": "5.2",
+            "engine_version": "5.3",
             "symbol": symbol,
             "timeframe": timeframe,
             "tab_target": tab_target,
@@ -2129,12 +2153,25 @@ class MarketSignalPredictor:
         oi_d24_5m = float(dv_5m_pre.get("oi_delta_24h_pct", 0.0) or 0.0)
         btc_sync_5m = str((macro or {}).get("btc_sync", "SYNCED"))
 
-        # v5.2 5m Safety Gates: Mega-Major vs Altcoin Noise-Safe Stop Floor (0.36% mega-majors, >=0.72% alts)
+        # v5.3 5m Safety Gates: Mega-Major vs Altcoin Stop Floor (0.36% mega, >=0.72% alts, <=2.10% max) + Hard CHOPPY Veto
         _mega_majors_5m = {"BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT"}
         stop_dist_5m_pct = (abs(entry_px - sl_5m) / max(entry_px, 1e-12)) * 100.0
         min_5m_stop_pct = 0.36 if symbol in _mega_majors_5m else 0.72
-        if stop_dist_5m_pct < min_5m_stop_pct or stop_dist_5m_pct > 2.65 or dist_atr > 1.40:
+        if stop_dist_5m_pct < min_5m_stop_pct or stop_dist_5m_pct > 2.10 or dist_atr > 1.40:
             return
+        reg_5m_now = str(s5.get("market_regime") or s5.get("vol_regime") or "")
+        adx_5m_now = float(s5["adx14"]) if s5.get("adx14") is not None else None
+        chop_5m_now = float(s5["chop14"]) if s5.get("chop14") is not None else None
+        is_choppy_5m = (
+            reg_5m_now == "CHOPPY"
+            or (adx_5m_now is not None and adx_5m_now < 17.5)
+            or (chop_5m_now is not None and chop_5m_now >= 60.0)
+        )
+        if is_choppy_5m:
+            if archetype_5m not in ("LIQUIDITY SWEEP REVERSAL", "4H/1D ZONE LIQ SWEEP"):
+                return
+            if (adx_5m_now is not None and adx_5m_now < 15.0) or (chop_5m_now is not None and chop_5m_now > 61.5):
+                return
         if dist_atr < 0.22 and archetype_5m not in (
             "VOLATILITY COIL BREAKOUT",
             "🚀 SHORT SQUEEZE FIRING",
@@ -2442,9 +2479,14 @@ class MarketSignalPredictor:
         )
         if pred["grade"] not in ("A+", "A"):
             return
-        # Hard ML Veto on 5m: never emit when trained ML sees < 48% raw win probability!
+        if is_choppy_5m and pred["grade"] != "A+":
+            return
+        # Hard ML Veto on 5m: veto when promoted linear model actively downgrades setup well below base rate
         ml_5m = pred.get("ml_calibration") or {}
-        if self.learner.promoted_linear and float(ml_5m.get("ml_raw_prob_pct", 55.0)) < 48.0:
+        if self.learner.promoted_linear and (
+            float(ml_5m.get("ml_centered_prob_pct", 60.0)) < 50.0
+            or float(ml_5m.get("ml_edge_vs_base_pct", 0.0)) <= -11.0
+        ):
             return
         if archetype_5m in ("🚀 SHORT SQUEEZE FIRING", "🩸 LONG FLUSH SQUEEZE") and dist_atr > 0.35:
             return
@@ -2575,7 +2617,7 @@ class MarketSignalPredictor:
         wr_5m_obj = verdict5.get("whale_reversal") or {}
         record = {
             "id": sig_id,
-            "engine_version": "5.2",
+            "engine_version": "5.3",
             "symbol": symbol,
             "timeframe": "5m",
             "tab_target": "scalp",
@@ -3067,20 +3109,16 @@ class MarketSignalPredictor:
                 elif hi_px >= tp1:
                     sig["lifecycle"] = "TP1_LOCKED"
                     sig["tp1_ms"] = now_ms
-                    sig["active_stop_loss"] = fill  # Move runner SL to Breakeven!
+                    sig["active_stop_loss"] = fill  # Move runner SL to Breakeven ONLY after TP1 banks 50%!
                 elif now_ms > int(sig.get("filled_ms") or 0):
-                    if float(sig["mfe_r"]) >= 0.85:
-                        be_px = round(min(tp1, max(fill, fill * 1.0008 + 0.03 * eff_risk)), prec + 1)
-                        if be_px > cur_sl:
-                            sig["active_stop_loss"] = be_px
-                            sig["be_locked"] = True
-                            sig["ratchet_stage"] = "BE_085R_LOCKED"
-                    elif 0.60 <= float(sig["mfe_r"]) < 0.85 and cur_r_unit <= 0.25 and not bool(sig.get("be_locked")):
-                        half_sl = round(fill - 0.45 * eff_risk, prec + 1)
+                    # v5.3 Anti-Choke: NEVER lock +0.03R BE at +0.85R (choked 21/36 winning trades at +0.04R with 0 TP2_WON!).
+                    # Only tighten downside to -0.35R cushion if trade already pushed >= +1.05R and faded back <= +0.15R.
+                    if float(sig["mfe_r"]) >= 1.05 and cur_r_unit <= 0.15 and not bool(sig.get("be_locked")):
+                        half_sl = round(fill - 0.35 * eff_risk, prec + 1)
                         if half_sl > cur_sl:
                             sig["active_stop_loss"] = half_sl
                             sig["half_risk_locked"] = True
-                            sig["ratchet_stage"] = "HALF_RISK_060R"
+                            sig["ratchet_stage"] = "CUSHION_105R"
             elif lc == "TP1_LOCKED":
                 if hi_px >= tp3 and runner_on:
                     gross_r = round((0.50 * tp1_r + 0.25 * tp2_r + 0.25 * tp3_r) * w, 2)
@@ -3187,18 +3225,12 @@ class MarketSignalPredictor:
                     sig["tp1_ms"] = now_ms
                     sig["active_stop_loss"] = fill
                 elif now_ms > int(sig.get("filled_ms") or 0):
-                    if float(sig["mfe_r"]) >= 0.85:
-                        be_px_s = round(max(tp1, min(fill, fill * 0.9992 - 0.03 * eff_risk)), prec + 1)
-                        if be_px_s < cur_sl:
-                            sig["active_stop_loss"] = be_px_s
-                            sig["be_locked"] = True
-                            sig["ratchet_stage"] = "BE_085R_LOCKED"
-                    elif 0.60 <= float(sig["mfe_r"]) < 0.85 and cur_r_unit <= 0.25 and not bool(sig.get("be_locked")):
-                        half_sl_s = round(fill + 0.45 * eff_risk, prec + 1)
+                    if float(sig["mfe_r"]) >= 1.05 and cur_r_unit <= 0.15 and not bool(sig.get("be_locked")):
+                        half_sl_s = round(fill + 0.35 * eff_risk, prec + 1)
                         if half_sl_s < cur_sl:
                             sig["active_stop_loss"] = half_sl_s
                             sig["half_risk_locked"] = True
-                            sig["ratchet_stage"] = "HALF_RISK_060R"
+                            sig["ratchet_stage"] = "CUSHION_105R"
             elif lc == "TP1_LOCKED":
                 if lo_px <= tp3 and runner_on:
                     gross_r = round((0.50 * tp1_r + 0.25 * tp2_r + 0.25 * tp3_r) * w, 2)

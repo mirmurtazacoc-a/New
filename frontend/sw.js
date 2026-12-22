@@ -1,5 +1,5 @@
-/* PerpPulse v5.2 Safe Same-Origin Pass-Through Service Worker */
-const SW_VERSION = 'perppulse-v5.2';
+/* PerpPulse v5.3 Safe Same-Origin Pass-Through Service Worker */
+const SW_VERSION = 'perppulse-v5.3';
 
 self.addEventListener('install', () => {
   self.skipWaiting();

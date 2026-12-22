@@ -710,45 +710,60 @@ def evaluate_directional_mover(
     # ------------------------------------------------------------------
     # 0A. 🐋 PRE-PUMP WHALE ACCUMULATION LONG (Catches DYMUSDT-style bases 15-90m BEFORE the big candle!)
     # ------------------------------------------------------------------
-    # v4.7 De-Noised Pre-Pump Oracle: MUST include >=1 real institutional positioning/order-flow catalyst
-    # (OI loading, negative-funding short trap, CVD limit-bid absorption, Wyckoff Spring, Spot-led accumulation, or RS Alpha)
-    # so dead 0-OI chop never masquerades as a Whale Pre-Pump!
+    # v5.3 High-Precision Pre-Pump Filter (eliminates 110-trade -51.14R sideways micro-cap flood & 94-96 score saturation!):
+    # Requires >=3 real footprints (or confirmed Spring / >=2.4% OI surge + tight coil), non-dumping 15m structure,
+    # and strict institutional proof on <$8M thin tickers while never ignoring genuine DYM/SMALLGEM OI+coil wake-ups!
+    min_chg15_pre_l = -1.80 if spring_long else -0.95
     not_already_pumped = (
-        -3.40 <= chg15m <= 1.80
-        and -0.38 <= k_5m_cur <= 0.95
-        and chg24h < 26.0
-        and 36.0 <= rsi5 <= 68.5
+        min_chg15_pre_l <= chg15m <= 1.80
+        and -0.32 <= k_5m_cur <= 0.95
+        and chg24h < 24.0
+        and 38.0 <= rsi5 <= 67.5
         and 18.0 <= pos24 <= 88.0
         and not upper_wick_rej
         and not utad_short
+        and ((not has_kline_continuity) or er_12 >= 0.22 or comp_ratio <= 0.74 or spring_long)
     )
-    base_holding_long = above_vwap or ema_bull or spring_long or (higher_lows_3 and chg5m_up >= 0.05)
+    base_holding_long = (above_vwap and (ema_bull or higher_lows_3 or comp_ratio <= 0.76)) or spring_long or (ema_bull and higher_lows_3 and chg5m_up >= 0.08)
     absorb_buy_pct = max(eff_buy_pct, sustained_buy_pct)
-    fp_oi_long = (oi_d15m >= 0.80 or oi_d1h >= 1.75 or oi_d5m >= 0.45) and k_5m_cur >= -0.25 and chg15m >= -0.85
-    fp_coil_absorb = (comp_ratio <= 0.78 or vol_squeeze_tight) and absorb_buy_pct >= 53.2
-    fp_early_vol = eff_vol_mult >= 1.35 and absorb_buy_pct >= 54.0 and 0.06 <= chg5m_up <= 0.95
-    fp_short_trap = (fund <= -0.014 or trapped_oi_reg == "TRAPPED_SHORTS_UNDERWATER") and (above_vwap or higher_lows_3 or spring_long) and absorb_buy_pct >= 51.2
-    fp_staircase = higher_lows_3 and ema_bull and sustained_buy_pct >= 52.2 and comp_ratio <= 0.92
+    fp_oi_long = (oi_d15m >= 0.95 or oi_d1h >= 1.85 or oi_d5m >= 0.55) and k_5m_cur >= -0.20 and chg15m >= -0.65
+    fp_coil_absorb = (comp_ratio <= 0.76 or vol_squeeze_tight) and absorb_buy_pct >= 53.5
+    fp_early_vol = eff_vol_mult >= 1.40 and absorb_buy_pct >= 54.5 and 0.08 <= chg5m_up <= 0.95
+    fp_short_trap = (fund <= -0.015 or trapped_oi_reg == "TRAPPED_SHORTS_UNDERWATER") and (above_vwap or higher_lows_3 or spring_long) and absorb_buy_pct >= 52.0
+    fp_staircase = higher_lows_3 and ema_bull and sustained_buy_pct >= 52.8 and comp_ratio <= 0.85
     mex_pre = st.get("multi_exchange") if isinstance(st.get("multi_exchange"), dict) else {}
     mex_reg = str(mex_pre.get("regime", "NEUTRAL"))
     fp_cross_ex_long = mex_reg in ("HL_WHALES_LONG_VS_BINANCE_SHORTS", "BYBIT_LEADING_LONG", "GLOBAL_4EX_OI_SURGE_BULL")
     fp_cvd_or_spring = bull_cvd_abs or spring_long or sp_regime in ("SPOT_ACCUMULATION_BULL", "SPOT_LED_BREAKOUT") or sm_bias == "WHALES_LONG_VS_CROWD" or fp_cross_ex_long
-    fp_rs_coil = rs_alpha_long and comp_ratio <= 0.82 and absorb_buy_pct >= 52.5
-    has_real_whale_fuel_long = bool(fp_oi_long or fp_short_trap or fp_cvd_or_spring or fp_rs_coil or (fp_early_vol and absorb_buy_pct >= 55.5))
+    fp_rs_coil = rs_alpha_long and comp_ratio <= 0.80 and absorb_buy_pct >= 53.0
+    has_real_whale_fuel_long = bool(fp_oi_long or fp_short_trap or fp_cvd_or_spring or fp_rs_coil or (fp_early_vol and absorb_buy_pct >= 56.0))
     fp_long_cnt = sum((fp_oi_long, fp_coil_absorb, fp_early_vol, fp_short_trap, fp_staircase, fp_cvd_or_spring, fp_rs_coil))
+    sub_8m_verified_long = (
+        vol24 == 0.0
+        or vol24 >= 8_000_000.0
+        or (
+            (oi_d1h >= 2.20 or oi_d15m >= 1.20 or spring_long)
+            and (comp_ratio <= 0.74 or spring_long)
+            and absorb_buy_pct >= 55.0
+        )
+    )
+    strong_pre_long_catalyst = (
+        fp_long_cnt >= 3
+        or (spring_long and absorb_buy_pct >= 54.5)
+        or (fp_cross_ex_long and comp_ratio <= 0.76 and absorb_buy_pct >= 53.2)
+        or (fp_oi_long and (oi_d1h >= 2.40 or oi_d15m >= 1.30) and (comp_ratio <= 0.76 or absorb_buy_pct >= 54.5))
+    )
 
-    if not veto_long_trap and not_already_pumped and base_holding_long and has_real_whale_fuel_long and (
-        fp_long_cnt >= 2 or (fp_oi_long and oi_d1h >= 2.8 and absorb_buy_pct >= 53.0)
-    ):
-        sc = 66 + min(5, fp_long_cnt) * 4
+    if not veto_long_trap and not_already_pumped and base_holding_long and has_real_whale_fuel_long and sub_8m_verified_long and strong_pre_long_catalyst:
+        sc = 63 + min(5, fp_long_cnt) * 3
         eff_oi_boost = max(oi_d1h, oi_d15m * 1.8, oi_d5m * 2.5)
-        sc += min(9, int(max(0.0, eff_oi_boost) * 2.2))
-        sc += 4 if comp_ratio <= 0.68 else (2 if comp_ratio <= 0.78 else 0)
-        sc += min(6, int(max(0.0, absorb_buy_pct - 51.0) * 0.9))
-        sc += 4 if fund <= -0.020 else (2 if fund < 0.0 else 0)
-        sc += 3 if (above_vwap and ema_bull) else 0
-        sc += 4 if (coil_top_prox or spring_long) else 0
-        sc += 4 if rs_alpha_long else 0
+        sc += min(7, int(max(0.0, eff_oi_boost) * 1.8))
+        sc += 3 if comp_ratio <= 0.68 else (2 if comp_ratio <= 0.76 else 0)
+        sc += min(5, int(max(0.0, absorb_buy_pct - 51.5) * 0.8))
+        sc += 3 if fund <= -0.020 else (1 if fund < 0.0 else 0)
+        sc += 2 if (above_vwap and ema_bull) else 0
+        sc += 3 if (coil_top_prox or spring_long) else 0
+        sc += 3 if rs_alpha_long else 0
         why_pre: List[str] = []
         if spring_long:
             why_pre.append("5m Liquidity Spring Reclaim")
@@ -776,8 +791,8 @@ def evaluate_directional_mover(
                 "setup_type": "PRE_PUMP_ACCUMULATION_LONG",
                 "is_pre_pump": True,
                 "badge": "🐋 SPRING ABSORPTION → LONG" if (spring_long and not fp_oi_long) else "🐋 PRE-PUMP LOADING → LONG",
-                "score": min(97, sc),
-                "readiness_pct": min(97, sc),
+                "score": min(93, sc),
+                "readiness_pct": min(93, sc),
                 "reason": " • ".join(why_pre[:3]),
                 "playbook": "EARLY ENTRY BEFORE BREAKOUT: Accumulate resting limit at 5m EMA9/21 coil support; tight stop below 6-bar coil floor.",
             }
@@ -786,36 +801,53 @@ def evaluate_directional_mover(
     # ------------------------------------------------------------------
     # 0B. 🪤 PRE-DUMP STEALTH DISTRIBUTION SHORT (Crowded Longs + Seller Absorption / UTAD Before Breakdown)
     # ------------------------------------------------------------------
+    max_chg15_pre_s = 1.80 if utad_short else 0.95
     not_already_dumped = (
-        -1.80 <= chg15m <= 3.20
-        and -0.95 <= k_5m_cur <= 0.38
-        and chg24h > -26.0
-        and 31.5 <= rsi5 <= 66.0
+        -1.80 <= chg15m <= max_chg15_pre_s
+        and -0.95 <= k_5m_cur <= 0.32
+        and chg24h > -24.0
+        and 32.5 <= rsi5 <= 64.0
         and 12.0 <= pos24 <= 92.0
         and not lower_wick_spr
         and not spring_long
+        and ((not has_kline_continuity) or er_12 >= 0.22 or comp_ratio <= 0.74 or utad_short)
     )
-    ceiling_stalling_short = (not above_vwap) or ema_bear or utad_short or (lower_highs_3 and chg5m_dn <= -0.05)
+    ceiling_stalling_short = ((not above_vwap) and (ema_bear or lower_highs_3 or comp_ratio <= 0.76)) or utad_short or (ema_bear and lower_highs_3 and chg5m_dn <= -0.08)
     absorb_sell_pct = max(eff_sell_pct, sustained_sell_pct)
-    fp_oi_short = (oi_d15m >= 0.85 or oi_d1h >= 1.85) and ((not above_vwap) or utad_short) and k_5m_cur <= 0.20 and chg15m <= 0.65
-    fp_coil_distrib = (comp_ratio <= 0.78 or vol_squeeze_tight) and absorb_sell_pct >= 53.5
-    fp_early_sell_vol = eff_vol_mult >= 1.35 and absorb_sell_pct >= 54.0 and -0.95 <= chg5m_dn <= -0.06
-    fp_long_trap = (fund >= 0.016 or trapped_oi_reg == "TRAPPED_LONGS_UNDERWATER") and ((not above_vwap) or lower_highs_3 or utad_short) and absorb_sell_pct >= 51.5
-    fp_lh_staircase = lower_highs_3 and ema_bear and sustained_sell_pct >= 52.2 and comp_ratio <= 0.92
+    fp_oi_short = (oi_d15m >= 0.95 or oi_d1h >= 1.95) and ((not above_vwap) or utad_short) and k_5m_cur <= 0.18 and chg15m <= 0.55
+    fp_coil_distrib = (comp_ratio <= 0.76 or vol_squeeze_tight) and absorb_sell_pct >= 53.5
+    fp_early_sell_vol = eff_vol_mult >= 1.40 and absorb_sell_pct >= 54.5 and -0.95 <= chg5m_dn <= -0.08
+    fp_long_trap = (fund >= 0.016 or trapped_oi_reg == "TRAPPED_LONGS_UNDERWATER") and ((not above_vwap) or lower_highs_3 or utad_short) and absorb_sell_pct >= 52.0
+    fp_lh_staircase = lower_highs_3 and ema_bear and sustained_sell_pct >= 52.8 and comp_ratio <= 0.85
     fp_cross_ex_short = mex_reg in ("HL_WHALES_SHORT_VS_BINANCE_LONGS", "BYBIT_LEADING_SHORT", "GLOBAL_4EX_OI_SURGE_BEAR")
     fp_cvd_or_utad = bear_cvd_exh or utad_short or sp_regime in ("PERP_FOMO_BULL_TRAP", "SPOT_LED_DUMP") or sm_bias == "WHALES_SHORT_VS_CROWD" or fp_cross_ex_short
-    fp_rs_weak = rs_weak_short and comp_ratio <= 0.84 and absorb_sell_pct >= 52.5
-    has_real_whale_fuel_short = bool(fp_oi_short or fp_long_trap or fp_cvd_or_utad or fp_rs_weak or (fp_early_sell_vol and absorb_sell_pct >= 55.5))
+    fp_rs_weak = rs_weak_short and comp_ratio <= 0.80 and absorb_sell_pct >= 53.0
+    has_real_whale_fuel_short = bool(fp_oi_short or fp_long_trap or fp_cvd_or_utad or fp_rs_weak or (fp_early_sell_vol and absorb_sell_pct >= 56.0))
     fp_short_cnt = sum((fp_oi_short, fp_coil_distrib, fp_early_sell_vol, fp_long_trap, fp_lh_staircase, fp_cvd_or_utad, fp_rs_weak))
+    sub_8m_verified_short = (
+        vol24 == 0.0
+        or vol24 >= 8_000_000.0
+        or (
+            (oi_d1h >= 2.20 or oi_d15m >= 1.20 or utad_short)
+            and (comp_ratio <= 0.74 or utad_short)
+            and absorb_sell_pct >= 55.0
+        )
+    )
+    strong_pre_short_catalyst = (
+        fp_short_cnt >= 3
+        or (utad_short and absorb_sell_pct >= 54.5)
+        or (fp_cross_ex_short and comp_ratio <= 0.76 and absorb_sell_pct >= 53.2)
+        or (fp_oi_short and (oi_d1h >= 2.40 or oi_d15m >= 1.30) and (comp_ratio <= 0.76 or absorb_sell_pct >= 54.5))
+    )
 
-    if not veto_short_trap and not_already_dumped and ceiling_stalling_short and has_real_whale_fuel_short and fp_short_cnt >= 2:
-        sc = 66 + min(5, fp_short_cnt) * 4
-        sc += min(8, int(max(0.0, max(oi_d1h, oi_d15m * 1.8)) * 2.0)) if fp_oi_short else 0
-        sc += 4 if comp_ratio <= 0.68 else (2 if comp_ratio <= 0.78 else 0)
-        sc += min(6, int(max(0.0, absorb_sell_pct - 51.0) * 0.9))
-        sc += 4 if fund >= 0.022 else 0
-        sc += 4 if (coil_bot_prox or utad_short) else 0
-        sc += 4 if rs_weak_short else 0
+    if not veto_short_trap and not_already_dumped and ceiling_stalling_short and has_real_whale_fuel_short and sub_8m_verified_short and strong_pre_short_catalyst:
+        sc = 63 + min(5, fp_short_cnt) * 3
+        sc += min(6, int(max(0.0, max(oi_d1h, oi_d15m * 1.8)) * 1.7)) if fp_oi_short else 0
+        sc += 3 if comp_ratio <= 0.68 else (2 if comp_ratio <= 0.76 else 0)
+        sc += min(5, int(max(0.0, absorb_sell_pct - 51.5) * 0.8))
+        sc += 3 if fund >= 0.022 else 0
+        sc += 3 if (coil_bot_prox or utad_short) else 0
+        sc += 3 if rs_weak_short else 0
         why_ps: List[str] = []
         if utad_short:
             why_ps.append("5m Upthrust Sweep Rejection")
@@ -840,8 +872,8 @@ def evaluate_directional_mover(
                 "setup_type": "PRE_DUMP_DISTRIBUTION_SHORT",
                 "is_pre_pump": True,
                 "badge": "🪤 UPTHRUST TRAP → SHORT" if (utad_short and not fp_oi_short) else "🪤 STEALTH DISTRIB → SHORT",
-                "score": min(96, sc),
-                "readiness_pct": min(96, sc),
+                "score": min(92, sc),
+                "readiness_pct": min(92, sc),
                 "reason": " • ".join(why_ps[:3]),
                 "playbook": "EARLY SHORT BEFORE BREAKDOWN: Place resting ask near 5m EMA9/21 ceiling; tight stop above 6-bar coil high.",
             }
@@ -850,19 +882,19 @@ def evaluate_directional_mover(
     # ------------------------------------------------------------------
     # 1A. 🌊 CONTINUOUS MULTI-CANDLE LONG TREND (Sustained Smooth Institutional Staircase — Zero Chop!)
     # ------------------------------------------------------------------
-    # v5.2: Tighten climax/overextension guard on CONTINUOUS_TREND_LONG (-18.50R bleed!) & block <$4.5M micro-caps
+    # v5.3: Balanced trend caps (3.2% EMA21, 6.0% 1h) restoring healthy multi-candle trends while keeping RSI climax top veto
     ema21_px_ref = float(mc.get("ema21", 0.0) or 0.0)
     ema21_dist_pct = (abs(px - ema21_px_ref) / ema21_px_ref * 100.0) if (ema21_px_ref > 0 and px > 0) else 0.0
     clv_last_ref = float(mc.get("clv_last", 0.5) or 0.5)
     not_parabolic_climax_long = (
         (vol24 == 0.0 or vol24 >= 4_500_000.0)
         and chg24h < 42.0
-        and k_5m_cur <= 1.55
-        and chg15m <= 2.60
-        and k_chg_1h <= 4.50
-        and ema21_dist_pct <= 2.35
-        and not (rsi5 >= 76.0 and (chg24h >= 9.5 or k_chg_1h >= 3.1 or ema21_dist_pct >= 2.05 or clv_last_ref < 0.55))
-        and not (pos24 >= 96.0 and chg24h >= 9.5)
+        and k_5m_cur <= 1.65
+        and chg15m <= 3.20
+        and k_chg_1h <= 6.00
+        and ema21_dist_pct <= 3.20
+        and not (rsi5 >= 78.0 and (chg24h >= 10.5 or k_chg_1h >= 3.3 or ema21_dist_pct >= 2.25 or clv_last_ref < 0.55))
+        and not (pos24 >= 96.5 and chg24h >= 10.5)
     )
     if (
         has_kline_continuity
@@ -1078,16 +1110,16 @@ def evaluate_directional_mover(
     # ------------------------------------------------------------------
     # 4A. 🌊 CONTINUOUS MULTI-CANDLE SHORT TREND (Sustained Smooth Institutional Downtrend — Zero Chop!)
     # ------------------------------------------------------------------
-    # v5.2: Tighten climax/overextension guard on CONTINUOUS_TREND_SHORT & block <$4.5M micro-caps
+    # v5.3: Balanced trend caps on CONTINUOUS_TREND_SHORT (70.7% WR / +20.64R winner!) while keeping RSI climax bottom veto
     not_parabolic_climax_short = (
         (vol24 == 0.0 or vol24 >= 4_500_000.0)
         and chg24h > -42.0
-        and k_5m_cur >= -1.55
-        and chg15m >= -2.60
-        and k_chg_1h >= -4.50
-        and ema21_dist_pct <= 2.35
-        and not (rsi5 <= 24.0 and (chg24h <= -9.5 or k_chg_1h <= -3.1 or ema21_dist_pct >= 2.05 or clv_last_ref > 0.45))
-        and not (pos24 <= 4.0 and chg24h <= -9.5)
+        and k_5m_cur >= -1.65
+        and chg15m >= -3.20
+        and k_chg_1h >= -6.00
+        and ema21_dist_pct <= 3.20
+        and not (rsi5 <= 22.0 and (chg24h <= -10.5 or k_chg_1h <= -3.3 or ema21_dist_pct >= 2.25 or clv_last_ref > 0.45))
+        and not (pos24 <= 3.5 and chg24h <= -10.5)
     )
     if (
         has_kline_continuity
@@ -2473,12 +2505,8 @@ class MarketDirectionalMoverEngine:
                 mfe_now_m = ((hi_env - entry) / risk) if is_l else ((entry - lo_env) / risk)
                 rec["mfe_r"] = round(max(float(rec.get("mfe_r", 0.0) or 0.0), mfe_now_m), 3)
                 if (is_l and lo_env <= cur_sl) or ((not is_l) and hi_env >= cur_sl):
-                    if bool(rec.get("be_locked")):
-                        rec["status"] = "TP1_BE_WIN"
-                        rec["realized_r"] = round(max(0.01, 0.08 - fee_r_m), 2)
-                    else:
-                        rec["status"] = "STOPPED"
-                        rec["realized_r"] = round(-1.0 - fee_r_m, 2)
+                    rec["status"] = "STOPPED"
+                    rec["realized_r"] = round(-1.0 - fee_r_m, 2)
                     rec["resolved_ms"] = ts_ms
                     changed = True
                 elif (is_l and hi_env >= tp2) or ((not is_l) and lo_env <= tp2):
@@ -2487,14 +2515,10 @@ class MarketDirectionalMoverEngine:
                     rec["resolved_ms"] = ts_ms
                     changed = True
                 elif (is_l and hi_env >= tp1) or ((not is_l) and lo_env <= tp1):
+                    # v5.3: Lock Breakeven ONLY after TP1 (1.45R) banks 50% (eliminates 88x +0.01R premature BE chokes!)
                     rec["status"] = "TP1_LOCKED"
                     rec["tp1_ms"] = ts_ms
                     rec["active_sl"] = entry
-                    changed = True
-                elif float(rec["mfe_r"]) >= 0.85 and not bool(rec.get("be_locked")):
-                    be_sl_m = (entry + 0.08 * risk) if is_l else (entry - 0.08 * risk)
-                    rec["active_sl"] = be_sl_m
-                    rec["be_locked"] = True
                     changed = True
                 elif (ts_ms - int(rec.get("filled_ms", ts_ms))) > 3 * 3600 * 1000:
                     cur_r = ((px - entry) / risk) if is_l else ((entry - px) / risk)
@@ -2515,13 +2539,22 @@ class MarketDirectionalMoverEngine:
                     rec["resolved_ms"] = ts_ms
                     changed = True
 
-        open_keys = {
-            (r["symbol"], r["direction"])
-            for r in self.tracked_outcomes.values()
+        open_recs = [
+            r for r in self.tracked_outcomes.values()
             if r.get("status") in ("ARMED", "IN_TRADE", "TP1_LOCKED")
-        }
-        for row in rows[:14]:
-            if int(row.get("score", 0)) < 76 or row.get("htf_wall_blocked"):
+        ]
+        open_keys = {(r["symbol"], r["direction"]) for r in open_recs}
+        open_by_type: Dict[str, int] = {}
+        for r in open_recs:
+            st_open = str(r.get("setup_type", "OTHER"))
+            open_by_type[st_open] = open_by_type.get(st_open, 0) + 1
+
+        for row in rows[:18]:
+            if int(row.get("score", 0)) < 77 or row.get("htf_wall_blocked"):
+                continue
+            st_row = str(row.get("setup_type", "OTHER"))
+            # v5.3: Cap PRE_PUMP / PRE_DUMP to max 5 concurrent slots each so they never monopolize 96% of the 24 slots!
+            if st_row in ("PRE_PUMP_ACCUMULATION_LONG", "PRE_DUMP_DISTRIBUTION_SHORT") and open_by_type.get(st_row, 0) >= 5:
                 continue
             k = (row["symbol"], row["direction"])
             if k in open_keys or len(open_keys) >= 24:
@@ -2546,6 +2579,7 @@ class MarketDirectionalMoverEngine:
                 "resolved_ms": None,
             }
             open_keys.add(k)
+            open_by_type[st_row] = open_by_type.get(st_row, 0) + 1
             changed = True
 
         if changed:
@@ -2932,11 +2966,15 @@ class MarketDirectionalMoverEngine:
             else:
                 short_rows.append(row)
 
-        # v5.2 Rank Verified PRE-PUMPS & Bull/Bear-Flag Coils FIRST above CONTINUOUS_TREND
+        # v5.3 Restore CONTINUOUS_TREND (70.7% WR / +20.64R winner!) to Tier-1 priority alongside >=82 Institutional Pre-Pumps & Flag Coils
         def _early_priority(r: Dict[str, Any]) -> Tuple[int, int, int, float]:
-            if r.get("is_pre_pump") or r.get("setup_type") in ("BULL_FLAG_COIL_LONG", "BEAR_FLAG_COIL_SHORT"):
+            if (
+                r["stage"] == "CONTINUOUS_TREND"
+                or (r.get("is_pre_pump") and int(r["score"]) >= 82)
+                or r.get("setup_type") in ("BULL_FLAG_COIL_LONG", "BEAR_FLAG_COIL_SHORT")
+            ):
                 pri = 5
-            elif r["stage"] == "CONTINUOUS_TREND":
+            elif r.get("is_pre_pump"):
                 pri = 4
             elif r["stage"] == "IGNITING_NOW":
                 pri = 4 if int(r["score"]) >= 84 else 3

@@ -696,8 +696,14 @@ class OnlineTradingModelLearner:
         sid = str(sig.get("id", ""))
         if not sid or sig.get("realized_r") is None:
             return None
-        # v3.1 Hygiene Guard: Skip v2.9/v3.0 saturation-era trades so they never re-poison calibration on restart
+        # v3.1 Hygiene Guard: Skip v2.9/v3.0 saturation-era trades and v5.2 BE_085R_LOCKED (+0.03R) choked artifacts
         if str(sig.get("engine_version", "")) in ("2.9", "3.0"):
+            return None
+        if str(sig.get("ratchet_stage", "")) == "BE_085R_LOCKED" or (
+            str(sig.get("engine_version", "")) == "5.2"
+            and str(sig.get("lifecycle", "")) == "TP1_BE_WIN"
+            and float(sig.get("realized_r", 0.0) or 0.0) <= 0.12
+        ):
             return None
         # Hygiene Guard: Exclude historical chased fills worse than resting limit `entry_price`
         # (v3.1: allow legitimate E1_40PCT_FRONTRUN fills at/inside the E1 ladder price so E1 winners aren't dropped!)
@@ -955,10 +961,10 @@ class OnlineTradingModelLearner:
             X_train_std = np.clip((X_train_raw - train_mean) / train_std, -4.5, 4.5)
             X_val_std = np.clip((X_val_raw - train_mean) / train_std, -4.5, 4.5)
 
-            # Gentle recency & rich-feature weighting on Train
+            # Gentle recency & rich-feature weighting on Train (22% floor prevents 1,500-sample tail collapse!)
             n_tr = len(train_rows)
             age_steps = np.arange(n_tr - 1, -1, -1, dtype=np.float64)
-            recency_w = np.power(0.990, age_steps)
+            recency_w = np.maximum(0.22, np.power(0.996, age_steps))
             rich_w = np.where(X_train_raw[:, FEATURE_NAMES.index("has_full_context")] > 0.5, 1.35, 0.75)
             sw_train = recency_w * rich_w
 
@@ -1085,15 +1091,16 @@ class OnlineTradingModelLearner:
 
             brier_ci = self._bootstrap_brier_ci(best_val_probs, y_val)
 
-            # 6. STRICT SAFETY PROMOTION GATE (Calibration + Positive Out-of-Sample Ranking Discrimination!)
-            # Never promote a model whose top-half predictions underperform the validation base win rate or avg R!
-            has_positive_ranking = (top_wr >= base_val_wr) and (top_avg_r >= base_val_avg_r - 0.02)
+            # 6. STRICT SAFETY PROMOTION GATE (Calibration + Positive Out-of-Sample Ranking & Positive Expectancy!)
+            # Never promote a model whose top-half predictions have negative avg R or underperform naive base Brier!
+            has_positive_ranking = (top_wr >= base_val_wr) and (top_avg_r >= max(0.0, base_val_avg_r - 0.02))
             promote_linear = bool(
                 len(val_rows) >= 6
                 and has_positive_ranking
+                and best_brier <= naive_brier
                 and (
                     best_brier <= (baseline_brier - 0.002)
-                    or (best_brier <= (heur_brier - 0.015) and best_brier <= (naive_brier + 0.008))
+                    or (best_brier <= (heur_brier - 0.015) and best_brier <= (naive_brier - 0.0015))
                 )
             )
             top_r_mask = best_val_r >= float(np.median(best_val_r))
@@ -1118,7 +1125,7 @@ class OnlineTradingModelLearner:
             X_all_std = np.clip((X_all_raw - full_mean) / full_std, -4.5, 4.5)
 
             ages_all = np.arange(n_mod - 1, -1, -1, dtype=np.float64)
-            sw_all = np.power(0.990, ages_all) * np.where(
+            sw_all = np.maximum(0.22, np.power(0.996, ages_all)) * np.where(
                 X_all_raw[:, FEATURE_NAMES.index("has_full_context")] > 0.5, 1.35, 0.75
             )
             final_w, final_b = fit_l2_logistic_irls(X_all_std, y_all, l2_reg=best_l2, sample_weights=sw_all)
@@ -1426,8 +1433,14 @@ class OnlineTradingModelLearner:
             n_rich = int(self.metrics.get("rich_context_samples", n_samples) or n_samples)
             eff_count = max(n_rich, int(n_samples * 0.20))
             authority = min(0.48, eff_count / (eff_count + 28.0)) if eff_count >= 8 else 0.0
+            model_base_p = (
+                float(_sigmoid(np.array([float(self.log_intercept)]))[0])
+                if self.promoted_linear
+                else eb_base_p
+            )
+            ml_edge_vs_base = ml_raw_prob - model_base_p
+            ml_centered_p = float(np.clip(h_p + ml_edge_vs_base, 0.25, 0.90))
             if self.promoted_linear and eff_count >= 14:
-                ml_centered_p = float(np.clip(h_p + (ml_raw_prob - eb_base_p), 0.25, 0.90))
                 model_component_p = 0.55 * eb_prob + 0.45 * ml_centered_p
             else:
                 model_component_p = eb_prob
@@ -1471,6 +1484,8 @@ class OnlineTradingModelLearner:
                 "calibrated_win_prob_pct": round(cal_p * 100.0, 1),
                 "calibrated_expected_r": cal_r,
                 "ml_raw_prob_pct": round(ml_raw_prob * 100.0, 1),
+                "ml_centered_prob_pct": round(ml_centered_p * 100.0, 1),
+                "ml_edge_vs_base_pct": round(ml_edge_vs_base * 100.0, 1),
                 "eb_slice_prob_pct": round(eb_prob * 100.0, 1),
                 "prob_delta_pct": round((cal_p - h_p) * 100.0, 1),
                 "authority_weight": round(authority, 3),
