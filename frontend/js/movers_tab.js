@@ -15,7 +15,7 @@
       this.payload = null;
       this.filter = 'ALL';
       this.searchQuery = '';
-      this.minVol = 5000000;
+      this.minVol = 2000000;
       this.pureOnly = true;
       this.showAllLongs = false;
       this.showAllShorts = false;
@@ -42,12 +42,12 @@
 
       const volSel = document.getElementById('mov-tab-minvol');
       if (volSel) {
-        this.minVol = Number(volSel.value ?? 5000000);
-        this.pureOnly = this.minVol >= 5000000;
+        this.minVol = Number(volSel.value ?? 2000000);
+        this.pureOnly = this.minVol >= 2000000;
       }
       volSel?.addEventListener('change', async () => {
-        this.minVol = Number(volSel.value ?? 5000000);
-        this.pureOnly = this.minVol >= 5000000;
+        this.minVol = Number(volSel.value ?? 2000000);
+        this.pureOnly = this.minVol >= 2000000;
         await this.fetchLatest();
       });
 
@@ -199,7 +199,7 @@
         longBox.parentElement.parentElement.insertBefore(guardStrip, longBox.parentElement.parentElement.firstChild);
       }
       const pureBannerTag = this.pureOnly
-        ? ` • <span style="color:#0ecb81;font-weight:700">🎯 PURE FUTURES SNIPER (No Fake / Low-Liq / Chop Padding)</span>`
+        ? ` • <span style="color:#0ecb81;font-weight:700">🎯 CONFIRMED FUTURES ($2M+ • Flat Pre-Coils Excluded / Stop-Trigger Only)</span>`
         : ` • <span style="color:#f0b90b">⚠️ Raw Uncurated Discovery</span>`;
       if (guardStrip) {
         const mg = this.payload.market_guard || {};
@@ -293,7 +293,11 @@
       const tb = Math.max(5, Math.min(95, Number(r.taker_buy_pct || 50)));
       const oi1h = Number(r.oi_delta_1h_pct || r.oi_delta_15m_pct || 0);
       const oiDeltaTxt = Math.abs(oi1h) >= 0.1 ? ` (${oi1h >= 0 ? '+' : ''}${oi1h.toFixed(1)}% OI)` : '';
-      const preTag = r.is_pre_pump ? '<span class="tf-badge" style="color:#00f5d4;border-color:rgba(0,245,212,0.5)">🐋 EARLY PRE-PUMP</span>' : '';
+      const preTag = r.order_kind === 'STOP_TRIGGER'
+        ? '<span class="tf-badge" style="color:#fbbf24;border-color:rgba(251,191,36,0.6);font-weight:700">⚡ BREAKOUT TRIGGER</span>'
+        : r.is_pre_pump
+        ? '<span class="tf-badge" style="color:#00f5d4;border-color:rgba(0,245,212,0.5)">🐋 EARLY PRE-PUMP</span>'
+        : '';
       const pureTag = r.is_pure_tradeable
         ? `<span class="tf-badge" style="color:#0ecb81;border-color:rgba(14,203,129,0.6);font-weight:700">🎯 PURE ${r.pure_grade || 'A'}</span>`
         : '';
@@ -361,7 +365,7 @@
 
         <div class="pred-price-grid mono" style="margin-top:1px">
           <div class="pp-cell">
-            <span class="k">Entry (Live ${Number(r.last_price).toFixed(p)})</span>
+            <span class="k">${r.order_kind === 'STOP_TRIGGER' ? 'Trigger Entry' : 'Entry'} (Live ${Number(r.last_price).toFixed(p)})</span>
             <span class="v accent-txt">${Number(r.entry_price).toFixed(p)}</span>
           </div>
           <div class="pp-cell">

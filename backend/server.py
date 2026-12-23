@@ -689,14 +689,14 @@ def create_app() -> web.Application:
         raw_mv = request.query.get("min_vol")
         raw_pure = str(request.query.get("pure", "1")).strip().lower()
         pure_only = raw_pure not in ("0", "false", "no")
-        mv = float(raw_mv) if raw_mv not in (None, "") else (5_000_000.0 if pure_only else 0.0)
+        mv = float(raw_mv) if raw_mv not in (None, "") else (2_000_000.0 if pure_only else 0.0)
         return web.json_response(hub.movers.get_session_snapshot(min_vol_usdt=mv, pure_only=pure_only))
 
     async def handle_movers_scan(request: web.Request) -> web.Response:
         raw_mv = request.query.get("min_vol")
         raw_pure = str(request.query.get("pure", "1")).strip().lower()
         pure_only = raw_pure not in ("0", "false", "no")
-        mv = float(raw_mv) if raw_mv not in (None, "") else (5_000_000.0 if pure_only else 0.0)
+        mv = float(raw_mv) if raw_mv not in (None, "") else (2_000_000.0 if pure_only else 0.0)
         await hub.movers.refresh_top_candidates_once(max_fetch=28)
         return web.json_response(hub.movers.get_session_snapshot(min_vol_usdt=mv, pure_only=pure_only))
 
@@ -1048,7 +1048,7 @@ def create_app() -> web.Application:
             # Push initial radar, squeezes, predictions, autobot, and active symbol snapshot immediately
             await ws.send_json({"type": "radar_update", "data": hub.radar.get_drawer_snapshot()})
             await ws.send_json({"type": "squeezes_update", "data": hub.radar.get_squeeze_page_snapshot()})
-            await ws.send_json({"type": "movers_update", "data": hub.movers.get_session_snapshot(min_vol_usdt=5_000_000.0, pure_only=True)})
+            await ws.send_json({"type": "movers_update", "data": hub.movers.get_session_snapshot(min_vol_usdt=2_000_000.0, pure_only=True)})
             await ws.send_json({"type": "predictions_update", "data": hub.predictor.get_dashboard_payload()})
             await ws.send_json({"type": "autobot_update", "data": hub.autobot.get_status_payload()})
             if hub._active_snapshot:

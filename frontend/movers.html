@@ -40,8 +40,9 @@
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
         <input id="m-search" type="text" placeholder="Search coin (e.g. TAG, SOL)..." class="mono" style="height:30px;padding:0 10px;background:#0b0e11;border:1px solid var(--border);color:var(--text-primary);border-radius:5px;font-size:12px;width:180px" />
         <select id="m-minvol" class="calc-select mono" style="height:30px;font-size:12px;padding:0 8px">
-          <option value="5000000" selected>🎯 Pure Futures ($5M+ Verified)</option>
-          <option value="15000000">🎯 Pure Liquid ($15M+ Vol)</option>
+          <option value="2000000" selected>🎯 Pure Futures ($2M+ Confirmed)</option>
+          <option value="5000000">🎯 Pure Liquid ($5M+ Vol)</option>
+          <option value="15000000">🎯 Pure Mid/Majors ($15M+ Vol)</option>
           <option value="50000000">🎯 Pure Majors ($50M+ Vol)</option>
           <option value="0">Raw Discovery ($0+ All Coins)</option>
         </select>
@@ -153,11 +154,11 @@
       let stateData = null;
       let activeFilter = 'ALL';
       let searchQ = '';
-      let minVol = 5000000;
+      let minVol = 2000000;
 
       async function loadApi(forceScan = false) {
         try {
-          const pureFlag = minVol >= 5000000 ? 1 : 0;
+          const pureFlag = minVol >= 2000000 ? 1 : 0;
           const url = forceScan
             ? `/api/movers/scan?min_vol=${minVol}&pure=${pureFlag}`
             : `/api/movers?min_vol=${minVol}&pure=${pureFlag}`;
