@@ -40,14 +40,13 @@
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
         <input id="m-search" type="text" placeholder="Search coin (e.g. TAG, SOL)..." class="mono" style="height:30px;padding:0 10px;background:#0b0e11;border:1px solid var(--border);color:var(--text-primary);border-radius:5px;font-size:12px;width:180px" />
         <select id="m-minvol" class="calc-select mono" style="height:30px;font-size:12px;padding:0 8px">
-          <option value="0" selected>Min Vol: All Coins ($0+ • No Coin Ignored)</option>
-          <option value="1500000">Min Vol: $1.5M+</option>
-          <option value="5000000">Min Vol: $5M+</option>
-          <option value="15000000">Min Vol: $15M+</option>
-          <option value="50000000">Min Vol: $50M+</option>
+          <option value="5000000" selected>🎯 Pure Futures ($5M+ Verified)</option>
+          <option value="15000000">🎯 Pure Liquid ($15M+ Vol)</option>
+          <option value="50000000">🎯 Pure Majors ($50M+ Vol)</option>
+          <option value="0">Raw Discovery ($0+ All Coins)</option>
         </select>
         <div class="pred-filter-bar" id="m-filters">
-          <button class="pf-btn active" data-f="ALL">All Clean</button>
+          <button class="pf-btn active" data-f="ALL">🎯 Pure Setups</button>
           <button class="pf-btn" data-f="CONTINUOUS_TREND">🌊 Continuous Trend</button>
           <button class="pf-btn" data-f="PRE_PUMP">🐋 Pre-Pump (Early)</button>
           <button class="pf-btn" data-f="GETTING_READY">🔋 Coiling Next</button>
@@ -154,11 +153,14 @@
       let stateData = null;
       let activeFilter = 'ALL';
       let searchQ = '';
-      let minVol = 0;
+      let minVol = 5000000;
 
       async function loadApi(forceScan = false) {
         try {
-          const url = forceScan ? `/api/movers/scan?min_vol=${minVol}` : `/api/movers?min_vol=${minVol}`;
+          const pureFlag = minVol >= 5000000 ? 1 : 0;
+          const url = forceScan
+            ? `/api/movers/scan?min_vol=${minVol}&pure=${pureFlag}`
+            : `/api/movers?min_vol=${minVol}&pure=${pureFlag}`;
           const res = await fetch(url, { method: forceScan ? 'POST' : 'GET' });
           const data = await res.json();
           applyData(data);

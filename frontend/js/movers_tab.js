@@ -15,7 +15,8 @@
       this.payload = null;
       this.filter = 'ALL';
       this.searchQuery = '';
-      this.minVol = 0;
+      this.minVol = 5000000;
+      this.pureOnly = true;
       this.showAllLongs = false;
       this.showAllShorts = false;
       this.onOpenSetup = null;
@@ -40,17 +41,23 @@
       });
 
       const volSel = document.getElementById('mov-tab-minvol');
+      if (volSel) {
+        this.minVol = Number(volSel.value ?? 5000000);
+        this.pureOnly = this.minVol >= 5000000;
+      }
       volSel?.addEventListener('change', async () => {
-        this.minVol = Number(volSel.value ?? 0);
+        this.minVol = Number(volSel.value ?? 5000000);
+        this.pureOnly = this.minVol >= 5000000;
         await this.fetchLatest();
       });
 
       const scanBtn = document.getElementById('btn-mov-rescan');
       scanBtn?.addEventListener('click', async () => {
         scanBtn.disabled = true;
-        scanBtn.textContent = 'Scanning 522...';
+        scanBtn.textContent = 'Scanning Pure...';
         try {
-          const res = await fetch(`/api/movers/scan?min_vol=${this.minVol}`, { method: 'POST' });
+          const pureFlag = this.pureOnly ? 1 : 0;
+          const res = await fetch(`/api/movers/scan?min_vol=${this.minVol}&pure=${pureFlag}`, { method: 'POST' });
           const data = await res.json();
           this.update(data);
         } catch (err) {
@@ -64,7 +71,8 @@
 
     async fetchLatest() {
       try {
-        const res = await fetch(`/api/movers?min_vol=${this.minVol}`);
+        const pureFlag = this.pureOnly ? 1 : 0;
+        const res = await fetch(`/api/movers?min_vol=${this.minVol}&pure=${pureFlag}`);
         const data = await res.json();
         this.update(data);
       } catch (err) {
@@ -78,8 +86,12 @@
       const navCnt = document.getElementById('nav-mov-count');
       if (navCnt) navCnt.textContent = sum.total_movers ?? 0;
 
-      // v5.2: Do not overwrite user's active minVol filter with unfiltered WS min_vol=0 snapshot
-      if (this.minVol > 0 && Number(data.min_volume_usdt || 0) < this.minVol) {
+      // v5.4: Keep user's Pure Futures vs Raw Discovery & minVol mode synced cleanly against WS broadcasts
+      const incomingPure = Boolean(data.pure_only);
+      if (
+        incomingPure !== this.pureOnly ||
+        (this.minVol > 0 && Number(data.min_volume_usdt || 0) < this.minVol)
+      ) {
         const now = Date.now();
         if (!this._lastRefetchMs || (now - this._lastRefetchMs) > 4000) {
           this._lastRefetchMs = now;
@@ -186,6 +198,9 @@
         guardStrip.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin:0 0 8px 0;padding:6px 10px;border-radius:6px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);font-size:11.5px';
         longBox.parentElement.parentElement.insertBefore(guardStrip, longBox.parentElement.parentElement.firstChild);
       }
+      const pureBannerTag = this.pureOnly
+        ? ` • <span style="color:#0ecb81;font-weight:700">🎯 PURE FUTURES SNIPER (No Fake / Low-Liq / Chop Padding)</span>`
+        : ` • <span style="color:#f0b90b">⚠️ Raw Uncurated Discovery</span>`;
       if (guardStrip) {
         const mg = this.payload.market_guard || {};
         const mp = this.payload.mover_performance || {};
@@ -194,8 +209,8 @@
         const contCnt = combined.filter((r) => r.is_continuous_trend || r.stage === 'CONTINUOUS_TREND').length;
         const contPart = ` • <span style="color:#00f5d4">🌊 ${contCnt} Continuous Trends</span>`;
         const bannerHtml = mg.banner
-          ? `<span style="color:#f0b90b;font-weight:700">${mg.banner}${venuesTag}${contPart}</span>`
-          : `<span class="muted">🟢 BTC 15m ${Number(mg.btc_change_15m_pct || 0) >= 0 ? '+' : ''}${Number(mg.btc_change_15m_pct || 0).toFixed(2)}% • Anti-Chop Hysteresis Active${venuesTag}${contPart}</span>`;
+          ? `<span style="color:#f0b90b;font-weight:700">${mg.banner}${venuesTag}${contPart}${pureBannerTag}</span>`
+          : `<span class="muted">🟢 BTC 15m ${Number(mg.btc_change_15m_pct || 0) >= 0 ? '+' : ''}${Number(mg.btc_change_15m_pct || 0).toFixed(2)}%${venuesTag}${contPart}${pureBannerTag}</span>`;
         const perfHtml =
           Number(mp.resolved_trades || 0) > 0
             ? `<span>📊 Live Mover Proof: <strong class="${Number(mp.win_rate_pct || 0) >= 50 ? 'bull-txt' : 'bear-txt'}">${Number(mp.win_rate_pct || 0).toFixed(1)}% WR</strong> (${mp.wins}W/${mp.losses}L • <strong class="${Number(mp.net_r || 0) >= 0 ? 'bull-txt' : 'bear-txt'}">${Number(mp.net_r || 0) >= 0 ? '+' : ''}${Number(mp.net_r || 0).toFixed(2)}R</strong>) • ${mp.active_tracked || 0} Tracked</span>`
@@ -228,11 +243,11 @@
 
       longBox.innerHTML = visLongs.length
         ? visLongs.map((r) => this._renderCard(r, true)).join('') + moreLongBtn
-        : `<div class="muted" style="padding:18px;text-align:center">Scanning all USDT Perps for Going-LONG breakouts &amp; pre-pump coils...</div>`;
+        : `<div class="muted" style="padding:22px;text-align:center;line-height:1.5">🎯 <strong>No Pure Going-LONG Futures Trade Right Now</strong><br/><span style="font-size:11.5px">Sniper filter active ($5M+ Vol • 15m Trend Aligned • Whale/OI + Taker Flow Confirmed). Leaving out choppy &amp; low-quality coins until a high-probability LONG aligns.</span></div>`;
 
       shortBox.innerHTML = visShorts.length
         ? visShorts.map((r) => this._renderCard(r, false)).join('') + moreShortBtn
-        : `<div class="muted" style="padding:18px;text-align:center">Scanning all USDT Perps for Going-SHORT breakdowns &amp; distribution coils...</div>`;
+        : `<div class="muted" style="padding:22px;text-align:center;line-height:1.5">🎯 <strong>No Pure Going-SHORT Futures Trade Right Now</strong><br/><span style="font-size:11.5px">Sniper filter active ($5M+ Vol • 15m Trend Aligned • Whale/OI + Seller Flow Confirmed). Leaving out choppy &amp; low-quality coins until a high-probability SHORT aligns.</span></div>`;
 
       document.getElementById('btn-mov-toggle-longs')?.addEventListener('click', () => {
         this.showAllLongs = !this.showAllLongs;
@@ -279,6 +294,12 @@
       const oi1h = Number(r.oi_delta_1h_pct || r.oi_delta_15m_pct || 0);
       const oiDeltaTxt = Math.abs(oi1h) >= 0.1 ? ` (${oi1h >= 0 ? '+' : ''}${oi1h.toFixed(1)}% OI)` : '';
       const preTag = r.is_pre_pump ? '<span class="tf-badge" style="color:#00f5d4;border-color:rgba(0,245,212,0.5)">🐋 EARLY PRE-PUMP</span>' : '';
+      const pureTag = r.is_pure_tradeable
+        ? `<span class="tf-badge" style="color:#0ecb81;border-color:rgba(14,203,129,0.6);font-weight:700">🎯 PURE ${r.pure_grade || 'A'}</span>`
+        : '';
+      const htf15Tag = r.htf_15m_badge
+        ? `<span class="tf-badge" style="color:#a7f3d0;border-color:rgba(167,243,208,0.4)">${r.htf_15m_badge}</span>`
+        : '';
       const contTag = r.continuity_badge
         ? `<span class="tf-badge" style="color:#2aff9e;border-color:rgba(42,255,158,0.45)">${r.continuity_badge}</span>`
         : '';
@@ -321,6 +342,8 @@
             <span class="sqz-score-badge ${isLong ? 'long' : 'short'}">${r.score}</span>
             <strong class="mono" style="font-size:13.5px">${r.symbol}</strong>
             <span class="side-tag ${isLong ? 'bull' : 'bear'}">${isLong ? '🟢 WILL GO LONG' : '🔴 WILL GO SHORT'}</span>
+            ${pureTag}
+            ${htf15Tag}
             ${preTag}
             ${contTag}
             ${heldTag}
@@ -346,7 +369,7 @@
             <span class="v bear-txt">${Number(r.stop_loss).toFixed(p)}</span>
           </div>
           <div class="pp-cell">
-            <span class="k">TP1 (50% + BE)</span>
+            <span class="k">TP1 (1.35R • 50%+BE)</span>
             <span class="v bull-txt">${Number(r.tp1).toFixed(p)}</span>
           </div>
           <div class="pp-cell">
