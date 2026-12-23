@@ -225,6 +225,28 @@
         shortWrap.classList.toggle('hidden', this.filter === 'GOING_LONG');
       }
 
+      // v5.6 Mobile Quick-Jump Bar (hidden on desktop via CSS; lets phone users jump between LONG & SHORT in 1 tap!)
+      let jumpBar = document.getElementById('mov-mobile-jump-bar');
+      if (!jumpBar && longWrap?.parentElement) {
+        jumpBar = document.createElement('div');
+        jumpBar.id = 'mov-mobile-jump-bar';
+        jumpBar.className = 'mov-mobile-jump-bar';
+        jumpBar.style.display = 'none';
+        longWrap.parentElement.insertBefore(jumpBar, longWrap);
+      }
+      if (jumpBar) {
+        jumpBar.innerHTML = `
+          <button type="button" class="mov-mobile-jump-btn long mono" id="btn-mov-jump-long">🟢 LONGs (${longs.length}) ↓</button>
+          <button type="button" class="mov-mobile-jump-btn short mono" id="btn-mov-jump-short">🔴 SHORTs (${shorts.length}) ↓</button>
+        `;
+        document.getElementById('btn-mov-jump-long')?.addEventListener('click', () => {
+          document.getElementById('mov-col-long-wrap')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+        document.getElementById('btn-mov-jump-short')?.addEventListener('click', () => {
+          document.getElementById('mov-col-short-wrap')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+      }
+
       const capDefault = !this.searchQuery && this.filter === 'ALL';
       const visLongs = capDefault && !this.showAllLongs ? longs.slice(0, 20) : longs;
       const visShorts = capDefault && !this.showAllShorts ? shorts.slice(0, 20) : shorts;

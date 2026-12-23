@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/css/styles.css" />
+  <link rel="stylesheet" href="/css/styles.css?v=5.6" />
   <style>
     html, body { overflow-y: auto !important; user-select: text; }
     .standalone-shell { min-height: 100vh; display: flex; flex-direction: column; background: var(--bg-base); padding-bottom: 28px; }
@@ -20,7 +20,19 @@
     .mov-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 8px; }
     .mov-dual-board { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
     @media (max-width: 1100px) { .mov-dual-board { grid-template-columns: 1fr; } }
-    .mov-cards-stack { display: grid; grid-template-columns: repeat(auto-fill, minmax(365px, 1fr)); gap: 8px; }
+    .mov-cards-stack { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 8px; }
+    .mov-mobile-jump-bar { display: none; }
+    @media (max-width: 900px) {
+      .mov-header { position: static !important; padding: 8px 10px; gap: 8px; }
+      .mov-header > div { width: 100%; }
+      #m-search { width: 100% !important; min-height: 36px; font-size: 16px !important; }
+      #m-minvol { flex: 1 1 180px; min-height: 36px; font-size: 15px !important; }
+      #m-filters { width: 100%; overflow-x: auto; flex-wrap: nowrap; -webkit-overflow-scrolling: touch; }
+      .mov-body { padding: 8px; gap: 8px; }
+      .mov-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+      .mov-cards-stack { grid-template-columns: 1fr !important; }
+      .mov-mobile-jump-bar { display: grid !important; grid-template-columns: 1fr 1fr; gap: 6px; }
+    }
   </style>
 </head>
 <body>
@@ -92,6 +104,15 @@
           </div>
         </div>
       </section>
+
+      <section class="sidebar-card mono" id="m-guard-strip" style="padding:7px 10px;font-size:11.5px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between">
+        <span class="muted mono">🎯 Loading Pure Futures regime &amp; live performance proof...</span>
+      </section>
+
+      <div class="mov-mobile-jump-bar">
+        <button type="button" class="mov-mobile-jump-btn long mono" onclick="document.getElementById('m-col-long')?.scrollIntoView({behavior:'smooth',block:'start'})">🟢 Jump LONGs ↓</button>
+        <button type="button" class="mov-mobile-jump-btn short mono" onclick="document.getElementById('m-col-short')?.scrollIntoView({behavior:'smooth',block:'start'})">🔴 Jump SHORTs ↓</button>
+      </div>
 
       <section class="mov-dual-board">
         <div class="sidebar-card" id="m-col-long">
@@ -195,6 +216,20 @@
             </a>`;
           }).join('');
         }
+        const gs = document.getElementById('m-guard-strip');
+        if (gs) {
+          const mg = data.market_guard || {};
+          const mp = data.mover_performance || {};
+          const mex = data.multi_exchange || {};
+          const venuesTag = Number(mex.active_venues || 1) >= 2 ? ` • 🌐 ${mex.active_venues}-EX Feed` : '';
+          const bannerHtml = mg.banner
+            ? `<span class="mono" style="color:#f0b90b;font-weight:700">${mg.banner}${venuesTag}</span>`
+            : `<span class="mono muted">🟢 BTC 15m ${Number(mg.btc_change_15m_pct || 0) >= 0 ? '+' : ''}${Number(mg.btc_change_15m_pct || 0).toFixed(2)}%${venuesTag}</span>`;
+          const perfHtml = Number(mp.resolved_trades || 0) > 0
+            ? `<span class="mono">📊 Live Proof: <strong class="${Number(mp.win_rate_pct || 0) >= 50 ? 'bull-txt' : 'bear-txt'}">${Number(mp.win_rate_pct || 0).toFixed(1)}% WR</strong> (${mp.wins}W/${mp.losses}L • <strong class="${Number(mp.net_r || 0) >= 0 ? 'bull-txt' : 'bear-txt'}">${Number(mp.net_r || 0) >= 0 ? '+' : ''}${Number(mp.net_r || 0).toFixed(2)}R</strong>) • ${mp.active_tracked || 0} Tracked</span>`
+            : `<span class="mono muted">📊 Live Tracker: ${mp.active_tracked || 0} active</span>`;
+          gs.innerHTML = `${bannerHtml}${perfHtml}`;
+        }
         renderAll();
       }
 
@@ -218,24 +253,37 @@
         const c5 = Number(r.change_5m_pct || 0);
         const c15 = Number(r.change_15m_pct || 0);
         const tb = Number(r.taker_buy_pct || 50);
+        const purePill = r.is_pure_tradeable ? `<span class="tf-badge" style="color:#0ecb81;border-color:rgba(14,203,129,0.6);font-weight:700">🎯 PURE ${r.pure_grade || 'A'}</span>` : '';
+        const htf15Pill = r.htf_15m_badge ? `<span class="tf-badge" style="color:#a7f3d0">${r.htf_15m_badge}</span>` : '';
+        const trigPill = r.order_kind === 'STOP_TRIGGER' ? '<span class="tf-badge" style="color:#fbbf24;font-weight:700">⚡ BREAKOUT TRIGGER</span>' : (r.is_pre_pump ? '<span class="tf-badge" style="color:#00f5d4">🐋 PRE-PUMP</span>' : '');
         const contPill = r.continuity_badge ? `<span class="tf-badge" style="color:#2aff9e">${r.continuity_badge}</span>` : '';
         const heldPill = Number(r.held_minutes || 0) >= 1.0 ? `<span class="tf-badge" style="color:#93c5fd">⏱️ Held ${Math.round(r.held_minutes)}m</span>` : '';
+        const crossPill = r.cross_ex_badge ? `<span class="tf-badge" style="color:#38bdf8">${r.cross_ex_badge}</span>` : '';
+        const rs15 = Number(r.rs_15m_vs_btc || 0);
+        const rsPill = Math.abs(rs15) >= 0.4 ? `<span class="tf-badge" style="color:${rs15 > 0 ? '#0ecb81' : '#f6465d'}">RS ${rs15 > 0 ? '+' : ''}${rs15.toFixed(1)}% vs BTC</span>` : '';
+        const htfSkyPill = r.htf_sky_badge ? `<span class="tf-badge" style="color:${r.htf_wall_blocked ? '#f0b90b' : '#0ecb81'}">${r.htf_sky_badge}</span>` : '';
         return `<article class="sqz-board-card ${isLong ? 'long-card' : 'short-card'} ${stgClass}">
           <div class="sqz-card-hdr">
             <div class="sqz-sym-row" style="flex-wrap:wrap">
               <span class="sqz-score-badge ${isLong ? 'long' : 'short'}">${r.score}</span>
               <strong class="mono" style="font-size:14px">${r.symbol}</strong>
               <span class="side-tag ${isLong ? 'bull' : 'bear'}">${isLong ? '🟢 WILL GO LONG' : '🔴 WILL GO SHORT'}</span>
+              ${purePill}
+              ${htf15Pill}
+              ${trigPill}
               ${contPill}
               ${heldPill}
+              ${crossPill}
+              ${rsPill}
+              ${htfSkyPill}
             </div>
             <span class="sqz-stage-tag ${stgClass}">${r.badge}</span>
           </div>
           <div class="pred-price-grid mono">
-            <div class="pp-cell"><span class="k">Entry (Live ${Number(r.last_price).toFixed(p)})</span><span class="v accent-txt">${Number(r.entry_price).toFixed(p)}</span></div>
+            <div class="pp-cell"><span class="k">${r.order_kind === 'STOP_TRIGGER' ? 'Trigger Entry' : 'Entry'} (Live ${Number(r.last_price).toFixed(p)})</span><span class="v accent-txt">${Number(r.entry_price).toFixed(p)}</span></div>
             <div class="pp-cell"><span class="k">Protected SL</span><span class="v bear-txt">${Number(r.stop_loss).toFixed(p)}</span></div>
-            <div class="pp-cell"><span class="k">TP1 (50% + BE)</span><span class="v bull-txt">${Number(r.tp1).toFixed(p)}</span></div>
-            <div class="pp-cell"><span class="k">TP2 (2.35R)</span><span class="v bull-txt">${Number(r.tp2).toFixed(p)}</span></div>
+            <div class="pp-cell"><span class="k">TP1 (1.35R • 50%+BE)</span><span class="v bull-txt">${Number(r.tp1).toFixed(p)}</span></div>
+            <div class="pp-cell"><span class="k">TP2 (${Number(r.rr_ratio || 2.45).toFixed(2)}R)</span><span class="v bull-txt">${Number(r.tp2).toFixed(p)}</span></div>
           </div>
           <div class="sqz-metrics-grid mono">
             <div><span class="k">1m / 5m / 15m</span><strong class="v ${c5 >= 0 ? 'bull-txt' : 'bear-txt'}">${c1 >= 0 ? '+' : ''}${c1}% / ${c5 >= 0 ? '+' : ''}${c5}% / ${c15 >= 0 ? '+' : ''}${c15}%</strong></div>
@@ -301,12 +349,40 @@
           document.querySelectorAll('#m-filters .pf-btn').forEach((b) => b.classList.remove('active'));
           btn.classList.add('active');
           activeFilter = btn.dataset.f || 'ALL';
-          renderAll();
+          const gs = document.getElementById('m-guard-strip');
+        if (gs) {
+          const mg = data.market_guard || {};
+          const mp = data.mover_performance || {};
+          const mex = data.multi_exchange || {};
+          const venuesTag = Number(mex.active_venues || 1) >= 2 ? ` • 🌐 ${mex.active_venues}-EX Feed` : '';
+          const bannerHtml = mg.banner
+            ? `<span class="mono" style="color:#f0b90b;font-weight:700">${mg.banner}${venuesTag}</span>`
+            : `<span class="mono muted">🟢 BTC 15m ${Number(mg.btc_change_15m_pct || 0) >= 0 ? '+' : ''}${Number(mg.btc_change_15m_pct || 0).toFixed(2)}%${venuesTag}</span>`;
+          const perfHtml = Number(mp.resolved_trades || 0) > 0
+            ? `<span class="mono">📊 Live Proof: <strong class="${Number(mp.win_rate_pct || 0) >= 50 ? 'bull-txt' : 'bear-txt'}">${Number(mp.win_rate_pct || 0).toFixed(1)}% WR</strong> (${mp.wins}W/${mp.losses}L • <strong class="${Number(mp.net_r || 0) >= 0 ? 'bull-txt' : 'bear-txt'}">${Number(mp.net_r || 0) >= 0 ? '+' : ''}${Number(mp.net_r || 0).toFixed(2)}R</strong>) • ${mp.active_tracked || 0} Tracked</span>`
+            : `<span class="mono muted">📊 Live Tracker: ${mp.active_tracked || 0} active</span>`;
+          gs.innerHTML = `${bannerHtml}${perfHtml}`;
+        }
+        renderAll();
         });
       });
 
       document.getElementById('m-search').addEventListener('input', (e) => {
         searchQ = (e.target.value || '').trim().toUpperCase();
+        const gs = document.getElementById('m-guard-strip');
+        if (gs) {
+          const mg = data.market_guard || {};
+          const mp = data.mover_performance || {};
+          const mex = data.multi_exchange || {};
+          const venuesTag = Number(mex.active_venues || 1) >= 2 ? ` • 🌐 ${mex.active_venues}-EX Feed` : '';
+          const bannerHtml = mg.banner
+            ? `<span class="mono" style="color:#f0b90b;font-weight:700">${mg.banner}${venuesTag}</span>`
+            : `<span class="mono muted">🟢 BTC 15m ${Number(mg.btc_change_15m_pct || 0) >= 0 ? '+' : ''}${Number(mg.btc_change_15m_pct || 0).toFixed(2)}%${venuesTag}</span>`;
+          const perfHtml = Number(mp.resolved_trades || 0) > 0
+            ? `<span class="mono">📊 Live Proof: <strong class="${Number(mp.win_rate_pct || 0) >= 50 ? 'bull-txt' : 'bear-txt'}">${Number(mp.win_rate_pct || 0).toFixed(1)}% WR</strong> (${mp.wins}W/${mp.losses}L • <strong class="${Number(mp.net_r || 0) >= 0 ? 'bull-txt' : 'bear-txt'}">${Number(mp.net_r || 0) >= 0 ? '+' : ''}${Number(mp.net_r || 0).toFixed(2)}R</strong>) • ${mp.active_tracked || 0} Tracked</span>`
+            : `<span class="mono muted">📊 Live Tracker: ${mp.active_tracked || 0} active</span>`;
+          gs.innerHTML = `${bannerHtml}${perfHtml}`;
+        }
         renderAll();
       });
 

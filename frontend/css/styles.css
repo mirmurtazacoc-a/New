@@ -3124,6 +3124,180 @@ body {
     max-width: 100% !important;
   }
 
+  /* 3B. Next Long & Short + Majors + Squeezes Mobile Controls & Card Parity (Show 100% of Desktop Data Cleanly!) */
+  #tab-movers-view .sqz-strip .overlay-toggles,
+  #tab-majors-view .sqz-strip .overlay-toggles,
+  #tab-squeezes-view .sqz-strip .overlay-toggles {
+    display: flex !important;
+    flex-wrap: wrap !important;
+    overflow-x: visible !important;
+    gap: 6px !important;
+    align-items: center;
+  }
+
+  #tab-movers-view .sqz-search-input,
+  #tab-majors-view .sqz-search-input,
+  #tab-squeezes-view .sqz-search-input {
+    flex: 1 1 100% !important;
+    width: 100% !important;
+    min-width: 0 !important;
+  }
+
+  #tab-movers-view #mov-tab-minvol,
+  #tab-majors-view #maj-tab-minvol,
+  #tab-squeezes-view #sqz-tab-minvol {
+    flex: 1 1 180px !important;
+    min-width: 0 !important;
+    width: auto !important;
+    height: 36px !important;
+  }
+
+  #tab-movers-view #btn-mov-rescan,
+  #tab-majors-view #btn-maj-rescan,
+  #tab-movers-view .nav-external-btn,
+  #tab-squeezes-view .nav-external-btn {
+    flex: 0 0 auto;
+    min-height: 36px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  #tab-movers-view .pred-filter-bar,
+  #tab-majors-view .pred-filter-bar,
+  #tab-squeezes-view .pred-filter-bar {
+    flex: 1 1 100% !important;
+    width: 100% !important;
+    overflow-x: auto !important;
+    flex-wrap: nowrap !important;
+    padding: 3px !important;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  #mov-recent-alerts-bar {
+    flex-direction: column !important;
+    align-items: stretch !important;
+    gap: 4px !important;
+    padding: 6px 8px !important;
+    overflow-x: hidden !important;
+  }
+
+  #mov-recent-pills {
+    width: 100%;
+    overflow-x: auto !important;
+    flex-wrap: nowrap !important;
+    padding-bottom: 2px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  #mov-v48-guard-strip {
+    flex-direction: column !important;
+    align-items: flex-start !important;
+    gap: 5px !important;
+    font-size: 11px !important;
+    line-height: 1.45 !important;
+    padding: 8px 10px !important;
+    word-break: break-word;
+  }
+
+  .mov-mobile-jump-bar {
+    display: grid !important;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    margin-bottom: 4px;
+  }
+
+  .mov-mobile-jump-btn {
+    min-height: 36px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text-primary);
+  }
+
+  .mov-mobile-jump-btn.long {
+    border-color: rgba(14, 203, 129, 0.55);
+    background: rgba(14, 203, 129, 0.14);
+    color: #2aff9e;
+  }
+
+  .mov-mobile-jump-btn.short {
+    border-color: rgba(246, 70, 93, 0.55);
+    background: rgba(246, 70, 93, 0.14);
+    color: #ff8093;
+  }
+
+  .sqz-col-banner {
+    font-size: 11px !important;
+    line-height: 1.35 !important;
+    padding: 8px 10px !important;
+  }
+
+  .sqz-board-card {
+    padding: 10px !important;
+    gap: 8px !important;
+    min-width: 0;
+  }
+
+  .sqz-card-hdr {
+    flex-wrap: wrap !important;
+    align-items: flex-start !important;
+    gap: 6px !important;
+  }
+
+  .sqz-sym-row {
+    flex-wrap: wrap !important;
+    gap: 5px !important;
+    min-width: 0;
+  }
+
+  .sqz-stage-tag {
+    white-space: nowrap;
+    font-size: 10.5px !important;
+  }
+
+  .sqz-metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 6px 8px !important;
+    padding: 7px 8px !important;
+    font-size: 11px !important;
+  }
+
+  .sqz-metrics-grid > div {
+    min-width: 0;
+  }
+
+  .sqz-metrics-grid .v,
+  .pp-cell .v {
+    display: block;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+    font-size: 11.5px !important;
+  }
+
+  .sqz-reason-box {
+    font-size: 11.5px !important;
+    line-height: 1.45 !important;
+    word-break: break-word;
+  }
+
+  .sqz-card-actions {
+    display: grid !important;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px !important;
+  }
+
+  .sqz-card-actions .mini-action-btn {
+    width: 100%;
+    text-align: center;
+    padding: 6px 8px;
+    font-size: 11.5px !important;
+    line-height: 1.25;
+  }
+
   /* 4. Single-Column Stacked Workspaces (Full-Width Charts Above Sidebar!) */
   .tab-workspace-wrap {
     height: auto !important;

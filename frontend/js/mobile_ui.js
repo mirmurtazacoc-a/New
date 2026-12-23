@@ -50,7 +50,6 @@
       let isMatch = false;
       if (target === 'tf15m') isMatch = tab === 'tf15m' || tab === 'tf1h';
       else if (target === 'tf5m') isMatch = tab === 'tf5m' || tab === 'tf3m';
-      else if (target === 'majors') isMatch = tab === 'majors' || tab === 'movers';
       else isMatch = target === tab;
       btn.classList.toggle('active', !drawerOpen && isMatch);
     });
@@ -59,6 +58,7 @@
   function syncBadges() {
     const map = [
       ['nav-pred-count', 'mbn-pred-cnt'],
+      ['nav-mov-count', 'mbn-mov-cnt'],
       ['nav-maj-count', 'mbn-maj-cnt'],
       ['nav-sqz-count', 'mbn-sqz-cnt'],
     ];
@@ -173,7 +173,7 @@
       syncBadges();
       syncBottomNavActive();
     });
-    for (const id of ['nav-pred-count', 'nav-maj-count', 'nav-sqz-count', 'main-nav-tabs']) {
+    for (const id of ['nav-pred-count', 'nav-mov-count', 'nav-maj-count', 'nav-sqz-count', 'main-nav-tabs']) {
       const el = document.getElementById(id);
       if (el) mo.observe(el, { childList: true, subtree: true, attributes: true, characterData: true });
     }
