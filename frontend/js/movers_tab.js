@@ -82,11 +82,8 @@
 
     update(data) {
       if (!data) return;
-      const sum = data.summary || {};
-      const navCnt = document.getElementById('nav-mov-count');
-      if (navCnt) navCnt.textContent = sum.total_movers ?? 0;
 
-      // v5.4: Keep user's Pure Futures vs Raw Discovery & minVol mode synced cleanly against WS broadcasts
+      // v5.4/v5.7: Keep user's Pure Futures vs Raw Discovery & minVol mode synced cleanly against WS broadcasts
       const incomingPure = Boolean(data.pure_only);
       if (
         incomingPure !== this.pureOnly ||
@@ -99,6 +96,10 @@
         }
         return;
       }
+
+      const sum = data.summary || {};
+      const navCnt = document.getElementById('nav-mov-count');
+      if (navCnt) navCnt.textContent = sum.total_movers ?? 0;
 
       this.payload = data;
       const view = document.getElementById('tab-movers-view');
@@ -137,6 +138,7 @@
             this.onOpenSetup({
               symbol: row.symbol,
               side: row.direction,
+              order_kind: row.order_kind || 'LIMIT',
               tab_target: 'scalp',
               entry_price: row.entry_price,
               stop_loss: row.stop_loss,
@@ -265,11 +267,11 @@
 
       longBox.innerHTML = visLongs.length
         ? visLongs.map((r) => this._renderCard(r, true)).join('') + moreLongBtn
-        : `<div class="muted" style="padding:22px;text-align:center;line-height:1.5">🎯 <strong>No Pure Going-LONG Futures Trade Right Now</strong><br/><span style="font-size:11.5px">Sniper filter active ($5M+ Vol • 15m Trend Aligned • Whale/OI + Taker Flow Confirmed). Leaving out choppy &amp; low-quality coins until a high-probability LONG aligns.</span></div>`;
+        : `<div class="muted" style="padding:22px;text-align:center;line-height:1.5">🎯 <strong>No Pure Going-LONG Futures Trade Right Now</strong><br/><span style="font-size:11.5px">Sniper filter active ($2M+ Vol • 15m Trend Aligned • Whale/OI + Taker Flow Confirmed). Leaving out choppy &amp; low-quality coins until a high-probability LONG aligns.</span></div>`;
 
       shortBox.innerHTML = visShorts.length
         ? visShorts.map((r) => this._renderCard(r, false)).join('') + moreShortBtn
-        : `<div class="muted" style="padding:22px;text-align:center;line-height:1.5">🎯 <strong>No Pure Going-SHORT Futures Trade Right Now</strong><br/><span style="font-size:11.5px">Sniper filter active ($5M+ Vol • 15m Trend Aligned • Whale/OI + Seller Flow Confirmed). Leaving out choppy &amp; low-quality coins until a high-probability SHORT aligns.</span></div>`;
+        : `<div class="muted" style="padding:22px;text-align:center;line-height:1.5">🎯 <strong>No Pure Going-SHORT Futures Trade Right Now</strong><br/><span style="font-size:11.5px">Sniper filter active ($2M+ Vol • 15m Trend Aligned • Whale/OI + Seller Flow Confirmed). Leaving out choppy &amp; low-quality coins until a high-probability SHORT aligns.</span></div>`;
 
       document.getElementById('btn-mov-toggle-longs')?.addEventListener('click', () => {
         this.showAllLongs = !this.showAllLongs;
@@ -289,6 +291,7 @@
             this.onOpenSetup({
               symbol: row.symbol,
               side: row.direction,
+              order_kind: row.order_kind || 'LIMIT',
               tab_target: mode,
               fromMover5m: mode === 'swing',
               entry_price: row.entry_price,

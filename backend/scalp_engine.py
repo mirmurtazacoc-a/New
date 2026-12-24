@@ -115,9 +115,17 @@ def compute_cvd_from_klines(candles: List[Dict[str, Any]]) -> Tuple[List[Dict[st
             if ph_recent > ph_prev and ch_recent < ch_prev:
                 divergence = "BEAR_EXHAUSTION"
 
+    last_qvol = float(candles[-1].get("quote_volume", 0.0) or 0.0)
+    avg_qvol = float(np.mean([float(x.get("quote_volume", 0.0) or 0.0) for x in candles[-18:-1]])) if len(candles) >= 3 else last_qvol
+    eff_delta = (
+        round(series[-2]["delta"], 2)
+        if (len(series) >= 2 and not bool(candles[-1].get("is_closed", True)) and avg_qvol > 0 and last_qvol < 0.25 * avg_qvol)
+        else round(series[-1]["delta"], 2)
+    )
     return series, {
         "cvd_now": round(cvd_vals[-1], 2),
-        "delta_last_bar": round(series[-1]["delta"], 2),
+        "delta_last_bar": eff_delta,
+        "delta_live_bar": round(series[-1]["delta"], 2),
         "divergence": divergence,
     }
 
@@ -172,7 +180,9 @@ def analyze_scalp_timeframe(candles: List[Dict[str, Any]], timeframe: str) -> Di
     e21 = None if np.isnan(ema21[-1]) else float(ema21[-1])
     ema_cross = "BULL" if (e9 and e21 and e9 >= e21) else ("BEAR" if (e9 and e21) else "FLAT")
     v_base = float(np.mean(vols[-21:-1])) if len(vols) >= 22 else float(np.mean(vols))
-    rvol = float(vols[-1]) / max(v_base, 1e-12)
+    rvol_now = float(vols[-1]) / max(v_base, 1e-12)
+    rvol_prev = (float(vols[-2]) / max(v_base, 1e-12)) if len(vols) >= 2 else rvol_now
+    rvol = max(rvol_now, rvol_prev) if not bool(candles[-1].get("is_closed", True)) else rvol_now
 
     return {
         "timeframe": timeframe,
@@ -1244,10 +1254,25 @@ class OnDemandScalpStreamManager:
 
         dom_a = _dominant_wall(self.asks_10)
         if dom_a is not None:
-            self._tracked_ask_wall = (dom_a[0], dom_a[1], ts)
+            if (
+                self._tracked_ask_wall is not None
+                and (ts - self._tracked_ask_wall[2]) <= 20.0
+                and abs(dom_a[0] - self._tracked_ask_wall[0]) / max(self._tracked_ask_wall[0], 1e-12) <= 0.0004
+            ):
+                # Preserve peak wall size while at the same price so gradual 1-3s sweeps trigger ASK_WALL_EATEN!
+                self._tracked_ask_wall = (dom_a[0], max(self._tracked_ask_wall[1], dom_a[1]), self._tracked_ask_wall[2])
+            else:
+                self._tracked_ask_wall = (dom_a[0], dom_a[1], ts)
         dom_b = _dominant_wall(self.bids_10)
         if dom_b is not None:
-            self._tracked_bid_wall = (dom_b[0], dom_b[1], ts)
+            if (
+                self._tracked_bid_wall is not None
+                and (ts - self._tracked_bid_wall[2]) <= 20.0
+                and abs(dom_b[0] - self._tracked_bid_wall[0]) / max(self._tracked_bid_wall[0], 1e-12) <= 0.0004
+            ):
+                self._tracked_bid_wall = (dom_b[0], max(self._tracked_bid_wall[1], dom_b[1]), self._tracked_bid_wall[2])
+            else:
+                self._tracked_bid_wall = (dom_b[0], dom_b[1], ts)
 
         if (ts - self.last_wall_event_ts) > 25.0:
             self.last_wall_event = "NONE"
@@ -1361,6 +1386,10 @@ class OnDemandScalpStreamManager:
                                 candle = parse_ws_kline(k)
                                 if iv == "3m":
                                     self.frame_counts["kline_3m"] += 1
+                                    if candle.get("is_closed"):
+                                        q_c = float(candle.get("quote_volume", 0.0) or 0.0)
+                                        tb_c = float(candle.get("taker_buy_quote", q_c * 0.5) if candle.get("taker_buy_quote") is not None else q_c * 0.5)
+                                        self.live_bar_agg_delta_usd = 2.0 * tb_c - q_c
                                     if candle["time"] > self.current_bar_open_sec and self.current_bar_open_sec > 0:
                                         if (candle["time"] // 86400) != (self.current_bar_open_sec // 86400):
                                             self.cvd_base_prior_bars = 0.0

@@ -349,40 +349,12 @@
           document.querySelectorAll('#m-filters .pf-btn').forEach((b) => b.classList.remove('active'));
           btn.classList.add('active');
           activeFilter = btn.dataset.f || 'ALL';
-          const gs = document.getElementById('m-guard-strip');
-        if (gs) {
-          const mg = data.market_guard || {};
-          const mp = data.mover_performance || {};
-          const mex = data.multi_exchange || {};
-          const venuesTag = Number(mex.active_venues || 1) >= 2 ? ` • 🌐 ${mex.active_venues}-EX Feed` : '';
-          const bannerHtml = mg.banner
-            ? `<span class="mono" style="color:#f0b90b;font-weight:700">${mg.banner}${venuesTag}</span>`
-            : `<span class="mono muted">🟢 BTC 15m ${Number(mg.btc_change_15m_pct || 0) >= 0 ? '+' : ''}${Number(mg.btc_change_15m_pct || 0).toFixed(2)}%${venuesTag}</span>`;
-          const perfHtml = Number(mp.resolved_trades || 0) > 0
-            ? `<span class="mono">📊 Live Proof: <strong class="${Number(mp.win_rate_pct || 0) >= 50 ? 'bull-txt' : 'bear-txt'}">${Number(mp.win_rate_pct || 0).toFixed(1)}% WR</strong> (${mp.wins}W/${mp.losses}L • <strong class="${Number(mp.net_r || 0) >= 0 ? 'bull-txt' : 'bear-txt'}">${Number(mp.net_r || 0) >= 0 ? '+' : ''}${Number(mp.net_r || 0).toFixed(2)}R</strong>) • ${mp.active_tracked || 0} Tracked</span>`
-            : `<span class="mono muted">📊 Live Tracker: ${mp.active_tracked || 0} active</span>`;
-          gs.innerHTML = `${bannerHtml}${perfHtml}`;
-        }
-        renderAll();
+          renderAll();
         });
       });
 
       document.getElementById('m-search').addEventListener('input', (e) => {
         searchQ = (e.target.value || '').trim().toUpperCase();
-        const gs = document.getElementById('m-guard-strip');
-        if (gs) {
-          const mg = data.market_guard || {};
-          const mp = data.mover_performance || {};
-          const mex = data.multi_exchange || {};
-          const venuesTag = Number(mex.active_venues || 1) >= 2 ? ` • 🌐 ${mex.active_venues}-EX Feed` : '';
-          const bannerHtml = mg.banner
-            ? `<span class="mono" style="color:#f0b90b;font-weight:700">${mg.banner}${venuesTag}</span>`
-            : `<span class="mono muted">🟢 BTC 15m ${Number(mg.btc_change_15m_pct || 0) >= 0 ? '+' : ''}${Number(mg.btc_change_15m_pct || 0).toFixed(2)}%${venuesTag}</span>`;
-          const perfHtml = Number(mp.resolved_trades || 0) > 0
-            ? `<span class="mono">📊 Live Proof: <strong class="${Number(mp.win_rate_pct || 0) >= 50 ? 'bull-txt' : 'bear-txt'}">${Number(mp.win_rate_pct || 0).toFixed(1)}% WR</strong> (${mp.wins}W/${mp.losses}L • <strong class="${Number(mp.net_r || 0) >= 0 ? 'bull-txt' : 'bear-txt'}">${Number(mp.net_r || 0) >= 0 ? '+' : ''}${Number(mp.net_r || 0).toFixed(2)}R</strong>) • ${mp.active_tracked || 0} Tracked</span>`
-            : `<span class="mono muted">📊 Live Tracker: ${mp.active_tracked || 0} active</span>`;
-          gs.innerHTML = `${bannerHtml}${perfHtml}`;
-        }
         renderAll();
       });
 
@@ -400,18 +372,36 @@
         b.textContent = '↻ Deep Scan Now';
       });
 
+      let lastWsRefetchMs = 0;
       function connectWs() {
         const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
         const ws = new WebSocket(`${proto}//${location.host}/ws`);
-        ws.onopen = () => document.getElementById('mov-ws-dot')?.classList.add('connected');
+        const dot = document.getElementById('mov-ws-dot');
+        ws.onopen = () => {
+          dot?.classList.remove('disconnected');
+          dot?.classList.add('connected');
+          ws.send(JSON.stringify({ action: 'set_active_tab', tab: 'movers' }));
+        };
         ws.onmessage = (ev) => {
           try {
             const msg = JSON.parse(ev.data);
-            if (msg.type === 'movers_update') applyData(msg.data);
+            if (msg.type === 'movers_update' && msg.data) {
+              const wantPure = minVol >= 2000000;
+              if (Boolean(msg.data.pure_only) !== wantPure || Number(msg.data.min_volume_usdt || 0) < minVol) {
+                const now = Date.now();
+                if (now - lastWsRefetchMs > 4000) {
+                  lastWsRefetchMs = now;
+                  loadApi(false);
+                }
+                return;
+              }
+              applyData(msg.data);
+            }
           } catch (_) {}
         };
         ws.onclose = () => {
-          document.getElementById('mov-ws-dot')?.classList.remove('connected');
+          dot?.classList.remove('connected');
+          dot?.classList.add('disconnected');
           setTimeout(connectWs, 2500);
         };
       }

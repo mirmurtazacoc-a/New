@@ -118,7 +118,9 @@ def evaluate_squeeze_lifecycle(
     chg_24h = float(state.get("change_24h_pct", 0.0) or 0.0)
     chg_15m = float(state.get("change_15m_pct", 0.0) or 0.0)
     chg_5m = float(state.get("change_5m_pct", 0.0) or 0.0)
-    funding_pct = float(state.get("funding_rate_pct", 0.0) or 0.0)
+    raw_funding_pct = float(state.get("funding_rate_pct", 0.0) or 0.0)
+    fund_iv_hrs = max(1, int(state.get("funding_interval_hours", 8) or 8))
+    funding_pct = round(raw_funding_pct * (8.0 / float(fund_iv_hrs)), 5)
     basis_pct = float(state.get("basis_pct", 0.0) or 0.0)
     oi_delta_1h = float(state.get("oi_delta_1h_pct", 0.0) or 0.0)
     rvol_15m = float(state.get("rvol_15m", 1.0) or 1.0)
@@ -846,6 +848,7 @@ class MarketRadar:
         lo_last = fallback_px
         hi_mark = mk
         lo_mark = mk
+        has_mark_ticks = False
 
         ring = self.tick_rings.get(symbol)
         if ring and since_ms > 0:
@@ -857,6 +860,7 @@ class MarketRadar:
                     if m_p > 0:
                         hi_mark = max(hi_mark, m_p)
                         lo_mark = min(lo_mark, m_p)
+                        has_mark_ticks = True
 
         kbuf_15 = self.kline_15m_buffers.get(symbol)
         if kbuf_15 and since_ms > 0:
@@ -867,7 +871,8 @@ class MarketRadar:
                     b_lo = float(b.get("low", fallback_px) or fallback_px)
                     hi_last = max(hi_last, b_hi)
                     lo_last = min(lo_last, b_lo)
-                    if b.get("is_closed"):
+                    # Only backfill mark_high/mark_low from closed Last-Price klines if 1s Mark-Price tick_rings had no ticks
+                    if not has_mark_ticks and b.get("is_closed"):
                         hi_mark = max(hi_mark, b_hi)
                         lo_mark = min(lo_mark, b_lo)
 

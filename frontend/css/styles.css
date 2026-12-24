@@ -3015,12 +3015,12 @@ body {
   }
 
   .symbol-dropdown {
-    position: fixed !important;
-    left: 8px !important;
-    right: 8px !important;
-    top: 52px !important;
-    width: auto !important;
-    max-height: 55dvh !important;
+    position: absolute !important;
+    left: 0 !important;
+    right: auto !important;
+    top: calc(100% + 4px) !important;
+    width: min(92vw, 340px) !important;
+    max-height: 52dvh !important;
     z-index: 1200 !important;
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.8);
   }

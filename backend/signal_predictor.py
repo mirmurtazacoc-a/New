@@ -999,7 +999,7 @@ class MarketSignalPredictor:
         mover_syms: List[str] = []
         if self.mover_engine is not None:
             try:
-                mv_snap = self.mover_engine.get_session_snapshot(min_vol_usdt=1_500_000.0)
+                mv_snap = self.mover_engine.get_session_snapshot(min_vol_usdt=1_500_000.0, read_only=True)
                 mv_rows = mv_snap.get("rows", [])
                 pre_pump_syms = [
                     r["symbol"]
@@ -1679,6 +1679,14 @@ class MarketSignalPredictor:
             if archetype not in ("LIQUIDITY SWEEP REVERSAL", "4H/1D ZONE LIQ SWEEP"):
                 return
             if (adx_15_now is not None and adx_15_now < 15.0) or (chop_15_now is not None and chop_15_now > 61.5):
+                return
+        # v5.7: 15m TREND FVG RETEST requires genuine directional trend strength (ADX >= 19) & non-conflicting 4H structure
+        if archetype == "TREND FVG RETEST":
+            if adx_15_now is not None and adx_15_now < 19.0:
+                return
+            if side == "LONG" and trend_4h_15 == "DOWNTREND":
+                return
+            if side == "SHORT" and trend_4h_15 == "UPTREND":
                 return
         # v5.2: Never short relative-strength leaders (rs_vs_btc_pct > +0.35%) without >=86 reversal + Bear BOS
         rs_15_pre = float((macro or {}).get("rs_vs_btc_pct", 0.0) or 0.0)
@@ -2733,6 +2741,7 @@ class MarketSignalPredictor:
             env["mark_high"] = max(env["mark_high"], float(r_env.get("mark_high", sl_px_chk)))
             env["mark_low"] = min(env["mark_low"], float(r_env.get("mark_low", sl_px_chk)))
 
+        has_tick_mark = abs(float(env.get("mark_high", sl_px_chk)) - float(env.get("mark_low", sl_px_chk))) > 1e-12
         if self.mover_engine is not None:
             kbuf_5 = self.mover_engine.kline_5m_buffers.get(sym)
             if kbuf_5:
@@ -2743,7 +2752,7 @@ class MarketSignalPredictor:
                         b_lo = float(b.get("low", live_px) or live_px)
                         env["high"] = max(env["high"], b_hi)
                         env["low"] = min(env["low"], b_lo)
-                        if b.get("is_closed"):
+                        if not has_tick_mark and b.get("is_closed"):
                             env["mark_high"] = max(env["mark_high"], b_hi)
                             env["mark_low"] = min(env["mark_low"], b_lo)
             elif hasattr(self.radar, "kline_15m_buffers"):
@@ -2756,7 +2765,7 @@ class MarketSignalPredictor:
                             b_lo = float(b.get("low", live_px) or live_px)
                             env["high"] = max(env["high"], b_hi)
                             env["low"] = min(env["low"], b_lo)
-                            if b.get("is_closed"):
+                            if not has_tick_mark and b.get("is_closed"):
                                 env["mark_high"] = max(env["mark_high"], b_hi)
                                 env["mark_low"] = min(env["mark_low"], b_lo)
         return env
@@ -3120,7 +3129,17 @@ class MarketSignalPredictor:
                             sig["half_risk_locked"] = True
                             sig["ratchet_stage"] = "CUSHION_105R"
             elif lc == "TP1_LOCKED":
-                if hi_px >= tp3 and runner_on:
+                # v5.7 Strict Causal Ordering: test active runner_sl BEFORE TP2/TP3 and BEFORE ratcheting trail!
+                runner_sl = float(sig.get("active_stop_loss") or fill)
+                if sl_lo_chk <= runner_sl:
+                    runner_r = max(0.0, (runner_sl - fill) / eff_risk)
+                    gross_r = round((0.5 * tp1_r + 0.5 * runner_r) * w, 2)
+                    sig["lifecycle"] = "TP1_BE_WIN"
+                    sig["realized_r"] = gross_r
+                    sig["realized_r_net"] = round(gross_r - fee_r, 2)
+                    sig["fee_r"] = fee_r
+                    sig["resolved_ms"] = now_ms
+                elif hi_px >= tp3 and runner_on:
                     gross_r = round((0.50 * tp1_r + 0.25 * tp2_r + 0.25 * tp3_r) * w, 2)
                     sig["lifecycle"] = "TP2_WON"
                     sig["runner_hit_tp3"] = True
@@ -3141,21 +3160,22 @@ class MarketSignalPredictor:
                         sig["realized_r_net"] = round(gross_r - fee_r, 2)
                         sig["fee_r"] = fee_r
                         sig["resolved_ms"] = now_ms
-                else:
-                    if max(cur_r_unit, mfe_now) >= 2.05 and float(sig.get("active_stop_loss") or fill) < tp1:
-                        sig["active_stop_loss"] = tp1
-                        sig["ratchet_stage"] = "LOCKED_TP1"
-                    runner_sl = float(sig.get("active_stop_loss") or fill)
-                    if sl_lo_chk <= runner_sl:
-                        runner_r = max(0.0, (runner_sl - fill) / eff_risk)
-                        gross_r = round((0.5 * tp1_r + 0.5 * runner_r) * w, 2)
-                        sig["lifecycle"] = "TP1_BE_WIN"
-                        sig["realized_r"] = gross_r
-                        sig["realized_r_net"] = round(gross_r - fee_r, 2)
-                        sig["fee_r"] = fee_r
-                        sig["resolved_ms"] = now_ms
+                elif max(cur_r_unit, mfe_now) >= 2.05 and runner_sl < tp1:
+                    sig["active_stop_loss"] = tp1
+                    sig["ratchet_stage"] = "LOCKED_TP1"
             elif lc == "TP2_RUNNER":
-                if hi_px >= tp3:
+                # Test EXISTING runner_sl first (zero same-envelope self-stop lookahead!)
+                prior_runner_sl = float(sig.get("active_stop_loss") or tp1)
+                if sl_lo_chk <= prior_runner_sl:
+                    trail_r = max(tp1_r, (prior_runner_sl - fill) / eff_risk)
+                    gross_r = round((0.50 * tp1_r + 0.25 * tp2_r + 0.25 * trail_r) * w, 2)
+                    sig["lifecycle"] = "TP2_WON"
+                    sig["runner_trailed"] = True
+                    sig["realized_r"] = gross_r
+                    sig["realized_r_net"] = round(gross_r - fee_r, 2)
+                    sig["fee_r"] = fee_r
+                    sig["resolved_ms"] = now_ms
+                elif hi_px >= tp3:
                     gross_r = round((0.50 * tp1_r + 0.25 * tp2_r + 0.25 * tp3_r) * w, 2)
                     sig["lifecycle"] = "TP2_WON"
                     sig["runner_hit_tp3"] = True
@@ -3165,17 +3185,7 @@ class MarketSignalPredictor:
                     sig["resolved_ms"] = now_ms
                 else:
                     cand_trail = round(fill + 0.70 * max(tp2 - fill, hi_px - fill), prec + 1)
-                    runner_sl = max(float(sig.get("active_stop_loss") or tp1), cand_trail)
-                    sig["active_stop_loss"] = runner_sl
-                    if sl_lo_chk <= runner_sl:
-                        trail_r = max(tp1_r, (runner_sl - fill) / eff_risk)
-                        gross_r = round((0.50 * tp1_r + 0.25 * tp2_r + 0.25 * trail_r) * w, 2)
-                        sig["lifecycle"] = "TP2_WON"
-                        sig["runner_trailed"] = True
-                        sig["realized_r"] = gross_r
-                        sig["realized_r_net"] = round(gross_r - fee_r, 2)
-                        sig["fee_r"] = fee_r
-                        sig["resolved_ms"] = now_ms
+                    sig["active_stop_loss"] = max(prior_runner_sl, cand_trail)
         else:
             cur_r_unit = (fill - live_px) / eff_risk
             mfe_now_s = (fill - lo_px) / eff_risk
@@ -3232,7 +3242,16 @@ class MarketSignalPredictor:
                             sig["half_risk_locked"] = True
                             sig["ratchet_stage"] = "CUSHION_105R"
             elif lc == "TP1_LOCKED":
-                if lo_px <= tp3 and runner_on:
+                runner_sl_s = float(sig.get("active_stop_loss") or fill)
+                if sl_hi_chk >= runner_sl_s:
+                    runner_r_s = max(0.0, (fill - runner_sl_s) / eff_risk)
+                    gross_r = round((0.5 * tp1_r + 0.5 * runner_r_s) * w, 2)
+                    sig["lifecycle"] = "TP1_BE_WIN"
+                    sig["realized_r"] = gross_r
+                    sig["realized_r_net"] = round(gross_r - fee_r, 2)
+                    sig["fee_r"] = fee_r
+                    sig["resolved_ms"] = now_ms
+                elif lo_px <= tp3 and runner_on:
                     gross_r = round((0.50 * tp1_r + 0.25 * tp2_r + 0.25 * tp3_r) * w, 2)
                     sig["lifecycle"] = "TP2_WON"
                     sig["runner_hit_tp3"] = True
@@ -3253,21 +3272,21 @@ class MarketSignalPredictor:
                         sig["realized_r_net"] = round(gross_r - fee_r, 2)
                         sig["fee_r"] = fee_r
                         sig["resolved_ms"] = now_ms
-                else:
-                    if max(cur_r_unit, mfe_now_s) >= 2.05 and float(sig.get("active_stop_loss") or fill) > tp1:
-                        sig["active_stop_loss"] = tp1
-                        sig["ratchet_stage"] = "LOCKED_TP1"
-                    runner_sl_s = float(sig.get("active_stop_loss") or fill)
-                    if sl_hi_chk >= runner_sl_s:
-                        runner_r_s = max(0.0, (fill - runner_sl_s) / eff_risk)
-                        gross_r = round((0.5 * tp1_r + 0.5 * runner_r_s) * w, 2)
-                        sig["lifecycle"] = "TP1_BE_WIN"
-                        sig["realized_r"] = gross_r
-                        sig["realized_r_net"] = round(gross_r - fee_r, 2)
-                        sig["fee_r"] = fee_r
-                        sig["resolved_ms"] = now_ms
+                elif max(cur_r_unit, mfe_now_s) >= 2.05 and runner_sl_s > tp1:
+                    sig["active_stop_loss"] = tp1
+                    sig["ratchet_stage"] = "LOCKED_TP1"
             elif lc == "TP2_RUNNER":
-                if lo_px <= tp3:
+                prior_runner_sl_s = float(sig.get("active_stop_loss") or tp1)
+                if sl_hi_chk >= prior_runner_sl_s:
+                    trail_r_s = max(tp1_r, (fill - prior_runner_sl_s) / eff_risk)
+                    gross_r = round((0.50 * tp1_r + 0.25 * tp2_r + 0.25 * trail_r_s) * w, 2)
+                    sig["lifecycle"] = "TP2_WON"
+                    sig["runner_trailed"] = True
+                    sig["realized_r"] = gross_r
+                    sig["realized_r_net"] = round(gross_r - fee_r, 2)
+                    sig["fee_r"] = fee_r
+                    sig["resolved_ms"] = now_ms
+                elif lo_px <= tp3:
                     gross_r = round((0.50 * tp1_r + 0.25 * tp2_r + 0.25 * tp3_r) * w, 2)
                     sig["lifecycle"] = "TP2_WON"
                     sig["runner_hit_tp3"] = True
@@ -3277,17 +3296,7 @@ class MarketSignalPredictor:
                     sig["resolved_ms"] = now_ms
                 else:
                     cand_trail_s = round(fill - 0.70 * max(fill - tp2, fill - lo_px), prec + 1)
-                    runner_sl_s = min(float(sig.get("active_stop_loss") or tp1), cand_trail_s)
-                    sig["active_stop_loss"] = runner_sl_s
-                    if sl_hi_chk >= runner_sl_s:
-                        trail_r_s = max(tp1_r, (fill - runner_sl_s) / eff_risk)
-                        gross_r = round((0.50 * tp1_r + 0.25 * tp2_r + 0.25 * trail_r_s) * w, 2)
-                        sig["lifecycle"] = "TP2_WON"
-                        sig["runner_trailed"] = True
-                        sig["realized_r"] = gross_r
-                        sig["realized_r_net"] = round(gross_r - fee_r, 2)
-                        sig["fee_r"] = fee_r
-                        sig["resolved_ms"] = now_ms
+                    sig["active_stop_loss"] = min(prior_runner_sl_s, cand_trail_s)
 
         # v5.2 Smart In-Trade Early Abort (-0.22R..-0.85R thesis invalidation scratch before full -1.00R SL)
         if sig["lifecycle"] == "IN_TRADE" and not bool(sig.get("be_locked")):
@@ -3569,7 +3578,11 @@ class MarketSignalPredictor:
             or (
                 str(s.get("engine_version", "")) not in ("2.9", "3.0")
                 and (
-                    str(s.get("engine_version", "")) in ("2.8", "3.1", "3.2", "3.3", "3.4", "3.5", "3.9", "4.0", "4.1", "4.2", "4.3", "4.4", "4.5", "4.6", "4.7", "4.8", "4.9", "5.0")
+                    str(s.get("engine_version", "")) in (
+                        "2.8", "3.1", "3.2", "3.3", "3.4", "3.5", "3.9",
+                        "4.0", "4.1", "4.2", "4.3", "4.4", "4.5", "4.6", "4.7", "4.8", "4.9",
+                        "5.0", "5.1", "5.2", "5.3", "5.4", "5.5", "5.6", "5.7",
+                    )
                     or int(s.get("created_ms") or 0) >= v28_epoch_ms
                 )
             )

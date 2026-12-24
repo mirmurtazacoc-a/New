@@ -24,7 +24,13 @@ import aiohttp
 import numpy as np
 
 from backend import config
-from backend.analyzer import analyze_silent_macro, compute_adx_and_chop, compute_atr, compute_rsi
+from backend.analyzer import (
+    analyze_silent_macro,
+    compute_adx_and_chop,
+    compute_atr,
+    compute_rsi,
+    equiv_8h_funding,
+)
 from backend.binance_client import (
     BinanceFuturesClient,
     connect_binance_stream,
@@ -581,7 +587,10 @@ def evaluate_directional_mover(
     ring_15m = float(st.get("change_15m_pct", 0.0) or 0.0)
     chg24h = float(st.get("change_24h_pct", 0.0) or 0.0)
     vol_pace = float(st.get("vol_pace_5m_mult", 1.0) or 1.0)
-    fund = float(st.get("funding_rate_pct", 0.0) or 0.0)
+    fund = equiv_8h_funding(
+        float(st.get("funding_rate_pct", 0.0) or 0.0),
+        st.get("funding_interval_hours", 8),
+    )
     oi_d5m = float(st.get("oi_delta_5m_pct", 0.0) or 0.0)
     oi_d15m = float(st.get("oi_delta_15m_pct", 0.0) or 0.0)
     oi_d1h = float(st.get("oi_delta_1h_pct", 0.0) or 0.0)
@@ -1296,7 +1305,7 @@ def evaluate_directional_mover(
             {
                 "direction": "SHORT",
                 "stage": "GETTING_READY",
-                "setup_type": "PRE_BREAKDOWN_COIL_SHORT",
+                "setup_type": "BEAR_FLAG_COIL_SHORT" if is_bear_flag else "PRE_BREAKDOWN_COIL_SHORT",
                 "badge": "⚠️ BEAR-FLAG → NEXT SHORT" if is_bear_flag else "⚠️ WEAK COIL → NEXT SHORT",
                 "score": min(94, sc),
                 "readiness_pct": min(94, sc),
@@ -1412,7 +1421,10 @@ def evaluate_liquid_major_mover(
     ring_15m = float(st.get("change_15m_pct", 0.0) or 0.0)
     chg24h = float(st.get("change_24h_pct", 0.0) or 0.0)
     vol_pace = float(st.get("vol_pace_5m_mult", 1.0) or 1.0)
-    fund = float(st.get("funding_rate_pct", 0.0) or 0.0)
+    fund = equiv_8h_funding(
+        float(st.get("funding_rate_pct", 0.0) or 0.0),
+        st.get("funding_interval_hours", 8),
+    )
     oi_d5m = float(st.get("oi_delta_5m_pct", 0.0) or 0.0)
     oi_d15m = float(st.get("oi_delta_15m_pct", 0.0) or 0.0)
     oi_d1h = float(st.get("oi_delta_1h_pct", 0.0) or 0.0)
@@ -2418,12 +2430,34 @@ class MarketDirectionalMoverEngine:
             "hi_6": hi_6,
             "lo_6": lo_6,
         }
-        # v5.4 Zero-Cost Synthetic 15m ADX/CHOP/EMA20 & 4-Hour Box Structure Verification (when >=48x5m = 4h+ loaded!)
+        # v5.7 Wall-Clock Aligned Closed 15m Resampling (ts_sec // 900 full 3-bar 5m buckets) & 4-Hour Box Verification
         if len(closes) >= 48:
-            m3 = (len(closes) // 3) * 3
-            h15 = np.max(highs[-m3:].reshape(-1, 3), axis=1)
-            l15 = np.min(lows[-m3:].reshape(-1, 3), axis=1)
-            c15 = closes[-m3:].reshape(-1, 3)[:, -1]
+            closed_kl = [c for c in klines if c.get("is_closed", True)]
+            if len(closed_kl) < 45:
+                closed_kl = list(klines)
+
+            def _bar_sec_5m(b_item: Dict[str, Any], idx_b: int) -> int:
+                t_raw = int(b_item.get("time") or 0)
+                if t_raw <= 0:
+                    ms_raw = int(b_item.get("open_ms") or b_item.get("open_time") or 0)
+                    t_raw = (ms_raw // 1000) if ms_raw > 0 else (idx_b * 300)
+                elif t_raw > 10_000_000_000:
+                    t_raw = t_raw // 1000
+                return t_raw
+
+            buckets_15m: Dict[int, List[Dict[str, Any]]] = {}
+            for idx_b, b_item in enumerate(closed_kl):
+                buckets_15m.setdefault(_bar_sec_5m(b_item, idx_b) // 900, []).append(b_item)
+            full_15m = [grp for _, grp in sorted(buckets_15m.items()) if len(grp) == 3]
+            if len(full_15m) >= 14:
+                h15 = np.array([max(float(x["high"]) for x in grp) for grp in full_15m], dtype=float)
+                l15 = np.array([min(float(x["low"]) for x in grp) for grp in full_15m], dtype=float)
+                c15 = np.array([float(grp[-1]["close"]) for grp in full_15m], dtype=float)
+            else:
+                m3 = (len(closes) // 3) * 3
+                h15 = np.max(highs[-m3:].reshape(-1, 3), axis=1)
+                l15 = np.min(lows[-m3:].reshape(-1, 3), axis=1)
+                c15 = closes[-m3:].reshape(-1, 3)[:, -1]
             reg15 = compute_adx_and_chop(h15, l15, c15, 14)
             e20_15 = compute_ema(c15, min(20, len(c15)))
             diffs_48 = np.abs(np.diff(closes[-48:]))
@@ -2499,7 +2533,7 @@ class MarketDirectionalMoverEngine:
                     sym_r = str(rec.get("symbol", ""))
                     # Retire stale pre-v5.5 unfilled ARMED or non-ASCII novelty meme trackers on load
                     if rec.get("status") == "ARMED" and (
-                        str(rec.get("engine_version", "")) != "5.5" or not sym_r.isascii()
+                        str(rec.get("engine_version", "")) not in ("5.5", "5.7") or not sym_r.isascii()
                     ):
                         rec["status"] = "EXPIRED"
                         rec["resolved_ms"] = now_ms
@@ -2615,11 +2649,10 @@ class MarketDirectionalMoverEngine:
             ord_kind = str(rec.get("order_kind", "LIMIT"))
             if status == "ARMED":
                 if ord_kind == "STOP_TRIGGER":
-                    # v5.5 Breakout Stop-Trigger: ONLY fills when price breaks through `entry` in trade direction;
-                    # wrong-way breakdowns expire UNFILLED (0.00R instead of -1.05R pre-coil bleed!)
+                    # v5.5/v5.7 Breakout Stop-Trigger: unconditionally invalidate if SL breached first or dual-breach whipsaw!
                     if (
-                        (is_l and lo_env <= sl and hi_env < entry)
-                        or ((not is_l) and hi_env >= sl and lo_env > entry)
+                        (is_l and lo_env <= sl)
+                        or ((not is_l) and hi_env >= sl)
                         or (ts_ms - int(rec["created_ms"])) > 25 * 60 * 1000
                     ):
                         rec["status"] = "EXPIRED"
@@ -2738,7 +2771,7 @@ class MarketDirectionalMoverEngine:
             oid = f"MOV_{row['symbol']}_{row['direction']}_{ts_ms // 1000}"
             self.tracked_outcomes[oid] = {
                 "id": oid,
-                "engine_version": "5.5",
+                "engine_version": "5.7",
                 "order_kind": str(row.get("order_kind", "LIMIT")),
                 "symbol": row["symbol"],
                 "direction": row["direction"],
@@ -2769,7 +2802,7 @@ class MarketDirectionalMoverEngine:
             r for r in self.tracked_outcomes.values()
             if r.get("status") in ("TP2_WON", "TP1_BE_WIN", "STOPPED")
         ]
-        v55_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) == "5.5"]
+        v55_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) in ("5.5", "5.7")]
         v54_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) == "5.4"]
         resolved = v55_resolved if v55_resolved else (v54_resolved if v54_resolved else all_resolved)
         active = [
@@ -2876,12 +2909,18 @@ class MarketDirectionalMoverEngine:
 
         snap["recent_ignitions"] = list(self.recent_ignitions)[:20]
 
-    def get_session_snapshot(self, min_vol_usdt: float = 0.0, pure_only: bool = False) -> Dict[str, Any]:
+    def get_session_snapshot(
+        self,
+        min_vol_usdt: float = 0.0,
+        pure_only: bool = False,
+        read_only: bool = False,
+    ) -> Dict[str, Any]:
         """
         Build Next-Long, Next-Short & Pre-Pump Accumulation payload across active USDT Perps.
-        When `pure_only=True` (v5.4 Live Futures Sniper Default), strictly emits ONLY verified, liquid,
+        When `pure_only=True` (v5.4+ Live Futures Sniper Default), strictly emits ONLY verified, liquid,
         multi-timeframe-aligned, high-expectancy setups — zero fake unseeded tickers, zero illiquid/low-tick
         scam-wick contracts, zero passive beta clones, and zero board padding!
+        When `read_only=True`, computes the snapshot without mutating `_signal_persistence` or `tracked_outcomes`.
         """
         now_s = time.time()
         eff_min_vol = max(2_000_000.0 if pure_only else 0.0, float(min_vol_usdt))
@@ -2900,24 +2939,57 @@ class MarketDirectionalMoverEngine:
         btc_mc = (self.micro_cache.get("BTCUSDT") or (0.0, {}))[1]
         btc_5m_ref = float(btc_mc.get("k_chg_5m_cur", btc_st.get("change_5m_pct", 0.0)) or 0.0)
         btc_15m_ref = float(btc_mc.get("k_chg_15m", btc_st.get("change_15m_pct", 0.0)) or 0.0)
+        btc_1h_ref = float(btc_mc.get("k_chg_1h", 0.0) or 0.0)
+        btc_24h_ref = float(btc_st.get("change_24h_pct", 0.0) or 0.0)
         macro_shock = detect_macro_whipsaw_shock(btc_st, btc_mc, now_s=now_s)
         alt_rotation = compute_alt_rotation_regime(self.radar.market_state, self.micro_cache)
+
+        # v5.7 Broad Market-Breadth & Steady-BTC Trend Counter-Trend Shield (stops weak counter-trend SHORTs on green bull days)
+        liquid_breadth_rows = [
+            s_v for sym_k, s_v in self.radar.market_state.items()
+            if sym_k != "BTCDOMUSDT" and float(s_v.get("quote_volume_24h", 0.0) or 0.0) >= 5_000_000.0
+        ]
+        breadth_green_ratio = (
+            sum(1 for s_v in liquid_breadth_rows if float(s_v.get("change_24h_pct", 0.0) or 0.0) > 0.5)
+            / float(len(liquid_breadth_rows))
+        ) if len(liquid_breadth_rows) >= 12 else 0.50
+        breadth_red_ratio = (
+            sum(1 for s_v in liquid_breadth_rows if float(s_v.get("change_24h_pct", 0.0) or 0.0) < -0.5)
+            / float(len(liquid_breadth_rows))
+        ) if len(liquid_breadth_rows) >= 12 else 0.50
+        broad_bull_tape = bool(
+            (len(liquid_breadth_rows) >= 12 and breadth_green_ratio >= 0.65 and btc_15m_ref >= -0.15 and btc_24h_ref >= 1.0)
+            or (btc_1h_ref >= 0.85 and btc_15m_ref >= 0.25 and btc_24h_ref >= 1.8)
+        )
+        broad_bear_tape = bool(
+            (len(liquid_breadth_rows) >= 12 and breadth_red_ratio >= 0.65 and btc_15m_ref <= 0.15 and btc_24h_ref <= -1.0)
+            or (btc_1h_ref <= -0.85 and btc_15m_ref <= -0.25 and btc_24h_ref <= -1.8)
+        )
+
         if btc_15m_ref <= -1.15 or btc_5m_ref <= -0.75:
             btc_reg_state = "BTC_FLUSH_CASCADE"
             btc_reg_banner = f"⚠️ BTC FLUSH CASCADE ({btc_15m_ref:+.2f}% 15m) — Weak Beta Longs Suppressed; Showing Decoupled RS Alpha & Shorts"
         elif btc_15m_ref >= 1.15 or btc_5m_ref >= 0.75:
             btc_reg_state = "BTC_SQUEEZE_RIP"
             btc_reg_banner = f"🚀 BTC SQUEEZE RIP ({btc_15m_ref:+.2f}% 15m) — Counter-Trend Shorts Suppressed; Showing Leaders & Squeezes"
+        elif broad_bull_tape and not macro_shock["active"]:
+            btc_reg_state = "BROAD_BULL_TAPE"
+            btc_reg_banner = f"🟢 BROAD BULL TAPE ({breadth_green_ratio * 100.0:.0f}% Green Breadth • BTC {btc_24h_ref:+.1f}%) — Weak Shorts Blocked; Decoupled Breakdowns Only"
+        elif broad_bear_tape and not macro_shock["active"]:
+            btc_reg_state = "BROAD_BEAR_TAPE"
+            btc_reg_banner = f"🔴 BROAD BEAR TAPE ({breadth_red_ratio * 100.0:.0f}% Red Breadth • BTC {btc_24h_ref:+.1f}%) — Weak Longs Blocked; Decoupled RS Leaders Only"
         else:
             btc_reg_state = "NORMAL"
             btc_reg_banner = macro_shock["badge"] if macro_shock["active"] else alt_rotation["badge"]
         setup_shifts = self._get_setup_calibration_shifts()
         live_5m_mesh_ready = len(self.kline_5m_buffers) >= 20
         is_live_universe = len(self.radar.market_state) >= 50
-        # Prune stale persistence locks unseen for > 12 minutes
-        for p_sym, p_rec in list(self._signal_persistence.items()):
-            if (now_ms - int(p_rec.get("last_seen_ms", 0))) > 12 * 60 * 1000:
-                self._signal_persistence.pop(p_sym, None)
+        mutate_state = (not read_only) and (pure_only or not is_live_universe)
+        if mutate_state:
+            # Prune stale persistence locks unseen for > 12 minutes
+            for p_sym, p_rec in list(self._signal_persistence.items()):
+                if (now_ms - int(p_rec.get("last_seen_ms", 0))) > 12 * 60 * 1000:
+                    self._signal_persistence.pop(p_sym, None)
 
         for sym, st in list(self.radar.market_state.items()):
             if sym == "BTCDOMUSDT":
@@ -2991,26 +3063,28 @@ class MarketDirectionalMoverEngine:
                 if anchor_px > 0 and px_cur > 0:
                     raw_mv_sp = ((px_cur - anchor_px) / anchor_px) * 100.0
                     move_since_spotted = round(raw_mv_sp if v_dir == "LONG" else -raw_mv_sp, 2)
-                self._signal_persistence[sym] = {
-                    "direction": v_dir,
-                    "first_seen_ms": first_ms,
-                    "last_seen_ms": now_ms,
-                    "anchor_price": anchor_px,
-                    "smoothed_score": smoothed_f,
-                    "scans_held": scans_held,
-                }
+                if mutate_state:
+                    self._signal_persistence[sym] = {
+                        "direction": v_dir,
+                        "first_seen_ms": first_ms,
+                        "last_seen_ms": now_ms,
+                        "anchor_price": anchor_px,
+                        "smoothed_score": smoothed_f,
+                        "scans_held": scans_held,
+                    }
                 verdict = {**verdict, "score": max(0, min(99, eff_sc))}
             else:
                 if raw_sc < 74:
                     continue
-                self._signal_persistence[sym] = {
-                    "direction": v_dir,
-                    "first_seen_ms": now_ms,
-                    "last_seen_ms": now_ms,
-                    "anchor_price": px_cur,
-                    "smoothed_score": float(raw_sc),
-                    "scans_held": 1,
-                }
+                if mutate_state:
+                    self._signal_persistence[sym] = {
+                        "direction": v_dir,
+                        "first_seen_ms": now_ms,
+                        "last_seen_ms": now_ms,
+                        "anchor_price": px_cur,
+                        "smoothed_score": float(raw_sc),
+                        "scans_held": 1,
+                    }
 
             meta = self.client.symbols_meta.get(sym, {})
             prec = int(meta.get("pricePrecision", 4))
@@ -3119,6 +3193,7 @@ class MarketDirectionalMoverEngine:
             qvol_row = round(float(st.get("quote_volume_24h", 0.0) or 0.0), 0)
             vol_surge_row = round(max(float(st.get("vol_pace_5m_mult", 1.0) or 1.0), float(mc.get("rvol_5m", 1.0))), 2)
             fund_row = round(float(st.get("funding_rate_pct", 0.0) or 0.0), 4)
+            fund_8h_row = equiv_8h_funding(fund_row, st.get("funding_interval_hours", 8))
             oi15_row = round(float(eval_st.get("oi_delta_15m_pct", 0.0) or 0.0), 2)
             oi1h_row = round(float(eval_st.get("oi_delta_1h_pct", 0.0) or 0.0), 2)
             rs15_row = float(eval_st["rs_15m_vs_btc"])
@@ -3139,8 +3214,8 @@ class MarketDirectionalMoverEngine:
             trap_oi_p = str(eval_st.get("trapped_oi_regime", "NONE"))
             whale_deriv_ok_p = (
                 (oi15_row >= 0.60 or oi1h_row >= 1.15)
-                or (is_long and (fund_row <= -0.014 or trap_oi_p == "TRAPPED_SHORTS_UNDERWATER" or sp_reg_p in ("SPOT_ACCUMULATION_BULL", "SPOT_LED_BREAKOUT") or cross_reg_p in ("HL_WHALES_LONG_VS_BINANCE_SHORTS", "BYBIT_LEADING_LONG", "GLOBAL_4EX_OI_SURGE_BULL")))
-                or ((not is_long) and (fund_row >= 0.015 or trap_oi_p == "TRAPPED_LONGS_UNDERWATER" or sp_reg_p in ("PERP_FOMO_BULL_TRAP", "SPOT_LED_DUMP") or cross_reg_p in ("HL_WHALES_SHORT_VS_BINANCE_LONGS", "BYBIT_LEADING_SHORT", "GLOBAL_4EX_OI_SURGE_BEAR")))
+                or (is_long and (fund_8h_row <= -0.014 or trap_oi_p == "TRAPPED_SHORTS_UNDERWATER" or sp_reg_p in ("SPOT_ACCUMULATION_BULL", "SPOT_LED_BREAKOUT") or cross_reg_p in ("HL_WHALES_LONG_VS_BINANCE_SHORTS", "BYBIT_LEADING_LONG", "GLOBAL_4EX_OI_SURGE_BULL")))
+                or ((not is_long) and (fund_8h_row >= 0.015 or trap_oi_p == "TRAPPED_LONGS_UNDERWATER" or sp_reg_p in ("PERP_FOMO_BULL_TRAP", "SPOT_LED_DUMP") or cross_reg_p in ("HL_WHALES_SHORT_VS_BINANCE_LONGS", "BYBIT_LEADING_SHORT", "GLOBAL_4EX_OI_SURGE_BEAR")))
                 or float(verdict.get("whale_ticket_mult", 1.0) or 1.0) >= 1.9
             )
             rs_or_leader_ok_p = (
@@ -3223,6 +3298,29 @@ class MarketDirectionalMoverEngine:
             else:
                 min_pure_score = 76 if (scans_held >= 2 and move_since_spotted >= -0.05) else 78
                 req_inst_conf = 2
+            counter_tape_ok_p = True
+            if (not is_long) and broad_bull_tape:
+                counter_tape_ok_p = bool(
+                    rs15_row <= -0.75
+                    and disp_tb <= 45.0
+                    and int(verdict["score"]) >= 84
+                    and (
+                        bool(mc.get("htf_15m_bear"))
+                        or bool(mc.get("upthrust_trap_short"))
+                        or (not has_15m_p and bool(mc.get("breakout_down_12")))
+                    )
+                )
+            elif is_long and broad_bear_tape:
+                counter_tape_ok_p = bool(
+                    rs15_row >= 0.75
+                    and disp_tb >= 55.0
+                    and int(verdict["score"]) >= 84
+                    and (
+                        bool(mc.get("htf_15m_bull"))
+                        or bool(mc.get("spring_reclaim_long"))
+                        or (not has_15m_p and bool(mc.get("breakout_up_12")))
+                    )
+                )
             is_pure_tradeable = bool(
                 micro is not None
                 and sym.isascii()
@@ -3235,6 +3333,7 @@ class MarketDirectionalMoverEngine:
                 and not on_loss_cd
                 and not_late_climax_p
                 and coil_break_trigger_ok
+                and counter_tape_ok_p
                 and int(verdict["score"]) >= min_pure_score
                 and float(ml_eval["calibrated_win_prob_pct"]) >= 57.5
                 and float(ml_eval["calibrated_expected_r"]) >= 0.34
@@ -3396,7 +3495,11 @@ class MarketDirectionalMoverEngine:
             top_shorts = short_rows[:120]
 
         all_combined = sorted(top_longs + top_shorts, key=_early_priority, reverse=True)
-        perf_summary = self.step_and_register_mover_outcomes(all_combined, now_ms=now_ms)
+        perf_summary = (
+            self.step_and_register_mover_outcomes(all_combined, now_ms=now_ms)
+            if mutate_state
+            else self.get_mover_performance_summary()
+        )
         res = {
             "timestamp_ms": now_ms,
             "last_deep_scan_ms": self.last_deep_scan_ms,
@@ -3406,6 +3509,9 @@ class MarketDirectionalMoverEngine:
                 "btc_regime_state": btc_reg_state,
                 "btc_change_5m_pct": round(btc_5m_ref, 2),
                 "btc_change_15m_pct": round(btc_15m_ref, 2),
+                "broad_bull_tape": broad_bull_tape,
+                "broad_bear_tape": broad_bear_tape,
+                "breadth_green_pct": round(breadth_green_ratio * 100.0, 1),
                 "macro_shock": macro_shock,
                 "alt_rotation": alt_rotation,
                 "banner": btc_reg_banner,
@@ -3430,7 +3536,8 @@ class MarketDirectionalMoverEngine:
             "going_short": top_shorts,
             "rows": all_combined,
         }
-        self._snap_cache[cache_key] = (now_s, res)
+        if not read_only:
+            self._snap_cache[cache_key] = (now_s, res)
         return res
 
     def get_majors_session_snapshot(self, min_vol_usdt: float = 30_000_000.0) -> Dict[str, Any]:

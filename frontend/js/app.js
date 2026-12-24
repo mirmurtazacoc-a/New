@@ -255,7 +255,8 @@
         const val = copyBtn.dataset.copyVal;
         const lbl = copyBtn.dataset.copyLabel || 'Value';
         if (!val) return;
-        navigator.clipboard?.writeText(val).then(() => {
+        this._copyTextSafe(val).then((ok) => {
+          if (!ok) return;
           const orig = copyBtn.textContent;
           copyBtn.textContent = '✓';
           setTimeout(() => {
@@ -385,6 +386,32 @@
       } catch (_) {}
     }
 
+    _copyTextSafe(val) {
+      if (navigator.clipboard && window.isSecureContext) {
+        return navigator.clipboard
+          .writeText(val)
+          .then(() => true)
+          .catch(() => this._fallbackExecCopy(val));
+      }
+      return Promise.resolve(this._fallbackExecCopy(val));
+    }
+
+    _fallbackExecCopy(val) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = val;
+        ta.setAttribute('readonly', '');
+        ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        return Boolean(ok);
+      } catch (_err) {
+        return false;
+      }
+    }
+
     async openPredictedSetup(sig) {
       const tfRaw = String(sig.timeframe || '').toLowerCase();
       let targetTab = 'tf15m';
@@ -393,18 +420,27 @@
       else if (tfRaw === '1h') targetTab = 'tf1h';
 
       const playKey = sig.side === 'SHORT' ? 'B' : 'A';
+      const isStopTrig = sig.order_kind === 'STOP_TRIGGER';
       this.activeSymbol = sig.symbol.toUpperCase();
-      await this.switchWorkspaceTab(targetTab);
+      await this.switchWorkspaceTab(targetTab, { skipInitialScalpFetch: true });
       await this.switchSymbol(sig.symbol);
       const prec = this.snapshot?.meta?.pricePrecision ?? sig.price_precision ?? 4;
       const fmtS = (v) => (Number.isFinite(Number(v)) ? Number(v).toFixed(prec) : '');
       if (this._isScalpActive()) {
         window.PerpPulseScalpTab.selectPlay(playKey, false);
         window.PerpPulseScalpTab.setPinnedSignal(sig);
-        document.getElementById('sc-entry').value = fmtS(sig.entry_price);
+        const scEntryEl = document.getElementById('sc-entry');
+        if (scEntryEl) {
+          scEntryEl.value = fmtS(sig.entry_price);
+          const lblSpan = scEntryEl.closest('label')?.querySelector('span');
+          if (lblSpan) lblSpan.textContent = isStopTrig ? '⚡ Stop-Trigger Entry' : 'Entry Price';
+        }
         document.getElementById('sc-sl').value = fmtS(sig.active_stop_loss || sig.stop_loss);
         document.getElementById('sc-tp').value = fmtS(sig.tp2);
         window.PerpPulseScalpTab.recalculateSizer();
+        if (isStopTrig) {
+          this._showToast(`⚡ ${sig.symbol}: Use STOP-MARKET Trigger @ ${fmtS(sig.entry_price)} (do NOT place passive limit)`);
+        }
       } else if (sig.fromMover5m) {
         // v5.2: Never inject tight 5m Mover/Major scalp stop into 15m/1H Swing risk/leverage calculator!
         this.selectPlay(playKey, true);
@@ -417,7 +453,7 @@
       }
     }
 
-    async switchWorkspaceTab(tab) {
+    async switchWorkspaceTab(tab, opts = {}) {
       const aliasMap = {
         swing: 'tf15m',
         '15m': 'tf15m',
@@ -460,7 +496,10 @@
         const tf = target === 'tf3m' ? '3m' : '5m';
         window.PerpPulseScalpTab.setTimeframeMode(tf, false);
         window.PerpPulseScalpTab.onTabReveal();
-        if (prevBackendTab !== 'scalp' || !window.PerpPulseScalpTab.snapshot || window.PerpPulseScalpTab.snapshot.symbol !== this.activeSymbol) {
+        if (
+          !opts.skipInitialScalpFetch &&
+          (prevBackendTab !== 'scalp' || !window.PerpPulseScalpTab.snapshot || window.PerpPulseScalpTab.snapshot.symbol !== this.activeSymbol)
+        ) {
           await this._fetchScalpSnapshot(this.activeSymbol, true);
         }
       } else if (target === 'predictions') {
@@ -1396,6 +1435,10 @@
             if (msg.data.movers_count !== undefined) {
               const mEl = document.getElementById('nav-mov-count');
               if (mEl) mEl.textContent = msg.data.movers_count;
+            }
+            if (msg.data.majors_count !== undefined) {
+              const majEl = document.getElementById('nav-maj-count');
+              if (majEl) majEl.textContent = msg.data.majors_count;
             }
             if (msg.data.squeezes_count !== undefined) {
               const sEl = document.getElementById('nav-sqz-count');

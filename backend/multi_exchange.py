@@ -126,12 +126,14 @@ def normalize_hyperliquid_payload(
         fund_1h_dec = float(ctx.get("funding") or 0.0)
         fund_8h_pct = fund_1h_dec * 8.0 * 100.0
         oi_usd = oi_coins * raw_mark
+        mark_scaled = raw_mark * px_mult
         basis_pct = ((raw_mark - raw_oracle) / raw_oracle * 100.0) if raw_oracle > 0 else 0.0
         vol_24h = float(ctx.get("dayNtlVlm") or 0.0)
         out[sym] = {
             "oi_usd": round(oi_usd, 2),
+            "oi_coins": round(oi_usd / mark_scaled, 6) if mark_scaled > 0 else 0.0,
             "funding_8h_pct": round(fund_8h_pct, 4),
-            "mark_price": raw_mark * px_mult,
+            "mark_price": mark_scaled,
             "oracle_price": raw_oracle * px_mult,
             "basis_pct": round(basis_pct, 4),
             "vol_24h_usd": round(vol_24h, 2),
@@ -176,10 +178,12 @@ def normalize_bybit_payload(
         fund_8h_pct = f_dec * 100.0 * (8.0 / iv_hr)
         basis_pct = ((mark_px - idx_px) / idx_px * 100.0) if idx_px > 0 else 0.0
         vol_24h = float(item.get("turnover24h") or 0.0)
+        mark_scaled = mark_px * px_mult
         out[sym] = {
             "oi_usd": round(oi_usd, 2),
+            "oi_coins": round(oi_usd / mark_scaled, 6) if mark_scaled > 0 else 0.0,
             "funding_8h_pct": round(fund_8h_pct, 4),
-            "mark_price": mark_px * px_mult,
+            "mark_price": mark_scaled,
             "index_price": idx_px * px_mult,
             "basis_pct": round(basis_pct, 4),
             "vol_24h_usd": round(vol_24h, 2),
@@ -232,9 +236,11 @@ def normalize_okx_payload(
             oi_usd = oi_ccy * last_px
         if oi_usd <= 0:
             continue
+        mark_scaled = last_px * px_mult if last_px > 0 else 0.0
         out[sym] = {
             "oi_usd": round(oi_usd, 2),
-            "mark_price": last_px * px_mult if last_px > 0 else 0.0,
+            "oi_coins": round(oi_usd / mark_scaled, 6) if mark_scaled > 0 else 0.0,
+            "mark_price": mark_scaled,
             "vol_24h_usd": round(vol_usd, 2),
         }
     return out
@@ -525,13 +531,38 @@ class MultiExchangeAggregator:
         self._record_all_oi_rings(now_s=now_s)
         return self.get_health_summary()
 
+    @staticmethod
+    def _venue_oi_coins(v_dict: Optional[Dict[str, float]], ref_px: float) -> float:
+        """Convert external venue OI to price-invariant base-coin units matching Binance contract scaling."""
+        if not v_dict:
+            return 0.0
+        oi_c = float(v_dict.get("oi_coins", 0.0) or 0.0)
+        if oi_c > 0:
+            return oi_c
+        oi_u = float(v_dict.get("oi_usd", 0.0) or 0.0)
+        if oi_u <= 0:
+            return 0.0
+        v_px = float(v_dict.get("mark_price", 0.0) or 0.0)
+        eff_px = v_px if v_px > 0 else ref_px
+        return (oi_u / eff_px) if eff_px > 0 else oi_u
+
     def _record_all_oi_rings(self, now_s: Optional[float] = None) -> None:
         ts = now_s if now_s is not None else time.time()
         all_syms = set(self.hl_state.keys()) | set(self.bybit_state.keys()) | set(self.okx_state.keys())
+        mkt_state = getattr(self.radar, "market_state", {}) if self.radar is not None else {}
         for sym in all_syms:
-            hl_oi = float((self.hl_state.get(sym) or {}).get("oi_usd", 0.0))
-            byb_oi = float((self.bybit_state.get(sym) or {}).get("oi_usd", 0.0))
-            okx_oi = float((self.okx_state.get(sym) or {}).get("oi_usd", 0.0))
+            hl_d = self.hl_state.get(sym)
+            byb_d = self.bybit_state.get(sym)
+            okx_d = self.okx_state.get(sym)
+            ref_px = (
+                float((hl_d or {}).get("mark_price", 0.0) or 0.0)
+                or float((byb_d or {}).get("mark_price", 0.0) or 0.0)
+                or float((okx_d or {}).get("mark_price", 0.0) or 0.0)
+                or float((mkt_state.get(sym) or {}).get("last_price", 0.0) or 0.0)
+            )
+            hl_oi = self._venue_oi_coins(hl_d, ref_px)
+            byb_oi = self._venue_oi_coins(byb_d, ref_px)
+            okx_oi = self._venue_oi_coins(okx_d, ref_px)
             ext_oi = hl_oi + byb_oi + okx_oi
             if ext_oi <= 0:
                 continue
@@ -623,11 +654,17 @@ class MultiExchangeAggregator:
         hl = self.hl_state.get(sym_u) if self._is_venue_fresh("hyperliquid", ts) else None
         byb = self.bybit_state.get(sym_u) if self._is_venue_fresh("bybit", ts) else None
         okx = self.okx_state.get(sym_u) if self._is_venue_fresh("okx", ts) else None
-        hl_oi = float(hl["oi_usd"]) if hl else 0.0
-        byb_oi = float(byb["oi_usd"]) if byb else 0.0
-        okx_oi = float(okx["oi_usd"]) if okx else 0.0
-        ext_oi = hl_oi + byb_oi + okx_oi
-        ext_d15, ext_d1h, hl_d15 = self._get_ext_oi_deltas(sym_u, ext_oi, hl_oi, byb_oi, okx_oi, now_s=ts)
+        ref_px = (
+            float((hl or {}).get("mark_price", 0.0) or 0.0)
+            or float((byb or {}).get("mark_price", 0.0) or 0.0)
+            or float((okx or {}).get("mark_price", 0.0) or 0.0)
+            or float((b_st or {}).get("mark_price", 0.0) or (b_st or {}).get("last_price", 0.0) or 0.0)
+        )
+        hl_oi_c = self._venue_oi_coins(hl, ref_px)
+        byb_oi_c = self._venue_oi_coins(byb, ref_px)
+        okx_oi_c = self._venue_oi_coins(okx, ref_px)
+        ext_oi_c = hl_oi_c + byb_oi_c + okx_oi_c
+        ext_d15, ext_d1h, hl_d15 = self._get_ext_oi_deltas(sym_u, ext_oi_c, hl_oi_c, byb_oi_c, okx_oi_c, now_s=ts)
         return evaluate_cross_exchange_consensus(
             sym_u,
             b_st,

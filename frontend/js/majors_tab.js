@@ -73,6 +73,15 @@
 
     update(data) {
       if (!data) return;
+      const incomingMinVol = Number(data.min_volume_usdt || 30000000);
+      if (this.minVol > 0 && incomingMinVol > this.minVol) {
+        const now = Date.now();
+        if (!this._lastRefetchMs || (now - this._lastRefetchMs) > 4000) {
+          this._lastRefetchMs = now;
+          this.fetchLatest();
+        }
+        return;
+      }
       this.payload = data;
       const allVolRows = (data.rows || []).filter(
         (r) => !this.minVol || Number(r.quote_volume_24h || 0) >= this.minVol
@@ -123,6 +132,27 @@
       if (longWrap && shortWrap) {
         longWrap.classList.toggle('hidden', this.filter === 'GOING_SHORT');
         shortWrap.classList.toggle('hidden', this.filter === 'GOING_LONG');
+      }
+
+      let jumpBar = document.getElementById('maj-mobile-jump-bar');
+      if (!jumpBar && longWrap?.parentElement) {
+        jumpBar = document.createElement('div');
+        jumpBar.id = 'maj-mobile-jump-bar';
+        jumpBar.className = 'mov-mobile-jump-bar';
+        jumpBar.style.display = 'none';
+        longWrap.parentElement.insertBefore(jumpBar, longWrap);
+      }
+      if (jumpBar) {
+        jumpBar.innerHTML = `
+          <button type="button" class="mov-mobile-jump-btn long mono" id="btn-maj-jump-long">🟢 LONG Majors (${longs.length}) ↓</button>
+          <button type="button" class="mov-mobile-jump-btn short mono" id="btn-maj-jump-short">🔴 SHORT Majors (${shorts.length}) ↓</button>
+        `;
+        document.getElementById('btn-maj-jump-long')?.addEventListener('click', () => {
+          document.getElementById('maj-col-long-wrap')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+        document.getElementById('btn-maj-jump-short')?.addEventListener('click', () => {
+          document.getElementById('maj-col-short-wrap')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
       }
 
       longEl.innerHTML = longs.length

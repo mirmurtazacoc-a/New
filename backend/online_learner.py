@@ -1028,36 +1028,74 @@ class OnlineTradingModelLearner:
                         w_out[FEATURE_NAMES.index(mf)] = 0.0
                 return w_out
 
+            def _refit_logistic_intercept(
+                X_mat: np.ndarray,
+                y_vec: np.ndarray,
+                w_vec: np.ndarray,
+                sw_vec: np.ndarray,
+                b_init: float,
+            ) -> float:
+                """Re-center logistic intercept after post-hoc monotonic weight clamping so mean predicted prob == weighted mean y."""
+                lin = X_mat @ w_vec
+                b_cur = float(b_init)
+                sw_sum = max(float(np.sum(sw_vec)), 1e-9)
+                target_sum = float(np.sum(sw_vec * y_vec))
+                for _ in range(8):
+                    p_cur = _sigmoid(lin + b_cur)
+                    grad = float(np.sum(sw_vec * (p_cur - y_vec)))
+                    hess = max(float(np.sum(sw_vec * p_cur * (1.0 - p_cur))), 1e-6)
+                    step = np.clip(grad / hess, -1.5, 1.5)
+                    b_cur -= float(step)
+                    if abs(grad) / sw_sum < 1e-5:
+                        break
+                return float(np.clip(b_cur, -3.5, 3.5))
+
+            def _refit_ridge_intercept(
+                X_mat: np.ndarray,
+                r_vec: np.ndarray,
+                rw_vec: np.ndarray,
+                sw_vec: np.ndarray,
+            ) -> float:
+                sw_sum = max(float(np.sum(sw_vec)), 1e-9)
+                resid = r_vec - (X_mat @ rw_vec)
+                return float(np.clip(float(np.sum(sw_vec * resid)) / sw_sum, -1.0, 2.0))
+
             best_inner_brier = 999.0
             best_l2 = 2.5
-            for cand_l2 in (0.35, 1.0, 2.5, 6.0, 14.0):
-                w_c, b_c = fit_l2_logistic_irls(X_itr, y_itr, l2_reg=cand_l2, sample_weights=sw_itr)
-                w_c = _apply_sign_guard(w_c)
-                p_iv = _sigmoid(X_iva @ w_c + b_c)
-                b_iv = float(np.mean((p_iv - y_iva) ** 2))
-                if b_iv < best_inner_brier:
-                    best_inner_brier = b_iv
-                    best_l2 = cand_l2
+            if has_inner:
+                for cand_l2 in (0.35, 1.0, 2.5, 6.0, 14.0):
+                    w_c, b_c = fit_l2_logistic_irls(X_itr, y_itr, l2_reg=cand_l2, sample_weights=sw_itr)
+                    w_c = _apply_sign_guard(w_c)
+                    b_c = _refit_logistic_intercept(X_itr, y_itr, w_c, sw_itr, b_c)
+                    p_iv = _sigmoid(X_iva @ w_c + b_c)
+                    b_iv = float(np.mean((p_iv - y_iva) ** 2))
+                    if b_iv < best_inner_brier:
+                        best_inner_brier = b_iv
+                        best_l2 = cand_l2
 
             # Evaluate chosen L2 once on strictly held-out val_rows
             best_w, best_b = fit_l2_logistic_irls(X_train_std, y_train, l2_reg=best_l2, sample_weights=sw_train)
             best_w = _apply_sign_guard(best_w)
+            best_b = _refit_logistic_intercept(X_train_std, y_train, best_w, sw_train, best_b)
             best_val_probs = _sigmoid(X_val_std @ best_w + best_b)
             best_brier = float(np.mean((best_val_probs - y_val) ** 2))
 
             best_inner_mae = 999.0
             best_ridge_l2 = 4.0
-            for cand_rl2 in (1.0, 3.0, 8.0, 18.0):
-                rw_c, rb_c = fit_l2_ridge(X_itr, r_itr, l2_reg=cand_rl2, sample_weights=sw_itr)
-                rw_c = _apply_sign_guard(rw_c)
-                pred_iv = np.clip(X_iva @ rw_c + rb_c, -1.2, 2.8)
-                mae_iv = float(np.mean(np.abs(pred_iv - r_iva)))
-                if mae_iv < best_inner_mae:
-                    best_inner_mae = mae_iv
-                    best_ridge_l2 = cand_rl2
+            if has_inner:
+                for cand_rl2 in (1.0, 3.0, 8.0, 18.0):
+                    rw_c, rb_c = fit_l2_ridge(X_itr, r_itr, l2_reg=cand_rl2, sample_weights=sw_itr)
+                    rw_c = _apply_sign_guard(rw_c)
+                    rb_c = _refit_ridge_intercept(X_itr, r_itr, rw_c, sw_itr)
+                    pred_iv = np.clip(X_iva @ rw_c + rb_c, -1.2, 2.8)
+                    mae_iv = float(np.mean(np.abs(pred_iv - r_iva)))
+                    if mae_iv < best_inner_mae:
+                        best_inner_mae = mae_iv
+                        best_ridge_l2 = cand_rl2
 
             best_rw, best_rb = fit_l2_ridge(X_train_std, r_train, l2_reg=best_ridge_l2, sample_weights=sw_train)
             best_rw = _apply_sign_guard(best_rw)
+            best_rb = _refit_ridge_intercept(X_train_std, r_train, best_rw, sw_train)
             best_val_r = np.clip(X_val_std @ best_rw + best_rb, -1.2, 2.8)
             best_r_mae = float(np.mean(np.abs(best_val_r - r_val)))
 
@@ -1131,7 +1169,9 @@ class OnlineTradingModelLearner:
             final_w, final_b = fit_l2_logistic_irls(X_all_std, y_all, l2_reg=best_l2, sample_weights=sw_all)
             final_rw, final_rb = fit_l2_ridge(X_all_std, r_all, l2_reg=best_ridge_l2, sample_weights=sw_all)
             final_w = _apply_sign_guard(final_w)
+            final_b = _refit_logistic_intercept(X_all_std, y_all, final_w, sw_all, final_b)
             final_rw = _apply_sign_guard(final_rw)
+            final_rb = _refit_ridge_intercept(X_all_std, r_all, final_rw, sw_all)
 
             self.scaler_mean = full_mean
             self.scaler_std = full_std

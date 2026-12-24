@@ -4427,6 +4427,24 @@ def generate_master_verdict(
     a_liq_logit = (0.14 if liq_15m["liquidity_draw"] == "SHORT_LIQ_MAGNET_UP" else (-0.10 if liq_15m["liquidity_draw"] == "LONG_LIQ_MAGNET_DOWN" else 0.0)) + (0.06 if a_sl_protected else 0.0) + sq_a_adj + cyc_a_adj + flow_a_adj
     b_liq_logit = (0.14 if liq_15m["liquidity_draw"] == "LONG_LIQ_MAGNET_DOWN" else (-0.10 if liq_15m["liquidity_draw"] == "SHORT_LIQ_MAGNET_UP" else 0.0)) + (0.06 if b_sl_protected else 0.0) + sq_b_adj + cyc_b_adj + flow_b_adj
 
+    obi_15_v = (
+        float((ob_walls or {}).get("obi", deriv.get("obi", 0.0)) or 0.0)
+        if isinstance(ob_walls, dict) or isinstance(deriv, dict)
+        else 0.0
+    )
+    fund_8h_v = equiv_8h_funding(funding_rate_pct, int(deriv.get("funding_interval_hours", 8) or 8))
+    alpha_ctx_base = {
+        "adx14": s15.get("adx14"),
+        "chop14": s15.get("chop14"),
+        "market_regime": s15.get("market_regime") or s15.get("vol_regime", ""),
+        "rs_regime": rs_reg,
+        "rs_vs_btc_pct": macro.get("rs_vs_btc_pct", 0.0),
+        "rs_zscore": macro.get("rs_zscore", 0.0),
+        "trapped_oi_regime": trapped_oi_reg,
+        "spot_perp_regime": sp_regime,
+        "cross_ex_regime": str(mex_15.get("regime", "NEUTRAL")),
+    }
+
     play_a["prediction"] = calibrate_setup_prediction(
         confluence_score=long_pts,
         counter_score=short_pts,
@@ -4437,14 +4455,16 @@ def generate_master_verdict(
         wf_stats=wf_long,
         trap_codes=trap_codes,
         side="LONG",
-        funding_rate_pct=funding_rate_pct,
+        funding_rate_pct=fund_8h_v,
         liquidity_bonus_logit=a_liq_logit,
         symbol=symbol,
         timeframe="15m",
         archetype=arch_a,
         liquidity_context=play_a["liquidity"],
+        obi=obi_15_v,
         squeeze_intel=sq,
         wf_macro_90d=macro.get("wf_90d_long"),
+        alpha_context={**alpha_ctx_base, "archetype": arch_a},
     )
     play_b["prediction"] = calibrate_setup_prediction(
         confluence_score=short_pts,
@@ -4456,14 +4476,16 @@ def generate_master_verdict(
         wf_stats=wf_short,
         trap_codes=trap_codes,
         side="SHORT",
-        funding_rate_pct=funding_rate_pct,
+        funding_rate_pct=fund_8h_v,
         liquidity_bonus_logit=b_liq_logit,
         symbol=symbol,
         timeframe="15m",
         archetype=arch_b,
         liquidity_context=play_b["liquidity"],
+        obi=obi_15_v,
         squeeze_intel=sq,
         wf_macro_90d=macro.get("wf_90d_short"),
+        alpha_context={**alpha_ctx_base, "archetype": arch_b},
     )
 
     # 6-Point Institutional Pre-Trade Confidence Checklist for Manual Execution
@@ -4502,14 +4524,14 @@ def generate_master_verdict(
         )
         struct_detail = trig_txt[:58] + ("…" if len(trig_txt) > 58 else "")
 
-        # 4) Capital, Funding & Squeeze Safety (Hard Veto on Shorting Negative-Funding Rockets!)
+        # 4) Capital, Funding & Squeeze Safety (8h-normalized so 1h/4h funding rockets are caught!)
         oi_24 = float(deriv.get("oi_delta_24h_pct", 0.0) or 0.0)
         if is_long_p:
-            flow_safe = funding_rate_pct < 0.075 and "FUNDING_WHIPSAW" not in trap_codes and sq_phase not in ("FIRING_LONG_SQUEEZE", "EXHAUSTED_UP_SHORT_NEXT")
+            flow_safe = fund_8h_v < 0.075 and "FUNDING_WHIPSAW" not in trap_codes and sq_phase not in ("FIRING_LONG_SQUEEZE", "EXHAUSTED_UP_SHORT_NEXT")
             flow_detail = f"Fund {funding_rate_pct:+.3f}% • 24h OI {oi_24:+.1f}% • Taker {taker_ratio:.2f}"
         else:
             flow_safe = (
-                funding_rate_pct > -0.055
+                fund_8h_v > -0.055
                 and not (oi_24 >= 80.0 and price >= (vwap15 or price))
                 and "FUNDING_WHIPSAW" not in trap_codes
                 and sq_phase not in ("FIRING_SHORT_SQUEEZE", "EXHAUSTED_DOWN_LONG_NEXT")
@@ -4533,10 +4555,12 @@ def generate_master_verdict(
         wf_n_v = int(wf_st.get("sample_trades", 0) or 0)
         wf90_pf_v = float((wf_90 or {}).get("profit_factor", 1.0) or 1.0)
         win_p = float(pred_p.get("win_prob_pct", 50.0))
-        ml_raw = float((pred_p.get("ml_calibration") or {}).get("ml_raw_prob_pct", win_p))
+        ml_cal_p = pred_p.get("ml_calibration") or {}
+        ml_cent = float(ml_cal_p.get("ml_centered_prob_pct", win_p))
+        ml_edge_b = float(ml_cal_p.get("ml_edge_vs_base_pct", 0.0))
         edge_ok = (
             win_p >= 62.0
-            and (not ml_promoted or ml_raw >= 48.0)
+            and (not ml_promoted or (ml_cent >= 50.0 and ml_edge_b > -11.0))
             and not (wf_n_v >= 6 and wf_pf_v < 1.00)
             and not (wf_n_v >= 3 and wf_pf_v < 0.92)
             and not (wf90_pf_v < 0.88 and wf_pf_v < 1.05)

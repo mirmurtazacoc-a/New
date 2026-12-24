@@ -35,7 +35,6 @@
     const radarBtn = document.getElementById('mbn-radar-btn');
     if (drawer) {
       drawer.classList.remove('mobile-radar-open');
-      drawer.classList.remove('collapsed');
     }
     if (radarBtn) radarBtn.classList.remove('active');
   }
@@ -131,7 +130,8 @@
 
       const tbody = document.getElementById('radar-tbody');
       if (tbody) {
-        tbody.addEventListener('click', () => {
+        tbody.addEventListener('click', (ev) => {
+          if (ev.target && ev.target.closest('.pin-star, [data-pin]')) return;
           if (isMobile() && drawer.classList.contains('mobile-radar-open')) {
             closeMobileRadar();
             syncBottomNavActive();
@@ -173,9 +173,9 @@
       syncBadges();
       syncBottomNavActive();
     });
-    for (const id of ['nav-pred-count', 'nav-mov-count', 'nav-maj-count', 'nav-sqz-count', 'main-nav-tabs']) {
-      const el = document.getElementById(id);
-      if (el) mo.observe(el, { childList: true, subtree: true, attributes: true, characterData: true });
+    const navTabsEl = document.getElementById('main-nav-tabs');
+    if (navTabsEl) {
+      mo.observe(navTabsEl, { childList: true, subtree: true, attributes: true, characterData: true });
     }
 
     syncBadges();

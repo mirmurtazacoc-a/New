@@ -477,6 +477,16 @@
 
       const redraw = () => this._scheduleRedraw(panel);
       chart.timeScale().subscribeVisibleLogicalRangeChange(redraw);
+      stage?.addEventListener('wheel', redraw, { passive: true });
+      stage?.addEventListener('pointerDown', () => { panel._dragging = true; }, { passive: true });
+      stage?.addEventListener('pointerdown', () => { panel._dragging = true; }, { passive: true });
+      stage?.addEventListener('pointermove', () => { if (panel._dragging) redraw(); }, { passive: true });
+      window.addEventListener('pointerup', () => {
+        if (panel._dragging) {
+          panel._dragging = false;
+          redraw();
+        }
+      }, { passive: true });
 
       // v4.0 Dynamic OHLCV Crosshair Legend
       const statsElId = tf === '15m' ? 'hdr-15m-stats' : 'hdr-1h-stats';
@@ -599,6 +609,11 @@
         this.pinnedSignal = null;
       }
       this.snapshot = snap;
+      for (const [tfKey, pObj] of Object.entries(this.panels)) {
+        if (!pObj) continue;
+        const stEl = document.getElementById(tfKey === '15m' ? 'hdr-15m-stats' : 'hdr-1h-stats');
+        pObj._defaultStatsHtml = stEl ? stEl.innerHTML : null;
+      }
       const prec = snap.meta?.pricePrecision ?? 4;
       const minMove = snap.meta?.tickSize ?? 0.0001;
 
@@ -724,10 +739,10 @@
         if (!panel.tfData) continue;
         // Liquidity Sweep + Whale Reversal (UTAD / Spring / Blow-Off / Capitulation) markers
         if (this.toggles.smc) {
-          const byTime = new Map();
+          const byKey = new Map();
           const sweeps = (panel.tfData.structure?.sweeps || []).slice(-5);
           for (const s of sweeps) {
-            byTime.set(s.time, {
+            byKey.set(`${s.time}_SWP_${s.direction}`, {
               time: s.time,
               position: s.direction === 'LONG' ? 'belowBar' : 'aboveBar',
               color: s.direction === 'LONG' ? '#0ecb81' : '#f6465d',
@@ -738,7 +753,7 @@
           const whEvents = (panel.tfData.structure?.whale_reversals?.events || []).slice(-5);
           for (const ev of whEvents) {
             const isBot = ev.signal === 'BOTTOM_REVERSAL';
-            byTime.set(ev.time, {
+            byKey.set(`${ev.time}_WH_${ev.signal}`, {
               time: ev.time,
               position: isBot ? 'belowBar' : 'aboveBar',
               color: isBot ? '#00f5d4' : '#ff4081',
@@ -746,7 +761,7 @@
               text: ev.marker_text || (isBot ? 'SPRING' : 'UTAD'),
             });
           }
-          const markers = Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+          const markers = Array.from(byKey.values()).sort((a, b) => a.time - b.time);
           panel.candleSeries.setMarkers(markers);
         } else {
           panel.candleSeries.setMarkers([]);

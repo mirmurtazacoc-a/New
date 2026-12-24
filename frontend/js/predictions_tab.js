@@ -534,8 +534,14 @@
       const tpTicketPart = hasRunner
         ? `TP1 (50%): ${tp1Str} | TP2 (25%): ${tp2Str} | TP3 Runner (25%): ${tp3Str}`
         : `TP1 (50%): ${tp1Str} | TP2: ${tp2Str}`;
+      const singleOrderLabel =
+        s.order_kind === 'STOP_TRIGGER'
+          ? '100% Stop-Market Trigger'
+          : s.lifecycle === 'ENTER_NOW' || s.lifecycle === 'IN_TRADE'
+            ? '100% Immediate Limit/Market'
+            : '100% Core Limit';
       const ladderTicketPart = isSingleCore
-        ? `100% Core Limit @ ${eStr}`
+        ? `${singleOrderLabel} @ ${eStr}`
         : hasDeepE2
           ? `60% E1: ${sz.e1_qty || 0} @ ${eStr}, 40% E2 Deep: ${sz.e2_qty || 0} @ ${e2DeepStr}`
           : `40% E1: ${sz.e1_qty || 0} @ ${e1Str || eStr}, 60% E2: ${sz.e2_qty || 0} @ ${eStr}`;

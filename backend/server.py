@@ -6,7 +6,7 @@ import json
 import logging
 import sys
 import time
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from aiohttp import WSMsgType, web
 
@@ -600,8 +600,14 @@ class PerpPulseHub:
             if self.ws_clients:
                 active_tabs = set(self.ws_client_tabs.values())
                 await self._broadcast({"type": "radar_update", "data": self.radar.get_drawer_snapshot()})
+                pure_mov_snap = self.movers.get_session_snapshot(min_vol_usdt=2_000_000.0, pure_only=True)
+                maj_snap = self.movers.get_majors_session_snapshot()
+                mv_cnt = pure_mov_snap.get("summary", {}).get("total_movers", 0)
+                maj_cnt = maj_snap.get("summary", {}).get("total_movers", 0)
                 if "squeezes" in active_tabs:
-                    await self._broadcast_to_tab("squeezes", {"type": "squeezes_update", "data": self.radar.get_squeeze_page_snapshot()})
+                    sq_snap = self.radar.get_squeeze_page_snapshot()
+                    sq_cnt = sq_snap.get("summary", {}).get("total_squeezes", 0)
+                    await self._broadcast_to_tab("squeezes", {"type": "squeezes_update", "data": sq_snap})
                 else:
                     sq_cnt = sum(
                         1
@@ -609,43 +615,41 @@ class PerpPulseHub:
                         if st.get("squeeze_intel", {}).get("phase", "NEUTRAL") != "NEUTRAL"
                         and float(st.get("quote_volume_24h", 0.0) or 0.0) >= max(5_000_000.0, self.radar.min_volume_usdt * 0.25)
                     )
-                    mv_cnt = self.movers.get_session_snapshot().get("summary", {}).get("total_movers", 0)
-                    await self._broadcast({"type": "nav_counts", "data": {"squeezes_count": sq_cnt, "movers_count": mv_cnt}})
+                await self._broadcast(
+                    {
+                        "type": "nav_counts",
+                        "data": {"squeezes_count": sq_cnt, "movers_count": mv_cnt, "majors_count": maj_cnt},
+                    }
+                )
                 if "movers" in active_tabs:
-                    await self._broadcast_to_tab("movers", {"type": "movers_update", "data": self.movers.get_session_snapshot()})
+                    await self._broadcast_to_tab("movers", {"type": "movers_update", "data": pure_mov_snap})
                 if "majors" in active_tabs:
-                    await self._broadcast_to_tab("majors", {"type": "majors_update", "data": self.movers.get_majors_session_snapshot()})
+                    await self._broadcast_to_tab("majors", {"type": "majors_update", "data": maj_snap})
                 if (self.autobot.is_running or self.autobot.open_trades) and "autobot" in active_tabs:
                     await self._broadcast_to_tab("autobot", {"type": "autobot_update", "data": self.autobot.get_status_payload()})
 
     async def _broadcast_radar_alert(self, alert: Dict[str, Any]) -> None:
         await self._broadcast({"type": "radar_alert", "data": alert})
 
+    async def _send_ws_safe(self, ws: web.WebSocketResponse, raw: str) -> None:
+        try:
+            await asyncio.wait_for(ws.send_str(raw), timeout=2.5)
+        except Exception:
+            self.ws_clients.discard(ws)
+            self.ws_client_tabs.pop(ws, None)
+
     async def _broadcast_to_tab(self, tab_name: str, message: Dict[str, Any]) -> None:
         targets = [ws for ws, t in list(self.ws_client_tabs.items()) if t == tab_name]
         if not targets:
             return
         raw = json.dumps(message)
-        for ws in targets:
-            try:
-                await ws.send_str(raw)
-            except Exception:
-                self.ws_clients.discard(ws)
-                self.ws_client_tabs.pop(ws, None)
+        await asyncio.gather(*(self._send_ws_safe(ws, raw) for ws in targets), return_exceptions=True)
 
     async def _broadcast(self, message: Dict[str, Any]) -> None:
         if not self.ws_clients:
             return
         raw = json.dumps(message)
-        stale: List[web.WebSocketResponse] = []
-        for ws in list(self.ws_clients):
-            try:
-                await ws.send_str(raw)
-            except Exception:
-                stale.append(ws)
-        for ws in stale:
-            self.ws_clients.discard(ws)
-            self.ws_client_tabs.pop(ws, None)
+        await asyncio.gather(*(self._send_ws_safe(ws, raw) for ws in list(self.ws_clients)), return_exceptions=True)
 
 
 def create_app() -> web.Application:
@@ -1045,10 +1049,11 @@ def create_app() -> web.Application:
         hub.ws_clients.add(ws)
         hub.ws_client_tabs[ws] = "swing"
         try:
-            # Push initial radar, squeezes, predictions, autobot, and active symbol snapshot immediately
+            # Push initial radar, squeezes, movers, majors, predictions, autobot, and active symbol snapshot immediately
             await ws.send_json({"type": "radar_update", "data": hub.radar.get_drawer_snapshot()})
             await ws.send_json({"type": "squeezes_update", "data": hub.radar.get_squeeze_page_snapshot()})
             await ws.send_json({"type": "movers_update", "data": hub.movers.get_session_snapshot(min_vol_usdt=2_000_000.0, pure_only=True)})
+            await ws.send_json({"type": "majors_update", "data": hub.movers.get_majors_session_snapshot()})
             await ws.send_json({"type": "predictions_update", "data": hub.predictor.get_dashboard_payload()})
             await ws.send_json({"type": "autobot_update", "data": hub.autobot.get_status_payload()})
             if hub._active_snapshot:
