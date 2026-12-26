@@ -1680,14 +1680,32 @@ class MarketSignalPredictor:
                 return
             if (adx_15_now is not None and adx_15_now < 15.0) or (chop_15_now is not None and chop_15_now > 61.5):
                 return
-        # v5.7: 15m TREND FVG RETEST requires genuine directional trend strength (ADX >= 19) & non-conflicting 4H structure
+        # v5.7/v5.8: 15m TREND FVG RETEST Anti-Falling-Knife & Macro-Cycle Alignment Guard
+        # Live telemetry showed 15m LONG TREND FVG RETEST went 1W-10L (-7.11R) when Grade-A (<70% prob) resting limits
+        # sat inside old FVGs on 90D bottom-quartile downtrends (cyc90 < 26%) or overextended climax tops (ADX > 38).
         if archetype == "TREND FVG RETEST":
-            if adx_15_now is not None and adx_15_now < 19.0:
+            if pred["grade"] != "A+" and float(pred.get("win_prob_pct", 0.0)) < 70.0:
                 return
-            if side == "LONG" and trend_4h_15 == "DOWNTREND":
+            if summary.get("trend") != ("UPTREND" if side == "LONG" else "DOWNTREND"):
                 return
-            if side == "SHORT" and trend_4h_15 == "UPTREND":
+            if adx_15_now is not None and (adx_15_now < 19.0 or adx_15_now > 38.0):
                 return
+            if side == "LONG":
+                if trend_4h_15 == "DOWNTREND" or rsi_15_chk >= 63.0:
+                    return
+                cyc_pos_fvg = cyc_90d.get("cycle_pos_90d_pct")
+                if cyc_pos_fvg is not None and float(cyc_pos_fvg) < 26.0:
+                    oi_1h_fvg = float((deriv or {}).get("oi_delta_1h_pct", 0.0) or 0.0)
+                    if not (has_bull_confirm and oi_1h_fvg >= 0.50 and pred["grade"] == "A+"):
+                        return
+            else:
+                if trend_4h_15 == "UPTREND" or rsi_15_chk <= 37.0:
+                    return
+                cyc_pos_fvg = cyc_90d.get("cycle_pos_90d_pct")
+                if cyc_pos_fvg is not None and float(cyc_pos_fvg) > 74.0:
+                    oi_1h_fvg = float((deriv or {}).get("oi_delta_1h_pct", 0.0) or 0.0)
+                    if not (has_bear_bos_15 and oi_1h_fvg >= 0.50 and pred["grade"] == "A+"):
+                        return
         # v5.2: Never short relative-strength leaders (rs_vs_btc_pct > +0.35%) without >=86 reversal + Bear BOS
         rs_15_pre = float((macro or {}).get("rs_vs_btc_pct", 0.0) or 0.0)
         if side == "SHORT" and rs_15_pre > 0.35 and not (wr_sc_15 >= 86 and has_bear_bos_15):
@@ -1719,6 +1737,15 @@ class MarketSignalPredictor:
             return
         if side == "SHORT" and mc_15_live.get("spring_reclaim_long") and mc_15_live.get("bull_cvd_absorption"):
             return
+        if archetype == "TREND FVG RETEST" and "taker_buy_pct" in mc_15_live:
+            tb5_fvg = float(mc_15_live.get("taker_buy_pct", 50.0) or 50.0)
+            k5_fvg = float(mc_15_live.get("k_chg_5m_cur", 0.0) or 0.0)
+            if side == "LONG" and (tb5_fvg < 51.0 or k5_fvg <= -0.35):
+                if not (mc_15_live.get("spring_reclaim_long") or mc_15_live.get("bull_cvd_absorption")):
+                    return
+            elif side == "SHORT" and (tb5_fvg > 49.0 or k5_fvg >= 0.35):
+                if not (mc_15_live.get("upthrust_trap_short") or mc_15_live.get("bear_cvd_exhaustion")):
+                    return
         # v3.4: Never register a limit signal if live_price has already sliced past entry_price toward stop_loss (falling knife)
         if (side == "LONG" and live_price < entry_px * 0.9975) or (side == "SHORT" and live_price > entry_px * 1.0025):
             return
@@ -2781,25 +2808,35 @@ class MarketSignalPredictor:
         if not mc:
             return False, ""
         side = str(sig.get("side", "LONG")).upper()
+        arch_u = str(sig.get("archetype", "")).upper()
+        is_pullback_limit = ("FVG" in arch_u) or ("PULLBACK" in arch_u)
         k_chg = float(mc.get("k_chg_5m_cur", 0.0) or 0.0)
         clv = float(mc.get("clv_last", 0.5) or 0.5)
         tb_pct = float(mc.get("taker_buy_pct", 50.0) or 50.0)
         if side == "LONG":
+            k_thr = -0.45 if is_pullback_limit else -0.85
+            clv_thr = 0.32 if is_pullback_limit else 0.16
+            tb_thr = 46.5 if is_pullback_limit else 41.0
             if (
-                k_chg <= -0.85
-                and clv <= 0.16
-                and tb_pct <= 41.0
+                k_chg <= k_thr
+                and clv <= clv_thr
+                and tb_pct <= tb_thr
                 and not bool(mc.get("bull_cvd_absorption"))
                 and not bool(mc.get("lower_wick_spring"))
+                and not bool(mc.get("spring_reclaim_long"))
             ):
                 return True, f"🛑 Velocity Brake: 5m waterfall ({k_chg:+.2f}%, {100.0 - tb_pct:.0f}% sellers, CLV {clv:.2f}) — awaiting micro-wick absorption"
         else:
+            k_thr = 0.45 if is_pullback_limit else 0.85
+            clv_thr = 0.68 if is_pullback_limit else 0.84
+            tb_thr = 53.5 if is_pullback_limit else 59.0
             if (
-                k_chg >= 0.85
-                and clv >= 0.84
-                and tb_pct >= 59.0
+                k_chg >= k_thr
+                and clv >= clv_thr
+                and tb_pct >= tb_thr
                 and not bool(mc.get("bear_cvd_exhaustion"))
                 and not bool(mc.get("upper_wick_rejection"))
+                and not bool(mc.get("upthrust_trap_short"))
             ):
                 return True, f"🛑 Velocity Brake: 5m vertical squeeze ({k_chg:+.2f}%, {tb_pct:.0f}% buyers, CLV {clv:.2f}) — awaiting upper-wick rejection"
         return False, ""
@@ -3581,7 +3618,7 @@ class MarketSignalPredictor:
                     str(s.get("engine_version", "")) in (
                         "2.8", "3.1", "3.2", "3.3", "3.4", "3.5", "3.9",
                         "4.0", "4.1", "4.2", "4.3", "4.4", "4.5", "4.6", "4.7", "4.8", "4.9",
-                        "5.0", "5.1", "5.2", "5.3", "5.4", "5.5", "5.6", "5.7",
+                        "5.0", "5.1", "5.2", "5.3", "5.4", "5.5", "5.6", "5.7", "5.8",
                     )
                     or int(s.get("created_ms") or 0) >= v28_epoch_ms
                 )

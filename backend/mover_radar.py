@@ -933,12 +933,13 @@ def evaluate_directional_mover(
     elite_smooth_long = er_12 >= 0.58 and ema21_dist_pct <= 3.05 and k_chg_1h <= 5.60 and flow_b12_pre >= 53.5
     not_parabolic_climax_long = (
         (vol24 == 0.0 or vol24 >= 2_000_000.0)
-        and chg24h < 40.0
+        and (chg24h < 26.0 or (vol24 >= 25_000_000.0 and chg24h < 36.0 and er_12 >= 0.55))
         and k_5m_cur <= 1.55
         and chg15m <= 3.00
         and ((ema21_dist_pct <= 2.15 and k_chg_1h <= 4.30) or elite_smooth_long)
-        and not (rsi5 >= 78.0 and (chg24h >= 10.5 or k_chg_1h >= 3.3 or ema21_dist_pct >= 2.25 or clv_last_ref < 0.55))
-        and not (pos24 >= 96.5 and chg24h >= 10.5)
+        and not (rsi5 >= 76.0 and (chg24h >= 9.5 or k_chg_1h >= 3.1 or ema21_dist_pct >= 2.10 or clv_last_ref < 0.55))
+        and not (pos24 >= 88.5 and chg24h >= 9.5 and not brk_up_5m)
+        and not (pos24 >= 96.5 and chg24h >= 8.5)
     )
     if (
         has_kline_continuity
@@ -947,10 +948,11 @@ def evaluate_directional_mover(
         and not box_4h_ceiling_trap
         and ((not has_htf_15m) or (htf_15m_bull and not htf_15m_chop))
         and not_parabolic_climax_long
-        and chg15m >= 0.22
+        and chg15m >= max(0.24, k_chg_30m * 0.26)
         and k_chg_30m >= 0.45
         and k_chg_1h >= 0.80
-        and k_5m_cur >= -0.32
+        and k_5m_cur >= -0.18
+        and ("clv_last" not in mc or clv_last_ref >= 0.40)
         and above_vwap
         and (ema_ribbon_bull or ema_bull)
         and e21_slope_30m_pct >= 0.14
@@ -1163,12 +1165,13 @@ def evaluate_directional_mover(
     elite_smooth_short = er_12 >= 0.58 and ema21_dist_pct <= 3.05 and k_chg_1h >= -5.60 and flow_s12_pre >= 53.5
     not_parabolic_climax_short = (
         (vol24 == 0.0 or vol24 >= 2_000_000.0)
-        and chg24h > -40.0
+        and (chg24h > -26.0 or (vol24 >= 25_000_000.0 and chg24h > -36.0 and er_12 >= 0.55))
         and k_5m_cur >= -1.55
         and chg15m >= -3.00
         and ((ema21_dist_pct <= 2.15 and k_chg_1h >= -4.30) or elite_smooth_short)
-        and not (rsi5 <= 22.0 and (chg24h <= -10.5 or k_chg_1h <= -3.3 or ema21_dist_pct >= 2.25 or clv_last_ref > 0.45))
-        and not (pos24 <= 3.5 and chg24h <= -10.5)
+        and not (rsi5 <= 24.0 and (chg24h <= -9.5 or k_chg_1h <= -3.1 or ema21_dist_pct >= 2.10 or clv_last_ref > 0.45))
+        and not (pos24 <= 11.5 and chg24h <= -9.5 and not brk_dn_5m)
+        and not (pos24 <= 3.5 and chg24h <= -8.5)
     )
     if (
         has_kline_continuity
@@ -1177,10 +1180,11 @@ def evaluate_directional_mover(
         and not box_4h_floor_trap
         and ((not has_htf_15m) or (htf_15m_bear and not htf_15m_chop))
         and not_parabolic_climax_short
-        and chg15m <= -0.22
+        and chg15m <= min(-0.24, k_chg_30m * 0.26)
         and k_chg_30m <= -0.45
         and k_chg_1h <= -0.80
-        and k_5m_cur <= 0.32
+        and k_5m_cur <= 0.18
+        and ("clv_last" not in mc or clv_last_ref <= 0.60)
         and (not above_vwap)
         and (ema_ribbon_bear or ema_bear)
         and e21_slope_30m_pct <= -0.14
@@ -2533,7 +2537,7 @@ class MarketDirectionalMoverEngine:
                     sym_r = str(rec.get("symbol", ""))
                     # Retire stale pre-v5.5 unfilled ARMED or non-ASCII novelty meme trackers on load
                     if rec.get("status") == "ARMED" and (
-                        str(rec.get("engine_version", "")) not in ("5.5", "5.7") or not sym_r.isascii()
+                        str(rec.get("engine_version", "")) not in ("5.5", "5.7", "5.8") or not sym_r.isascii()
                     ):
                         rec["status"] = "EXPIRED"
                         rec["resolved_ms"] = now_ms
@@ -2541,14 +2545,33 @@ class MarketDirectionalMoverEngine:
         except Exception as exc:
             logger.debug("Could not load mover_outcomes.json: %s", exc)
 
-    def _is_mover_on_loss_cooldown(self, symbol: str, now_ms: int) -> bool:
+    def _is_mover_on_loss_cooldown(
+        self,
+        symbol: str,
+        now_ms: int,
+        direction: Optional[str] = None,
+        setup_type: Optional[str] = None,
+    ) -> bool:
         """
-        v5.5 Anti-Churn & Repeat-Loser Quarantine:
+        v5.5/v5.8 Anti-Churn, Post-Win Exhaustion & Repeat-Loser Quarantine:
           - 45-minute cooldown after a full STOPPED outcome (20m after small >=-0.50R cushion/early scratch)
+          - 60-minute same-direction post-TP2_WON exhaustion cooldown on CONTINUOUS_TREND / PRE_PUMP / COIL setups
+            (stops re-buying the exhausted top of BASED/AIOT/UAI/KOMA/AAVE/DOS right after banking TP2!)
+          - 25-minute same-direction post-TP1_BE_WIN cooldown on CONTINUOUS_TREND setups
           - 12-hour quarantine if `symbol` went 0W-2L+ or <35% WR (<=-1.5R) across recent mover outcomes
         """
         recent_r: List[float] = []
         latest_stop_ms = 0
+        is_trend_or_coil = (setup_type or "") in (
+            "CONTINUOUS_TREND_LONG",
+            "CONTINUOUS_TREND_SHORT",
+            "PRE_PUMP_ACCUMULATION_LONG",
+            "PRE_DUMP_DISTRIBUTION_SHORT",
+            "PRE_BREAKOUT_COIL_LONG",
+            "PRE_BREAKDOWN_COIL_SHORT",
+            "BULL_FLAG_COIL_LONG",
+            "BEAR_FLAG_COIL_SHORT",
+        )
         for rec in self.tracked_outcomes.values():
             if rec.get("symbol") != symbol:
                 continue
@@ -2559,6 +2582,20 @@ class MarketDirectionalMoverEngine:
                 latest_stop_ms = max(latest_stop_ms, res_ms)
                 cd_window_ms = (20 * 60 * 1000) if r_val >= -0.50 else (45 * 60 * 1000)
                 if 0 <= (now_ms - res_ms) < cd_window_ms:
+                    return True
+            if (
+                direction
+                and is_trend_or_coil
+                and rec.get("direction") == direction
+                and res_ms > 0
+            ):
+                if st_r == "TP2_WON" and 0 <= (now_ms - res_ms) < 60 * 60 * 1000:
+                    return True
+                if (
+                    st_r == "TP1_BE_WIN"
+                    and (setup_type or "").startswith("CONTINUOUS_TREND")
+                    and 0 <= (now_ms - res_ms) < 25 * 60 * 1000
+                ):
                     return True
             if st_r in ("TP2_WON", "TP1_BE_WIN", "STOPPED") and res_ms > 0 and 0 <= (now_ms - res_ms) < 18 * 3600 * 1000:
                 recent_r.append(r_val)
@@ -2649,7 +2686,8 @@ class MarketDirectionalMoverEngine:
             ord_kind = str(rec.get("order_kind", "LIMIT"))
             if status == "ARMED":
                 if ord_kind == "STOP_TRIGGER":
-                    # v5.5/v5.7 Breakout Stop-Trigger: unconditionally invalidate if SL breached first or dual-breach whipsaw!
+                    # v5.5/v5.8 Breakout Stop-Trigger: invalidate if SL breached first, dual-breach whipsaw,
+                    # or instant wick-poke fakeout where live price already slammed back inside the failed coil!
                     if (
                         (is_l and lo_env <= sl)
                         or ((not is_l) and hi_env >= sl)
@@ -2659,8 +2697,15 @@ class MarketDirectionalMoverEngine:
                         rec["resolved_ms"] = ts_ms
                         changed = True
                     elif (is_l and hi_env >= entry) or ((not is_l) and lo_env <= entry):
-                        rec["status"] = "IN_TRADE"
-                        rec["filled_ms"] = ts_ms
+                        wick_rejected_back = (is_l and px <= entry - 0.25 * risk) or (
+                            (not is_l) and px >= entry + 0.25 * risk
+                        )
+                        if wick_rejected_back:
+                            rec["status"] = "EXPIRED"
+                            rec["resolved_ms"] = ts_ms
+                        else:
+                            rec["status"] = "IN_TRADE"
+                            rec["filled_ms"] = ts_ms
                         changed = True
                 else:
                     runaway_no_fill = (
@@ -2714,14 +2759,23 @@ class MarketDirectionalMoverEngine:
                             rec["active_sl"] = cush_sl
                             rec["cushion_locked"] = True
                             changed = True
-                    if (ts_ms - int(rec.get("filled_ms", ts_ms))) > 75 * 60 * 1000 and updated_mfe < 0.45 and cur_r <= -0.25:
-                        # v5.4 Stalled-Thesis Early Exit: cut dead 75m stalled movers before 3h -1.08R bleed
+                    elapsed_in_trade_ms = ts_ms - int(rec.get("filled_ms", ts_ms))
+                    if elapsed_in_trade_ms > 60 * 60 * 1000 and updated_mfe < 0.50 and cur_r <= -0.22:
+                        # v5.8 Stalled-Thesis Early Exit: cut dead 60m stalled movers before full -1.05R bleed
                         net_r_st = cur_r - fee_r_m
                         rec["status"] = "STOPPED"
                         rec["realized_r"] = round(max(-1.10, min(-0.15, net_r_st)), 2)
                         rec["resolved_ms"] = ts_ms
                         changed = True
-                    elif (ts_ms - int(rec.get("filled_ms", ts_ms))) > 3 * 3600 * 1000:
+                    elif elapsed_in_trade_ms > 90 * 60 * 1000 and updated_mfe < 1.05 and cur_r <= -0.15:
+                        # v5.8 Failed Mid-Bounce Exit: if +0.50R..+1.04R bounce failed to reach TP1 after 90m and turned red, cut early
+                        net_r_fb = cur_r - fee_r_m
+                        rec["status"] = "STOPPED"
+                        rec["realized_r"] = round(max(-1.10, min(-0.12, net_r_fb)), 2)
+                        rec["resolved_ms"] = ts_ms
+                        changed = True
+                    elif elapsed_in_trade_ms > 105 * 60 * 1000:
+                        # v5.8 105-Minute Max Pre-TP1 Horizon for 5m Movers (prevents multi-hour stale drift into -1.05R stops!)
                         net_r_t = cur_r - fee_r_m
                         rec["status"] = "TP1_BE_WIN" if net_r_t > 0 else "STOPPED"
                         rec["realized_r"] = round(max(-1.25, min(1.5, net_r_t)), 2)
@@ -2755,13 +2809,15 @@ class MarketDirectionalMoverEngine:
             if "is_pure_tradeable" in row and not bool(row.get("is_pure_tradeable")):
                 continue
             st_row = str(row.get("setup_type", "OTHER"))
-            # Cap any residual breakout-confirmed PRE_PUMP / PRE_DUMP / PRE_COIL to max 3 concurrent slots each
+            # Cap any residual breakout-confirmed PRE_PUMP / PRE_DUMP / PRE_COIL / FLAG_COIL to max 2 concurrent slots each
             if st_row in (
                 "PRE_PUMP_ACCUMULATION_LONG",
                 "PRE_DUMP_DISTRIBUTION_SHORT",
                 "PRE_BREAKOUT_COIL_LONG",
                 "PRE_BREAKDOWN_COIL_SHORT",
-            ) and open_by_type.get(st_row, 0) >= 3 if row.get("order_kind") == "STOP_TRIGGER" else (
+                "BULL_FLAG_COIL_LONG",
+                "BEAR_FLAG_COIL_SHORT",
+            ) and open_by_type.get(st_row, 0) >= 2 if row.get("order_kind") == "STOP_TRIGGER" else (
                 st_row in ("PRE_PUMP_ACCUMULATION_LONG", "PRE_DUMP_DISTRIBUTION_SHORT") and open_by_type.get(st_row, 0) >= 5
             ):
                 continue
@@ -2771,7 +2827,7 @@ class MarketDirectionalMoverEngine:
             oid = f"MOV_{row['symbol']}_{row['direction']}_{ts_ms // 1000}"
             self.tracked_outcomes[oid] = {
                 "id": oid,
-                "engine_version": "5.7",
+                "engine_version": "5.8",
                 "order_kind": str(row.get("order_kind", "LIMIT")),
                 "symbol": row["symbol"],
                 "direction": row["direction"],
@@ -2802,9 +2858,10 @@ class MarketDirectionalMoverEngine:
             r for r in self.tracked_outcomes.values()
             if r.get("status") in ("TP2_WON", "TP1_BE_WIN", "STOPPED")
         ]
-        v55_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) in ("5.5", "5.7")]
+        v58_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) == "5.8"]
+        v55_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) in ("5.5", "5.7", "5.8")]
         v54_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) == "5.4"]
-        resolved = v55_resolved if v55_resolved else (v54_resolved if v54_resolved else all_resolved)
+        resolved = v58_resolved if v58_resolved else (v55_resolved if v55_resolved else (v54_resolved if v54_resolved else all_resolved))
         active = [
             r for r in self.tracked_outcomes.values()
             if r.get("status") in ("ARMED", "IN_TRADE", "TP1_LOCKED")
@@ -2965,6 +3022,18 @@ class MarketDirectionalMoverEngine:
             (len(liquid_breadth_rows) >= 12 and breadth_red_ratio >= 0.65 and btc_15m_ref <= 0.15 and btc_24h_ref <= -1.0)
             or (btc_1h_ref <= -0.85 and btc_15m_ref <= -0.25 and btc_24h_ref <= -1.8)
         )
+        soft_bear_pullback = bool(
+            broad_bear_tape
+            or (len(liquid_breadth_rows) >= 12 and breadth_red_ratio >= 0.54)
+            or btc_15m_ref <= -0.25
+            or btc_1h_ref <= -0.45
+        )
+        soft_bull_bounce = bool(
+            broad_bull_tape
+            or (len(liquid_breadth_rows) >= 12 and breadth_green_ratio >= 0.54)
+            or btc_15m_ref >= 0.25
+            or btc_1h_ref >= 0.45
+        )
 
         if btc_15m_ref <= -1.15 or btc_5m_ref <= -0.75:
             btc_reg_state = "BTC_FLUSH_CASCADE"
@@ -3103,9 +3172,11 @@ class MarketDirectionalMoverEngine:
                 "PRE_DUMP_DISTRIBUTION_SHORT",
                 "PRE_BREAKOUT_COIL_LONG",
                 "PRE_BREAKDOWN_COIL_SHORT",
+                "BULL_FLAG_COIL_LONG",
+                "BEAR_FLAG_COIL_SHORT",
             )
-            # v5.5: Convert flat Pre-Coil / Pre-Pump setups in Pure Mode into Breakout Stop-Triggers (`STOP_TRIGGER`)
-            # above/below the coil edge so wrong-way breakdowns expire UNFILLED (eliminating 4W-50L / -42.39R limit trap!)
+            # v5.5/v5.8: Convert ALL flat Pre-Coil / Pre-Pump AND Flag-Coil setups in Pure Mode into True Outside-Coil
+            # Breakout Stop-Triggers (`STOP_TRIGGER`) so wrong-way squeezes/dumps expire UNFILLED at 0.00R!
             use_stop_trigger = bool(pure_only and is_flat_pre_coil)
             order_kind = "STOP_TRIGGER" if use_stop_trigger else "LIMIT"
             is_mega_m = sym in ("BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT")
@@ -3117,8 +3188,10 @@ class MarketDirectionalMoverEngine:
             max_risk_cap = max(2.40 * atr, px * 0.0215)
             if is_long:
                 if use_stop_trigger:
-                    hi6_v = float(micro["hi_6"]) if (micro and micro.get("hi_6")) else (px + 0.14 * atr)
-                    entry_raw = max(px + 0.06 * atr, min(max(px + 0.06 * atr, hi6_v + 0.03 * atr), px + 0.34 * atr))
+                    hi6_v = float(micro["hi_6"]) if (micro and micro.get("hi_6")) else (px + 0.22 * atr)
+                    hi12_v = float(micro["hi_12"]) if (micro and micro.get("hi_12")) else hi6_v
+                    coil_ceiling = hi12_v if (hi12_v >= hi6_v and (hi12_v - px) <= 0.95 * atr) else hi6_v
+                    entry_raw = max(px + 0.18 * atr, min(max(coil_ceiling + 0.06 * atr, px + 0.18 * atr), px + 0.85 * atr))
                 elif stg_now in ("IGNITING_NOW", "REVERSAL_IGNITION"):
                     # Tight breakout-lip / EMA9 retest so real breakouts fill without only catching failed fakeout dumps!
                     entry_raw = min(px - 0.12 * atr, max(px - 0.34 * atr, ema9_v))
@@ -3138,8 +3211,10 @@ class MarketDirectionalMoverEngine:
                 tp2 = round(entry + rr_mult * risk, prec)
             else:
                 if use_stop_trigger:
-                    lo6_v = float(micro["lo_6"]) if (micro and micro.get("lo_6")) else (px - 0.14 * atr)
-                    entry_raw = min(px - 0.06 * atr, max(min(px - 0.06 * atr, lo6_v - 0.03 * atr), px - 0.34 * atr))
+                    lo6_v = float(micro["lo_6"]) if (micro and micro.get("lo_6")) else (px - 0.22 * atr)
+                    lo12_v = float(micro["lo_12"]) if (micro and micro.get("lo_12")) else lo6_v
+                    coil_floor = lo12_v if (0 < lo12_v <= lo6_v and (px - lo12_v) <= 0.95 * atr) else lo6_v
+                    entry_raw = min(px - 0.18 * atr, max(min(coil_floor - 0.06 * atr, px - 0.18 * atr), px - 0.85 * atr))
                 elif stg_now in ("IGNITING_NOW", "REVERSAL_IGNITION"):
                     entry_raw = max(px + 0.12 * atr, min(px + 0.34 * atr, ema9_v))
                 elif stg_now == "CONTINUOUS_TREND":
@@ -3203,7 +3278,12 @@ class MarketDirectionalMoverEngine:
             actual_risk = abs(entry - sl)
             risk_ticks = int(round(actual_risk / max(tick_sz, 1e-12))) if actual_risk > 0 else 0
             stop_pct_row = (actual_risk / max(entry, 1e-12)) * 100.0
-            on_loss_cd = self._is_mover_on_loss_cooldown(sym, now_ms)
+            on_loss_cd = self._is_mover_on_loss_cooldown(
+                sym,
+                now_ms,
+                direction=verdict["direction"],
+                setup_type=st_type_now,
+            )
 
             flow_ok_p = (
                 (is_long and (disp_tb >= 53.2 or bool(mc.get("bull_cvd_absorption"))))
@@ -3269,34 +3349,62 @@ class MarketDirectionalMoverEngine:
                 (not is_flat_pre_coil)
                 or (
                     is_long
+                    and (not soft_bear_pullback or (bool(mc.get("spring_reclaim_long")) and int(verdict["score"]) >= 89))
                     and (
-                        bool(mc.get("spring_reclaim_long"))
+                        (bool(mc.get("spring_reclaim_long")) and vol_surge_row >= 1.25 and disp_tb >= 54.5)
                         or (
                             (bool(mc.get("coil_pressing_high")) or bool(mc.get("breakout_up_12")))
-                            and k5_cur_p >= 0.18
-                            and vol_surge_row >= 1.25
-                            and disp_tb >= 54.0
+                            and k5_cur_p >= 0.22
+                            and vol_surge_row >= 1.35
+                            and disp_tb >= 55.0
                         )
                     )
                 )
                 or (
                     (not is_long)
+                    and (not soft_bull_bounce or (bool(mc.get("upthrust_trap_short")) and int(verdict["score"]) >= 89))
                     and (
-                        bool(mc.get("upthrust_trap_short"))
+                        (bool(mc.get("upthrust_trap_short")) and vol_surge_row >= 1.25 and disp_tb <= 45.5)
                         or (
                             (bool(mc.get("coil_pressing_low")) or bool(mc.get("breakout_down_12")))
-                            and k5_cur_p <= -0.18
-                            and vol_surge_row >= 1.25
-                            and disp_tb <= 46.0
+                            and k5_cur_p <= -0.22
+                            and vol_surge_row >= 1.35
+                            and disp_tb <= 45.0
                         )
                     )
                 )
             )
+            trend_pullback_regime_ok = True
+            if st_type_now == "CONTINUOUS_TREND_LONG":
+                chg24_p = float(st.get("change_24h_pct", 0.0) or 0.0)
+                if pos24 >= 88.0 and chg24_p >= 9.0 and not bool(mc.get("breakout_up_12")):
+                    trend_pullback_regime_ok = False
+                elif soft_bear_pullback:
+                    trend_pullback_regime_ok = bool(
+                        rs15_row >= 0.55
+                        and disp_tb >= 54.5
+                        and k5_cur_p >= 0.05
+                        and int(verdict["score"]) >= 84
+                    )
+            elif st_type_now == "CONTINUOUS_TREND_SHORT":
+                chg24_p = float(st.get("change_24h_pct", 0.0) or 0.0)
+                if pos24 <= 12.0 and chg24_p <= -9.0 and not bool(mc.get("breakout_down_12")):
+                    trend_pullback_regime_ok = False
+                elif soft_bull_bounce:
+                    trend_pullback_regime_ok = bool(
+                        rs15_row <= -0.55
+                        and disp_tb <= 45.5
+                        and k5_cur_p <= -0.05
+                        and int(verdict["score"]) >= 84
+                    )
+            elif st_type_now == "BREAKDOWN_IGNITION_SHORT":
+                trend_pullback_regime_ok = bool(disp_tb <= 45.8 and (sym in ("BTCUSDT", "ETHUSDT") or rs15_row <= -0.25))
+
             if is_flat_pre_coil:
-                min_pure_score = 85
+                min_pure_score = 87
                 req_inst_conf = 3
             else:
-                min_pure_score = 76 if (scans_held >= 2 and move_since_spotted >= -0.05) else 78
+                min_pure_score = 78 if st_type_now.startswith("CONTINUOUS_TREND") else (76 if (scans_held >= 2 and move_since_spotted >= -0.05) else 78)
                 req_inst_conf = 2
             counter_tape_ok_p = True
             if (not is_long) and broad_bull_tape:
@@ -3327,12 +3435,13 @@ class MarketDirectionalMoverEngine:
                 and (qvol_row == 0.0 or qvol_row >= max(2_000_000.0, eff_min_vol))
                 and (oi_usdt_row == 0.0 or oi_usdt_row >= 800_000.0)
                 and risk_ticks >= 10
-                and 0.45 <= stop_pct_row <= 2.25
+                and 0.45 <= stop_pct_row <= 2.40
                 and not bool(verdict.get("htf_wall_blocked", False))
                 and sym not in self.learner.quarantined_symbols
                 and not on_loss_cd
                 and not_late_climax_p
                 and coil_break_trigger_ok
+                and trend_pullback_regime_ok
                 and counter_tape_ok_p
                 and int(verdict["score"]) >= min_pure_score
                 and float(ml_eval["calibrated_win_prob_pct"]) >= 57.5
