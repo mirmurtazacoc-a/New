@@ -972,7 +972,14 @@ class MarketSignalPredictor:
             await asyncio.sleep(2.0)
             if self._stop_evt.is_set():
                 break
-            changed = self.update_live_lifecycles()
+            now_ms = int(time.time() * 1000)
+            last_tick_ms = int(getattr(self, "_last_tracker_tick_ms", 0) or 0)
+            self._last_tracker_tick_ms = now_ms
+            if last_tick_ms > 0 and (now_ms - last_tick_ms) > 12 * 60 * 1000:
+                self._wake_defer_until_ms = now_ms + 15_000
+            if int(getattr(self, "_wake_defer_until_ms", 0) or 0) > now_ms and self.last_scan_ms < (now_ms - 30_000):
+                continue
+            changed = self.update_live_lifecycles(now_ms=now_ms)
             if self._pending_manual_alerts:
                 await self.dispatch_pending_manual_alerts()
             if changed and self.on_signal_event:
@@ -1032,7 +1039,15 @@ class MarketSignalPredictor:
             if float(st_u.get("last_price", 0.0) or 0.0) > 0
             and float(st_u.get("quote_volume_24h", 0.0) or 0.0) >= 1_200_000.0
         )
-        priority_core = list(dict.fromkeys(pinned_leaders + roster_syms[:28] + pre_pump_syms + mover_syms + market_sqz + roster_syms[28:]))
+        open_sig_syms = [
+            s["symbol"]
+            for s in self.signals.values()
+            if s.get("lifecycle") in ("ENTER_NOW", "ARMED", "IN_TRADE", "TP1_LOCKED", "TP2_RUNNER")
+            and s.get("symbol")
+        ]
+        priority_core = list(
+            dict.fromkeys(open_sig_syms + pinned_leaders + roster_syms[:28] + pre_pump_syms + mover_syms + market_sqz + roster_syms[28:])
+        )
         rot_slice: List[str] = []
         if tradable_universe:
             cur_u = int(getattr(self, "_universe_scan_cursor", 0) or 0) % len(tradable_universe)
@@ -2748,12 +2763,22 @@ class MarketSignalPredictor:
         Strictly inspects ticks & kline bars occurring AFTER `phase_ms` (`exclusive=True`)
         so fast intra-interval wicks trigger fills/targets accurately with zero pre-event contamination.
         """
+        if isinstance(sig.get("_replay_bar_env"), dict):
+            return dict(sig["_replay_bar_env"])
+
         sym = str(sig.get("symbol", ""))
         lc = str(sig.get("lifecycle", "ARMED"))
         if lc in ("ENTER_NOW", "ARMED"):
-            phase_ms = max(int(sig.get("created_ms") or now_ms), int(sig.get("velocity_brake_ms") or 0))
+            phase_ms = max(
+                int(sig.get("_last_replayed_ms") or 0),
+                int(sig.get("created_ms") or now_ms),
+                int(sig.get("velocity_brake_ms") or 0),
+            )
         else:
-            phase_ms = int(sig.get("tp2_ms") or sig.get("tp1_ms") or sig.get("filled_ms") or now_ms)
+            phase_ms = max(
+                int(sig.get("_last_replayed_ms") or 0),
+                int(sig.get("tp2_ms") or sig.get("tp1_ms") or sig.get("filled_ms") or now_ms),
+            )
 
         env = {"high": live_px, "low": live_px, "mark_high": sl_px_chk, "mark_low": sl_px_chk}
         if not sym or now_ms <= phase_ms or phase_ms <= 0:
@@ -2900,7 +2925,67 @@ class MarketSignalPredictor:
         live_px: float,
         now_ms: int,
         mark_px: Optional[float] = None,
+        _replaying: bool = False,
     ) -> None:
+        if not _replaying and sig.get("lifecycle") in ("ENTER_NOW", "ARMED", "IN_TRADE", "TP1_LOCKED", "TP2_RUNNER"):
+            sym_r = str(sig.get("symbol", ""))
+            lc_r = str(sig.get("lifecycle", "ARMED"))
+            if lc_r in ("ENTER_NOW", "ARMED"):
+                base_phase_ms = max(
+                    int(sig.get("_last_replayed_ms") or 0),
+                    int(sig.get("created_ms") or now_ms),
+                    int(sig.get("velocity_brake_ms") or 0),
+                )
+            else:
+                base_phase_ms = max(
+                    int(sig.get("_last_replayed_ms") or 0),
+                    int(sig.get("tp2_ms") or sig.get("tp1_ms") or sig.get("filled_ms") or now_ms),
+                )
+            kbuf_r = None
+            bar_dur_ms = 300_000
+            if self.mover_engine is not None and sym_r in self.mover_engine.kline_5m_buffers:
+                kbuf_r = self.mover_engine.kline_5m_buffers.get(sym_r)
+                bar_dur_ms = 299_000
+            elif hasattr(self.radar, "kline_15m_buffers") and sym_r in self.radar.kline_15m_buffers:
+                kbuf_r = self.radar.kline_15m_buffers.get(sym_r)
+                bar_dur_ms = 899_000
+            if kbuf_r and now_ms > base_phase_ms:
+                def _bo_ms(b_obj: Dict[str, Any]) -> int:
+                    return int(b_obj.get("open_ms") or b_obj.get("open_time") or (int(b_obj.get("time", 0) or 0) * 1000))
+
+                missed_bars = sorted(
+                    [
+                        b_obj
+                        for b_obj in kbuf_r
+                        if _bo_ms(b_obj) > base_phase_ms
+                        and bool(b_obj.get("is_closed", True))
+                        and (_bo_ms(b_obj) + bar_dur_ms) <= now_ms
+                    ],
+                    key=_bo_ms,
+                )
+                if len(missed_bars) >= 2:
+                    try:
+                        for b_obj in missed_bars:
+                            if sig.get("lifecycle") not in ("ENTER_NOW", "ARMED", "IN_TRADE", "TP1_LOCKED", "TP2_RUNNER"):
+                                break
+                            b_o = _bo_ms(b_obj)
+                            b_end = min(now_ms, b_o + bar_dur_ms)
+                            b_hi = float(b_obj.get("high", live_px) or live_px)
+                            b_lo = float(b_obj.get("low", live_px) or live_px)
+                            b_cl = float(b_obj.get("close", live_px) or live_px)
+                            sig["_replay_bar_env"] = {
+                                "high": b_hi,
+                                "low": b_lo,
+                                "mark_high": b_hi,
+                                "mark_low": b_lo,
+                            }
+                            self._step_single_signal(sig, b_cl, b_end, mark_px=b_cl, _replaying=True)
+                            sig["_last_replayed_ms"] = b_end
+                    finally:
+                        sig.pop("_replay_bar_env", None)
+                    if sig.get("lifecycle") not in ("ENTER_NOW", "ARMED", "IN_TRADE", "TP1_LOCKED", "TP2_RUNNER"):
+                        return
+
         sl_px_chk = float(mark_px) if (mark_px is not None and mark_px > 0) else live_px
         sig["live_price"] = live_px
         sig["updated_ms"] = now_ms
@@ -3066,6 +3151,8 @@ class MarketSignalPredictor:
             if sig["lifecycle"] in ("ENTER_NOW", "ARMED") and now_ms > int(sig.get("expires_ms", now_ms + 1)):
                 sig["lifecycle"] = "EXPIRED"
                 sig["resolved_ms"] = now_ms
+            if not _replaying:
+                sig["_last_replayed_ms"] = now_ms
             self._queue_tracked_alert_if_changed(sig)
             return
 
@@ -3358,6 +3445,8 @@ class MarketSignalPredictor:
                 sig["resolved_ms"] = now_ms
 
         # Continuous Self-Learning Hook & Tracked Manual Trade Alert Hook
+        if not _replaying:
+            sig["_last_replayed_ms"] = now_ms
         self._queue_tracked_alert_if_changed(sig)
         resolved_states = ("TP2_WON", "TP1_BE_WIN", "STOPPED", "TIME_EXIT", "THESIS_ABORT")
         if sig["lifecycle"] in resolved_states and lc not in resolved_states:
@@ -3618,7 +3707,7 @@ class MarketSignalPredictor:
                     str(s.get("engine_version", "")) in (
                         "2.8", "3.1", "3.2", "3.3", "3.4", "3.5", "3.9",
                         "4.0", "4.1", "4.2", "4.3", "4.4", "4.5", "4.6", "4.7", "4.8", "4.9",
-                        "5.0", "5.1", "5.2", "5.3", "5.4", "5.5", "5.6", "5.7", "5.8",
+                        "5.0", "5.1", "5.2", "5.3", "5.4", "5.5", "5.6", "5.7", "5.8", "5.9",
                     )
                     or int(s.get("created_ms") or 0) >= v28_epoch_ms
                 )

@@ -1013,16 +1013,17 @@ def evaluate_directional_mover(
         and not upper_wick_rej
         and not utad_short
         and not box_4h_ceiling_trap
+        and not bool(mc.get("two_sided_whipsaw_bar"))
         and (off_hi >= -11.0 or pos24 >= 55.0 or brk_up_5m or chg5m_up >= 1.30)
     )
     buyer_backed = (eff_buy_pct >= 52.8 and sustained_buy_pct >= 51.0 and eff_vol_mult >= 1.25) or (eff_vol_mult >= 1.65 and eff_buy_pct >= 52.0) or s_liq >= 4000.0
     if not veto_long_trap and fresh_up_vel and vwap_or_force_reclaim_long and healthy_long_structure and buyer_backed:
         sc = 66
-        sc += min(10, int(min(chg5m_up, 2.0) * 4.2 + max(0.0, min(chg1m, 0.9)) * 2.8))
-        sc += min(10, int(max(0.0, eff_vol_mult - 1.0) * 4.2))
-        sc += 6 if brk_up_5m or pos24 >= 76.0 else (3 if pos24 >= 62.0 else 0)
+        sc += min(8, int(min(chg5m_up, 1.55) * 4.2 + max(0.0, min(chg1m, 0.7)) * 2.4))
+        sc += min(9, int(max(0.0, min(eff_vol_mult, 3.2) - 1.0) * 4.0))
+        sc += 6 if brk_up_5m else (3 if pos24 >= 72.0 else 0)
         sc += 5 if eff_buy_pct >= 54.5 else 0
-        sc += 4 if chg24h >= 12.0 and ema_bull else 0
+        sc += 4 if (2.5 <= chg24h <= 22.0 and ema_bull) else 0
         sc += 4 if fund <= 0.012 else 0
         sc += 4 if rs_alpha_long else (-6 if passive_beta_long else 0)
         sc += 3 if clv_last >= 0.72 else 0
@@ -1031,7 +1032,7 @@ def evaluate_directional_mover(
                 sc += 4
             elif k_chg_1h <= -1.50 and not (brk_up_5m and eff_vol_mult >= 1.80):
                 sc -= 9
-        if ema21_stretch_atr >= 1.95 or rsi5 >= 73.0 or chg5m_up >= 2.65:
+        if ema21_stretch_atr >= 1.55 or rsi5 >= 70.5 or chg5m_up >= 1.90:
             sc -= 12
         why = [f"5m {chg5m_up:+.2f}% / 24h {chg24h:+.1f}%"]
         if eff_vol_mult >= 1.30:
@@ -1244,14 +1245,15 @@ def evaluate_directional_mover(
         and not lower_wick_spr
         and not spring_long
         and not box_4h_floor_trap
+        and not bool(mc.get("two_sided_whipsaw_bar"))
         and ((chg24h > -55.0 and rsi5 > 22.0 and (off_lo >= 1.0 or pos24 <= 48.0 or off_hi <= -2.2)) or (brk_dn_5m and rsi5 > 22.0))
     )
     seller_backed = (eff_sell_pct >= 52.8 and sustained_sell_pct >= 51.0 and eff_vol_mult >= 1.25) or (eff_vol_mult >= 1.65 and eff_sell_pct >= 52.0) or l_liq >= 4000.0
     if not veto_short_trap and fresh_dn_vel and vwap_or_force_crack_short and not_oversold_dn and seller_backed:
         sc = 66
-        sc += min(10, int(min(abs(chg5m_dn), 2.0) * 4.2 + min(abs(min(0.0, chg1m)), 0.9) * 2.8))
-        sc += min(10, int(max(0.0, eff_vol_mult - 1.0) * 4.2))
-        sc += 6 if brk_dn_5m or pos24 <= 24.0 else 0
+        sc += min(8, int(min(abs(chg5m_dn), 1.55) * 4.2 + min(abs(min(0.0, chg1m)), 0.7) * 2.4))
+        sc += min(9, int(max(0.0, min(eff_vol_mult, 3.2) - 1.0) * 4.0))
+        sc += 6 if brk_dn_5m else (3 if pos24 <= 28.0 else 0)
         sc += 5 if eff_sell_pct >= 54.5 else 0
         sc += 5 if fund >= 0.015 else 0
         sc += 4 if rs_weak_short else (-6 if passive_beta_short else 0)
@@ -1261,7 +1263,7 @@ def evaluate_directional_mover(
                 sc += 4
             elif k_chg_1h >= 1.50 and not (brk_dn_5m and eff_vol_mult >= 1.80):
                 sc -= 9
-        if ema21_stretch_atr <= -1.95 or rsi5 <= 26.5 or chg5m_dn <= -2.65:
+        if ema21_stretch_atr <= -1.55 or rsi5 <= 29.5 or chg5m_dn <= -1.90:
             sc -= 12
         why = [f"5m {chg5m_dn:+.2f}% / 24h {chg24h:+.1f}%"]
         if eff_vol_mult >= 1.30:
@@ -2085,13 +2087,25 @@ class MarketDirectionalMoverEngine:
             scored_pre.append((heat, sym))
 
         scored_pre.sort(reverse=True)
-        gap_urgent = [s for s in list(self._gap_reseed_set) if s in self.radar.market_state][:8]
+        open_tracked_urgent = [
+            r["symbol"]
+            for r in self.tracked_outcomes.values()
+            if r.get("status") in ("ARMED", "IN_TRADE", "TP1_LOCKED")
+            and r.get("symbol") in self.radar.market_state
+            and (
+                len(self.kline_5m_buffers.get(r["symbol"], ())) < 18
+                or r["symbol"] not in self.micro_cache
+                or (now - self.micro_cache[r["symbol"]][0]) >= 50.0
+            )
+        ]
+        gap_urgent = [s for s in list(self._gap_reseed_set) if s in self.radar.market_state][:12]
         for gs in gap_urgent:
             self._gap_reseed_set.discard(gs)
         # Only REST-fetch symbols that aren't already kept fresh by the live @kline_5m WebSocket mesh!
         need_seed_priority = list(
             dict.fromkeys(
-                gap_urgent
+                open_tracked_urgent
+                + gap_urgent
                 + [
                     sym
                     for _, sym in scored_pre[:120]
@@ -2100,7 +2114,7 @@ class MarketDirectionalMoverEngine:
                     or (now - self.micro_cache[sym][0]) >= 45.0
                 ]
             )
-        )[: max(8, max_fetch // 2)]
+        )[: max(12, max_fetch // 2 + len(open_tracked_urgent))]
 
         # Round-Robin Whole-Market Seeder: sweeps through ALL remaining coins so ZERO coins are ever ignored!
         all_active_syms.sort()
@@ -2537,7 +2551,7 @@ class MarketDirectionalMoverEngine:
                     sym_r = str(rec.get("symbol", ""))
                     # Retire stale pre-v5.5 unfilled ARMED or non-ASCII novelty meme trackers on load
                     if rec.get("status") == "ARMED" and (
-                        str(rec.get("engine_version", "")) not in ("5.5", "5.7", "5.8") or not sym_r.isascii()
+                        str(rec.get("engine_version", "")) not in ("5.5", "5.7", "5.8", "5.9") or not sym_r.isascii()
                     ):
                         rec["status"] = "EXPIRED"
                         rec["resolved_ms"] = now_ms
@@ -2642,156 +2656,223 @@ class MarketDirectionalMoverEngine:
                 shifts[st_t] = -5
         return shifts
 
+    def _advance_mover_rec_once(
+        self,
+        rec: Dict[str, Any],
+        px: float,
+        hi_env: float,
+        lo_env: float,
+        ts_ms: int,
+    ) -> bool:
+        """Advance a single tracked mover outcome across one causal price window `(lo_env, hi_env, px, ts_ms)`."""
+        status = rec.get("status", "")
+        if status not in ("ARMED", "IN_TRADE", "TP1_LOCKED"):
+            return False
+        is_l = rec["direction"] == "LONG"
+        entry = float(rec["entry_price"])
+        sl = float(rec["stop_loss"])
+        tp1 = float(rec["tp1"])
+        tp2 = float(rec["tp2"])
+        risk = max(abs(entry - sl), 1e-12)
+        tp1_r = abs(tp1 - entry) / risk
+        tp2_r = abs(tp2 - entry) / risk
+        fee_r_m = round(min(0.35, (entry * 0.00075) / risk), 3)
+        cur_sl = float(rec.get("active_sl") or sl)
+        ord_kind = str(rec.get("order_kind", "LIMIT"))
+        changed = False
+
+        if status == "ARMED":
+            if ord_kind == "STOP_TRIGGER":
+                if (
+                    (is_l and lo_env <= sl)
+                    or ((not is_l) and hi_env >= sl)
+                    or (ts_ms - int(rec["created_ms"])) > 25 * 60 * 1000
+                ):
+                    rec["status"] = "EXPIRED"
+                    rec["resolved_ms"] = ts_ms
+                    changed = True
+                elif (is_l and hi_env >= entry) or ((not is_l) and lo_env <= entry):
+                    wick_rejected_back = (is_l and px <= entry - 0.25 * risk) or (
+                        (not is_l) and px >= entry + 0.25 * risk
+                    )
+                    if wick_rejected_back:
+                        rec["status"] = "EXPIRED"
+                        rec["resolved_ms"] = ts_ms
+                    else:
+                        rec["status"] = "IN_TRADE"
+                        rec["filled_ms"] = ts_ms
+                    changed = True
+            else:
+                runaway_no_fill = (
+                    (is_l and lo_env > entry and hi_env >= entry + 0.75 * risk)
+                    or ((not is_l) and hi_env < entry and lo_env <= entry - 0.75 * risk)
+                )
+                if (
+                    (is_l and lo_env <= sl)
+                    or ((not is_l) and hi_env >= sl)
+                    or runaway_no_fill
+                    or (ts_ms - int(rec["created_ms"])) > 25 * 60 * 1000
+                ):
+                    rec["status"] = "EXPIRED"
+                    rec["resolved_ms"] = ts_ms
+                    changed = True
+                elif (is_l and lo_env <= entry) or ((not is_l) and hi_env >= entry):
+                    rec["status"] = "IN_TRADE"
+                    rec["filled_ms"] = ts_ms
+                    changed = True
+                elif (is_l and hi_env >= tp1) or ((not is_l) and lo_env <= tp1):
+                    rec["status"] = "EXPIRED"
+                    rec["resolved_ms"] = ts_ms
+                    changed = True
+        elif status == "IN_TRADE":
+            mfe_now_m = ((hi_env - entry) / risk) if is_l else ((entry - lo_env) / risk)
+            updated_mfe = max(float(rec.get("mfe_r", 0.0) or 0.0), mfe_now_m)
+            rec["mfe_r"] = round(updated_mfe, 3)
+            cur_r = ((px - entry) / risk) if is_l else ((entry - px) / risk)
+            if (is_l and lo_env <= cur_sl) or ((not is_l) and hi_env >= cur_sl):
+                gross_stop_r = ((cur_sl - entry) / risk) if is_l else ((entry - cur_sl) / risk)
+                rec["status"] = "STOPPED"
+                rec["realized_r"] = round(max(-1.0, min(-0.20, gross_stop_r)) - fee_r_m, 2)
+                rec["resolved_ms"] = ts_ms
+                changed = True
+            elif (is_l and hi_env >= tp2) or ((not is_l) and lo_env <= tp2):
+                rec["status"] = "TP2_WON"
+                rec["realized_r"] = round(0.5 * tp1_r + 0.5 * tp2_r - fee_r_m, 2)
+                rec["resolved_ms"] = ts_ms
+                changed = True
+            elif (is_l and hi_env >= tp1) or ((not is_l) and lo_env <= tp1):
+                rec["status"] = "TP1_LOCKED"
+                rec["tp1_ms"] = ts_ms
+                rec["active_sl"] = entry
+                changed = True
+            else:
+                if updated_mfe >= 1.05 and cur_r <= 0.15 and not rec.get("cushion_locked"):
+                    cush_sl = (entry - 0.35 * risk) if is_l else (entry + 0.35 * risk)
+                    if (is_l and cush_sl > cur_sl) or ((not is_l) and cush_sl < cur_sl):
+                        rec["active_sl"] = cush_sl
+                        rec["cushion_locked"] = True
+                        changed = True
+                elapsed_in_trade_ms = ts_ms - int(rec.get("filled_ms", ts_ms))
+                if elapsed_in_trade_ms > 60 * 60 * 1000 and updated_mfe < 0.50 and cur_r <= -0.22:
+                    net_r_st = cur_r - fee_r_m
+                    rec["status"] = "STOPPED"
+                    rec["realized_r"] = round(max(-1.10, min(-0.15, net_r_st)), 2)
+                    rec["resolved_ms"] = ts_ms
+                    changed = True
+                elif elapsed_in_trade_ms > 90 * 60 * 1000 and updated_mfe < 1.05 and cur_r <= -0.15:
+                    net_r_fb = cur_r - fee_r_m
+                    rec["status"] = "STOPPED"
+                    rec["realized_r"] = round(max(-1.10, min(-0.12, net_r_fb)), 2)
+                    rec["resolved_ms"] = ts_ms
+                    changed = True
+                elif elapsed_in_trade_ms > 105 * 60 * 1000:
+                    net_r_t = cur_r - fee_r_m
+                    rec["status"] = "TP1_BE_WIN" if net_r_t > 0 else "STOPPED"
+                    rec["realized_r"] = round(max(-1.25, min(1.5, net_r_t)), 2)
+                    rec["resolved_ms"] = ts_ms
+                    changed = True
+        elif status == "TP1_LOCKED":
+            if (is_l and lo_env <= entry) or ((not is_l) and hi_env >= entry):
+                rec["status"] = "TP1_BE_WIN"
+                rec["realized_r"] = round(max(0.05, 0.5 * tp1_r - fee_r_m), 2)
+                rec["resolved_ms"] = ts_ms
+                changed = True
+            elif (is_l and hi_env >= tp2) or ((not is_l) and lo_env <= tp2):
+                rec["status"] = "TP2_WON"
+                rec["realized_r"] = round(0.5 * tp1_r + 0.5 * tp2_r - fee_r_m, 2)
+                rec["resolved_ms"] = ts_ms
+                changed = True
+
+        rec["_last_replayed_ms"] = ts_ms
+        return changed
+
     def step_and_register_mover_outcomes(self, rows: List[Dict[str, Any]], now_ms: Optional[int] = None) -> Dict[str, Any]:
-        """Step open Next-Long/Short tracked trades against live prices and register top >=76 conviction setups."""
+        """
+        Step open Next-Long/Short tracked trades against live prices & register top >=77 conviction setups.
+        v5.9 Chronological Bar-by-Bar Sleep-Gap Replay:
+          - If PC/server slept or missed >=2 five-minute candles, replays `kline_5m_buffers` strictly bar-by-bar
+            in chronological order so TP1 -> Breakeven transitions (like CKBUSDT +2.16R) are honored accurately
+            instead of collapsing a 3-hour sleep window into one lumped [low, high] stop-out!
+        """
         ts_ms = now_ms if now_ms is not None else int(time.time() * 1000)
         changed = False
+
+        last_step_ms = int(getattr(self, "_last_outcome_step_ms", 0) or 0)
+        if last_step_ms > 0 and (ts_ms - last_step_ms) > 12 * 60 * 1000 and len(self.radar.market_state) >= 50:
+            for r_open in self.tracked_outcomes.values():
+                if r_open.get("status") in ("ARMED", "IN_TRADE", "TP1_LOCKED") and r_open.get("symbol"):
+                    self._gap_reseed_set.add(r_open["symbol"])
+            self._wake_reseed_wait_until_ms = ts_ms + 14_000
+        self._last_outcome_step_ms = ts_ms
+        wake_wait_until = int(getattr(self, "_wake_reseed_wait_until_ms", 0) or 0)
+
+        def _b_open_ms(b: Dict[str, Any]) -> int:
+            return int(b.get("open_ms") or b.get("open_time") or (int(b.get("time", 0) or 0) * 1000))
 
         for rec in list(self.tracked_outcomes.values()):
             status = rec.get("status", "")
             if status not in ("ARMED", "IN_TRADE", "TP1_LOCKED"):
                 continue
             sym = rec["symbol"]
+            if wake_wait_until > ts_ms and len(self.radar.market_state) >= 50:
+                mc_entry = self.micro_cache.get(sym)
+                if not mc_entry or (ts_ms - int(float(mc_entry[0]) * 1000)) > 120_000:
+                    continue
             st = self.radar.market_state.get(sym, {})
             px = float(st.get("last_price", 0.0) or 0.0)
             if px <= 0:
                 continue
-            is_l = rec["direction"] == "LONG"
-            entry = float(rec["entry_price"])
-            sl = float(rec["stop_loss"])
-            tp1 = float(rec["tp1"])
-            tp2 = float(rec["tp2"])
-            risk = max(abs(entry - sl), 1e-12)
-            tp1_r = abs(tp1 - entry) / risk
-            tp2_r = abs(tp2 - entry) / risk
 
-            # v5.0 Causal Post-Event 1s Tick + 5m Kline High/Low Wick Envelope (strictly > phase_ms)
-            phase_ms = int(rec.get("tp1_ms") or rec.get("filled_ms") or rec.get("created_ms") or ts_ms)
+            phase_ms = max(
+                int(rec.get("_last_replayed_ms") or 0),
+                int(rec.get("tp1_ms") or rec.get("filled_ms") or rec.get("created_ms") or ts_ms),
+            )
+            kbuf = self.kline_5m_buffers.get(sym)
+            if kbuf and ts_ms > phase_ms:
+                closed_missed = sorted(
+                    [
+                        b
+                        for b in kbuf
+                        if _b_open_ms(b) > phase_ms
+                        and bool(b.get("is_closed", True))
+                        and (_b_open_ms(b) + 299_000) <= ts_ms
+                    ],
+                    key=_b_open_ms,
+                )
+                if len(closed_missed) >= 2:
+                    for b in closed_missed:
+                        if rec.get("status") not in ("ARMED", "IN_TRADE", "TP1_LOCKED"):
+                            break
+                        b_open = _b_open_ms(b)
+                        b_end = min(ts_ms, b_open + 299_000)
+                        b_hi = float(b.get("high", px) or px)
+                        b_lo = float(b.get("low", px) or px)
+                        b_cl = float(b.get("close", px) or px)
+                        if self._advance_mover_rec_once(rec, b_cl, b_hi, b_lo, b_end):
+                            changed = True
+                        phase_ms = b_end
+
+            if rec.get("status") not in ("ARMED", "IN_TRADE", "TP1_LOCKED"):
+                continue
+
+            phase_ms = max(
+                int(rec.get("_last_replayed_ms") or 0),
+                int(rec.get("tp1_ms") or rec.get("filled_ms") or rec.get("created_ms") or ts_ms),
+            )
             hi_env = px
             lo_env = px
             if ts_ms > phase_ms and hasattr(self.radar, "get_price_envelope_since"):
                 r_env = self.radar.get_price_envelope_since(sym, phase_ms, px, exclusive=True)
                 hi_env = max(hi_env, float(r_env.get("high", px)))
                 lo_env = min(lo_env, float(r_env.get("low", px)))
-            kbuf = self.kline_5m_buffers.get(sym)
             if kbuf and ts_ms > phase_ms:
                 for b in kbuf:
-                    b_open = int(b.get("open_ms") or b.get("open_time") or (int(b.get("time", 0) or 0) * 1000))
-                    if b_open > phase_ms:
+                    if _b_open_ms(b) > phase_ms:
                         hi_env = max(hi_env, float(b.get("high", px) or px))
                         lo_env = min(lo_env, float(b.get("low", px) or px))
 
-            fee_r_m = round(min(0.35, (entry * 0.00075) / risk), 3)
-            cur_sl = float(rec.get("active_sl") or sl)
-            ord_kind = str(rec.get("order_kind", "LIMIT"))
-            if status == "ARMED":
-                if ord_kind == "STOP_TRIGGER":
-                    # v5.5/v5.8 Breakout Stop-Trigger: invalidate if SL breached first, dual-breach whipsaw,
-                    # or instant wick-poke fakeout where live price already slammed back inside the failed coil!
-                    if (
-                        (is_l and lo_env <= sl)
-                        or ((not is_l) and hi_env >= sl)
-                        or (ts_ms - int(rec["created_ms"])) > 25 * 60 * 1000
-                    ):
-                        rec["status"] = "EXPIRED"
-                        rec["resolved_ms"] = ts_ms
-                        changed = True
-                    elif (is_l and hi_env >= entry) or ((not is_l) and lo_env <= entry):
-                        wick_rejected_back = (is_l and px <= entry - 0.25 * risk) or (
-                            (not is_l) and px >= entry + 0.25 * risk
-                        )
-                        if wick_rejected_back:
-                            rec["status"] = "EXPIRED"
-                            rec["resolved_ms"] = ts_ms
-                        else:
-                            rec["status"] = "IN_TRADE"
-                            rec["filled_ms"] = ts_ms
-                        changed = True
-                else:
-                    runaway_no_fill = (
-                        (is_l and lo_env > entry and hi_env >= entry + 0.75 * risk)
-                        or ((not is_l) and hi_env < entry and lo_env <= entry - 0.75 * risk)
-                    )
-                    if (
-                        (is_l and lo_env <= sl)
-                        or ((not is_l) and hi_env >= sl)
-                        or runaway_no_fill
-                        or (ts_ms - int(rec["created_ms"])) > 25 * 60 * 1000
-                    ):
-                        rec["status"] = "EXPIRED"
-                        rec["resolved_ms"] = ts_ms
-                        changed = True
-                    elif (is_l and lo_env <= entry) or ((not is_l) and hi_env >= entry):
-                        rec["status"] = "IN_TRADE"
-                        rec["filled_ms"] = ts_ms
-                        changed = True
-                    elif (is_l and hi_env >= tp1) or ((not is_l) and lo_env <= tp1):
-                        rec["status"] = "EXPIRED"
-                        rec["resolved_ms"] = ts_ms
-                        changed = True
-            elif status == "IN_TRADE":
-                mfe_now_m = ((hi_env - entry) / risk) if is_l else ((entry - lo_env) / risk)
-                updated_mfe = max(float(rec.get("mfe_r", 0.0) or 0.0), mfe_now_m)
-                rec["mfe_r"] = round(updated_mfe, 3)
-                cur_r = ((px - entry) / risk) if is_l else ((entry - px) / risk)
-                if (is_l and lo_env <= cur_sl) or ((not is_l) and hi_env >= cur_sl):
-                    gross_stop_r = ((cur_sl - entry) / risk) if is_l else ((entry - cur_sl) / risk)
-                    rec["status"] = "STOPPED"
-                    rec["realized_r"] = round(max(-1.0, min(-0.20, gross_stop_r)) - fee_r_m, 2)
-                    rec["resolved_ms"] = ts_ms
-                    changed = True
-                elif (is_l and hi_env >= tp2) or ((not is_l) and lo_env <= tp2):
-                    rec["status"] = "TP2_WON"
-                    rec["realized_r"] = round(0.5 * tp1_r + 0.5 * tp2_r - fee_r_m, 2)
-                    rec["resolved_ms"] = ts_ms
-                    changed = True
-                elif (is_l and hi_env >= tp1) or ((not is_l) and lo_env <= tp1):
-                    # Lock Breakeven strictly after TP1 banks 50%
-                    rec["status"] = "TP1_LOCKED"
-                    rec["tp1_ms"] = ts_ms
-                    rec["active_sl"] = entry
-                    changed = True
-                else:
-                    # v5.4 Causal Non-Choking Downside Cushion: once prior/surviving MFE >= +1.05R, if price fades <= +0.15R, cap future stop at -0.35R!
-                    if updated_mfe >= 1.05 and cur_r <= 0.15 and not rec.get("cushion_locked"):
-                        cush_sl = (entry - 0.35 * risk) if is_l else (entry + 0.35 * risk)
-                        if (is_l and cush_sl > cur_sl) or ((not is_l) and cush_sl < cur_sl):
-                            rec["active_sl"] = cush_sl
-                            rec["cushion_locked"] = True
-                            changed = True
-                    elapsed_in_trade_ms = ts_ms - int(rec.get("filled_ms", ts_ms))
-                    if elapsed_in_trade_ms > 60 * 60 * 1000 and updated_mfe < 0.50 and cur_r <= -0.22:
-                        # v5.8 Stalled-Thesis Early Exit: cut dead 60m stalled movers before full -1.05R bleed
-                        net_r_st = cur_r - fee_r_m
-                        rec["status"] = "STOPPED"
-                        rec["realized_r"] = round(max(-1.10, min(-0.15, net_r_st)), 2)
-                        rec["resolved_ms"] = ts_ms
-                        changed = True
-                    elif elapsed_in_trade_ms > 90 * 60 * 1000 and updated_mfe < 1.05 and cur_r <= -0.15:
-                        # v5.8 Failed Mid-Bounce Exit: if +0.50R..+1.04R bounce failed to reach TP1 after 90m and turned red, cut early
-                        net_r_fb = cur_r - fee_r_m
-                        rec["status"] = "STOPPED"
-                        rec["realized_r"] = round(max(-1.10, min(-0.12, net_r_fb)), 2)
-                        rec["resolved_ms"] = ts_ms
-                        changed = True
-                    elif elapsed_in_trade_ms > 105 * 60 * 1000:
-                        # v5.8 105-Minute Max Pre-TP1 Horizon for 5m Movers (prevents multi-hour stale drift into -1.05R stops!)
-                        net_r_t = cur_r - fee_r_m
-                        rec["status"] = "TP1_BE_WIN" if net_r_t > 0 else "STOPPED"
-                        rec["realized_r"] = round(max(-1.25, min(1.5, net_r_t)), 2)
-                        rec["resolved_ms"] = ts_ms
-                        changed = True
-            elif status == "TP1_LOCKED":
-                if (is_l and lo_env <= entry) or ((not is_l) and hi_env >= entry):
-                    rec["status"] = "TP1_BE_WIN"
-                    rec["realized_r"] = round(max(0.05, 0.5 * tp1_r - fee_r_m), 2)
-                    rec["resolved_ms"] = ts_ms
-                    changed = True
-                elif (is_l and hi_env >= tp2) or ((not is_l) and lo_env <= tp2):
-                    rec["status"] = "TP2_WON"
-                    rec["realized_r"] = round(0.5 * tp1_r + 0.5 * tp2_r - fee_r_m, 2)
-                    rec["resolved_ms"] = ts_ms
-                    changed = True
+            if self._advance_mover_rec_once(rec, px, hi_env, lo_env, ts_ms):
+                changed = True
 
         open_recs = [
             r for r in self.tracked_outcomes.values()
@@ -2827,7 +2908,7 @@ class MarketDirectionalMoverEngine:
             oid = f"MOV_{row['symbol']}_{row['direction']}_{ts_ms // 1000}"
             self.tracked_outcomes[oid] = {
                 "id": oid,
-                "engine_version": "5.8",
+                "engine_version": "5.9",
                 "order_kind": str(row.get("order_kind", "LIMIT")),
                 "symbol": row["symbol"],
                 "direction": row["direction"],
@@ -2858,10 +2939,15 @@ class MarketDirectionalMoverEngine:
             r for r in self.tracked_outcomes.values()
             if r.get("status") in ("TP2_WON", "TP1_BE_WIN", "STOPPED")
         ]
-        v58_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) == "5.8"]
-        v55_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) in ("5.5", "5.7", "5.8")]
+        v59_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) == "5.9"]
+        v58_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) in ("5.8", "5.9")]
+        v55_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) in ("5.5", "5.7", "5.8", "5.9")]
         v54_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) == "5.4"]
-        resolved = v58_resolved if v58_resolved else (v55_resolved if v55_resolved else (v54_resolved if v54_resolved else all_resolved))
+        resolved = (
+            v59_resolved
+            if v59_resolved
+            else (v58_resolved if v58_resolved else (v55_resolved if v55_resolved else (v54_resolved if v54_resolved else all_resolved)))
+        )
         active = [
             r for r in self.tracked_outcomes.values()
             if r.get("status") in ("ARMED", "IN_TRADE", "TP1_LOCKED")
@@ -3193,8 +3279,8 @@ class MarketDirectionalMoverEngine:
                     coil_ceiling = hi12_v if (hi12_v >= hi6_v and (hi12_v - px) <= 0.95 * atr) else hi6_v
                     entry_raw = max(px + 0.18 * atr, min(max(coil_ceiling + 0.06 * atr, px + 0.18 * atr), px + 0.85 * atr))
                 elif stg_now in ("IGNITING_NOW", "REVERSAL_IGNITION"):
-                    # Tight breakout-lip / EMA9 retest so real breakouts fill without only catching failed fakeout dumps!
-                    entry_raw = min(px - 0.12 * atr, max(px - 0.34 * atr, ema9_v))
+                    # v5.9 Anchor retest closer to EMA9/breakout-lip support (never hang -0.12 ATR in mid-air under a blow-off spike!)
+                    entry_raw = min(px - 0.16 * atr, max(px - 0.58 * atr, ema9_v))
                 elif stg_now == "CONTINUOUS_TREND":
                     entry_raw = min(px - 0.18 * atr, max(px - 0.52 * atr, ema9_v))
                 else:
@@ -3216,7 +3302,7 @@ class MarketDirectionalMoverEngine:
                     coil_floor = lo12_v if (0 < lo12_v <= lo6_v and (px - lo12_v) <= 0.95 * atr) else lo6_v
                     entry_raw = min(px - 0.18 * atr, max(min(coil_floor - 0.06 * atr, px - 0.18 * atr), px - 0.85 * atr))
                 elif stg_now in ("IGNITING_NOW", "REVERSAL_IGNITION"):
-                    entry_raw = max(px + 0.12 * atr, min(px + 0.34 * atr, ema9_v))
+                    entry_raw = max(px + 0.16 * atr, min(px + 0.58 * atr, ema9_v))
                 elif stg_now == "CONTINUOUS_TREND":
                     entry_raw = max(px + 0.18 * atr, min(px + 0.52 * atr, ema9_v))
                 else:
@@ -3336,13 +3422,15 @@ class MarketDirectionalMoverEngine:
             k5_cur_p = float(mc.get("k_chg_5m_cur", disp_5m) or 0.0)
             stretch_p = abs(float(mc.get("ema21_stretch_atr", 0.0) or 0.0))
             rsi5_p = float(mc.get("rsi_5m", 50.0) or 50.0)
+            climax_5m_cap = 2.20 if qvol_row >= 30_000_000.0 else 1.95
             not_late_climax_p = not (
                 st_type_now in ("BREAKOUT_IGNITION_LONG", "BREAKDOWN_IGNITION_SHORT")
                 and (
-                    abs(disp_5m) >= 2.65
-                    or stretch_p >= 2.05
-                    or (is_long and rsi5_p >= 74.0)
-                    or ((not is_long) and rsi5_p <= 26.0)
+                    abs(disp_5m) >= climax_5m_cap
+                    or stretch_p >= 1.60
+                    or bool(mc.get("two_sided_whipsaw_bar"))
+                    or (is_long and rsi5_p >= 70.5)
+                    or ((not is_long) and rsi5_p <= 29.5)
                 )
             )
             coil_break_trigger_ok = (
@@ -3397,8 +3485,26 @@ class MarketDirectionalMoverEngine:
                         and k5_cur_p <= -0.05
                         and int(verdict["score"]) >= 84
                     )
+            elif st_type_now == "BREAKOUT_IGNITION_LONG":
+                clv_ok_brk_l = ("clv_last" not in mc) or float(mc.get("clv_last", 0.65) or 0.65) >= 0.58
+                brk_or_oi_l = bool(mc.get("breakout_up_12")) or oi15_row >= 0.55 or qvol_row == 0.0
+                trend_pullback_regime_ok = bool(
+                    disp_tb >= 54.0
+                    and clv_ok_brk_l
+                    and brk_or_oi_l
+                    and (sym in ("BTCUSDT", "ETHUSDT") or rs15_row >= 0.25)
+                    and (not soft_bear_pullback or (rs15_row >= 0.60 and int(verdict["score"]) >= 85))
+                )
             elif st_type_now == "BREAKDOWN_IGNITION_SHORT":
-                trend_pullback_regime_ok = bool(disp_tb <= 45.8 and (sym in ("BTCUSDT", "ETHUSDT") or rs15_row <= -0.25))
+                clv_ok_brk_s = ("clv_last" not in mc) or float(mc.get("clv_last", 0.35) or 0.35) <= 0.42
+                brk_or_oi_s = bool(mc.get("breakout_down_12")) or oi15_row >= 0.55 or qvol_row == 0.0
+                trend_pullback_regime_ok = bool(
+                    disp_tb <= 45.8
+                    and clv_ok_brk_s
+                    and brk_or_oi_s
+                    and (sym in ("BTCUSDT", "ETHUSDT") or rs15_row <= -0.25)
+                    and (not soft_bull_bounce or (rs15_row <= -0.60 and int(verdict["score"]) >= 85))
+                )
 
             if is_flat_pre_coil:
                 min_pure_score = 87
