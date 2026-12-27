@@ -201,7 +201,7 @@
         longBox.parentElement.parentElement.insertBefore(guardStrip, longBox.parentElement.parentElement.firstChild);
       }
       const pureBannerTag = this.pureOnly
-        ? ` • <span style="color:#0ecb81;font-weight:700">🎯 CONFIRMED FUTURES ($2M+ • Flat Pre-Coils Excluded / Stop-Trigger Only)</span>`
+        ? ` • <span style="color:#0ecb81;font-weight:700">🎯 v6.1 WAVE-1 &amp; LIQUID CONFIRMED FUTURES ($2M+ • 4H Guarded • +0.20R Runner Lock)</span>`
         : ` • <span style="color:#f0b90b">⚠️ Raw Uncurated Discovery</span>`;
       if (guardStrip) {
         const mg = this.payload.market_guard || {};

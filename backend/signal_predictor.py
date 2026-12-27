@@ -1655,8 +1655,26 @@ class MarketSignalPredictor:
         trend_4h_15 = str((macro or {}).get("trend_4h", "RANGE"))
         bias_1d_15 = str((macro or {}).get("bias_1d", "NEUTRAL"))
         oi_wash_15 = str(dv_15.get("oi_washout_regime", "NEUTRAL"))
+        now_15_cd_ms = int(time.time() * 1000)
+        if any(
+            k in archetype.upper() for k in ("SWEEP", "CAPITULATION", "REVERSAL", "SPRING", "UTAD")
+        ) and self._is_on_recent_reversal_stop_cooldown(symbol, side, timeframe, now_15_cd_ms):
+            return
         if archetype == "🌱 CAPITULATION REVERSAL LONG":
-            if not has_bull_confirm or summary.get("trend") == "DOWNTREND":
+            # v6.1: Stop repeat bleeding-laggard knife-catching (e.g. MOVEUSDT 0W-2L): require A+/70.5%+, real BOS/Spring, & non-collapsing RS!
+            rs_cap_15 = float((macro or {}).get("rs_vs_btc_pct", 0.0) or 0.0)
+            wr_loc_cap = struct_15.get("whale_reversals") or {}
+            has_cap_spring = has_bull_bos_15 or (
+                str(wr_loc_cap.get("signal", "")) == "BOTTOM_REVERSAL" and int(wr_loc_cap.get("score", 0) or 0) >= 76
+            )
+            if (
+                not has_bull_confirm
+                or not has_cap_spring
+                or summary.get("trend") == "DOWNTREND"
+                or (trend_4h_15 == "DOWNTREND" and oi_wash_15 not in ("OI_FLUSH_WASHOUT", "CAPITULATION_BOTTOM_CONFIRMED"))
+                or (pred.get("grade") != "A+" and float(pred.get("win_prob_pct", 0.0)) < 70.5)
+                or rs_cap_15 < -0.85
+            ):
                 return
         if archetype == "💎 90D BOTTOM REVERSAL LONG":
             # Require actual closed BOS/CHoCH ↑ + non-downtrend 4H, AND cap concurrent 90D base signals to max 2 so slow bases never flood 7/10 slots!
@@ -2118,6 +2136,27 @@ class MarketSignalPredictor:
         self._step_single_signal(record, live_price, now_ms)
         self.signals[sig_id] = record
 
+    def _is_on_recent_reversal_stop_cooldown(
+        self,
+        symbol: str,
+        side: str,
+        timeframe: str,
+        now_ms: int,
+        cooldown_ms: int = 180 * 60 * 1000,
+    ) -> bool:
+        """Block re-firing counter-trend sweep/reversal knife catches on the same (symbol, side, timeframe) for 3h after a stop-out."""
+        for s_old in self.signals.values():
+            if (
+                s_old.get("symbol") == symbol
+                and s_old.get("side") == side
+                and s_old.get("timeframe") == timeframe
+                and s_old.get("lifecycle") in ("STOPPED", "THESIS_ABORT")
+            ):
+                res_t = int(s_old.get("resolved_ms") or s_old.get("updated_ms") or 0)
+                if res_t > 0 and 0 <= (now_ms - res_t) < cooldown_ms:
+                    return True
+        return False
+
     def _maybe_register_scalp_signal(
         self,
         symbol: str,
@@ -2322,11 +2361,42 @@ class MarketSignalPredictor:
             if liq_draw == "SHORT_LIQ_MAGNET_UP" and not sl_prot_5m and sq_phase_5m not in ("FIRING_LONG_SQUEEZE", "GETTING_READY_SHORT"):
                 return
 
-        # Hygiene Gate 3 (v4.4): Require closed-candle Bear BOS/CHoCH + HTF alignment on 5m SHORT top-fades
+        # Hygiene Gate 3 (v4.4 + v6.1): Require closed-candle BOS/CHoCH + reclaim confirmation on counter-trend 5m sweeps & top-fades
         has_bear_bos_5m = any(x.get("direction") in ("SHORT", "BEAR") for x in st5_struct.get("bos_choch", [])[-2:])
+        has_bull_bos_5m = any(x.get("direction") in ("LONG", "BULL") for x in st5_struct.get("bos_choch", [])[-2:])
         has_bull_struct = any(x.get("direction") in ("LONG", "BULL") for x in (st5_struct.get("sweeps", [])[-2:] + st5_struct.get("bos_choch", [])[-2:]))
         trend_4h_5m = str((macro or {}).get("trend_4h", "RANGE"))
         bias_1d_5m = str((macro or {}).get("bias_1d", "NEUTRAL"))
+        now_5m_cd_ms = int(time.time() * 1000)
+        if any(
+            k in archetype_5m.upper() for k in ("SWEEP", "REVERSAL", "SPRING", "UTAD")
+        ) and self._is_on_recent_reversal_stop_cooldown(symbol, side, "5m", now_5m_cd_ms):
+            return
+        if side == "LONG" and archetype_5m in ("4H/1D ZONE LIQ SWEEP", "LIQUIDITY SWEEP REVERSAL"):
+            # v6.1: Cure 3W-9L (-4.15R) 5m LONG sweep knife-catching — block laggards & require closed BOS or >=76 Spring + green reclaim bar!
+            rs_val_5m_swp = float((macro or {}).get("rs_vs_btc_pct", 0.0) or 0.0)
+            if rs_val_5m_swp < -0.65:
+                return
+            if s5.get("ema_alignment") == "BEAR" or trend_4h_5m == "DOWNTREND":
+                green_reclaim_5m = (
+                    len(k5m) < 2
+                    or float(k5m[-1].get("close", 0.0)) >= float(k5m[-1].get("open", 0.0))
+                    or float(k5m[-2].get("close", 0.0)) > float(k5m[-2].get("open", 0.0))
+                )
+                if not green_reclaim_5m or not (has_bull_bos_5m or (wr_5m_sig == "BOTTOM_REVERSAL" and wr_5m_sc >= 76)):
+                    return
+        elif side == "SHORT" and archetype_5m in ("4H/1D ZONE LIQ SWEEP", "LIQUIDITY SWEEP REVERSAL"):
+            rs_val_5m_swp = float((macro or {}).get("rs_vs_btc_pct", 0.0) or 0.0)
+            if rs_val_5m_swp > 0.65:
+                return
+            if s5.get("ema_alignment") == "BULL" or trend_4h_5m == "UPTREND":
+                red_reject_5m = (
+                    len(k5m) < 2
+                    or float(k5m[-1].get("close", 0.0)) <= float(k5m[-1].get("open", 0.0))
+                    or float(k5m[-2].get("close", 0.0)) < float(k5m[-2].get("open", 0.0))
+                )
+                if not red_reject_5m or not (has_bear_bos_5m or (wr_5m_sig == "TOP_REVERSAL" and wr_5m_sc >= 76)):
+                    return
         if side == "SHORT":
             if sq_phase_5m == "EXHAUSTED_UP_SHORT_NEXT" and (not has_bear_bos_5m or (trend_4h_5m != "DOWNTREND" and wr_5m_sc < 82)):
                 return
