@@ -89,15 +89,26 @@ def parse_ws_kline(k: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _fmt_clean_price(px: float) -> str:
+    if px >= 1000.0:
+        return f"{px:,.2f}"
+    if px >= 1.0:
+        return f"{px:.4f}".rstrip("0").rstrip(".")
+    if px >= 0.001:
+        return f"{px:.6f}".rstrip("0").rstrip(".")
+    return f"{px:.9f}".rstrip("0").rstrip(".")
+
+
 def compute_trapped_oi_and_washout(
     hist_15m: List[Dict[str, Any]],
     oi_delta_15m_pct: float,
     oi_delta_1h_pct: float,
+    live_price: float = 0.0,
 ) -> Dict[str, Any]:
     """
-    Whale-Brain v3.3 Detector:
+    Whale-Brain v3.3/v6.0 Detector:
       1) Finds the exact price (`trapped_oi_price`) where heavy new Open Interest piled in over the last 3h
-         and checks if those leveraged traders are now underwater (>= 0.55% offside).
+         and checks if those leveraged traders are now underwater (>= 0.55% offside vs live price).
       2) Classifies `oi_washout_regime` (`OI_FLUSH_WASHOUT` vs `OI_STILL_INFLATING`) to block premature knife-catching.
     """
     trapped_regime = "NONE"
@@ -113,7 +124,8 @@ def compute_trapped_oi_and_washout(
             valid_pts.append((c, v, v / c))
 
     if len(valid_pts) >= 3:
-        cur_c, cur_v, cur_px = valid_pts[-1]
+        cur_c, cur_v, hist_px = valid_pts[-1]
+        cur_px = live_price if live_price > 0 else hist_px
         best_surge_pct = 0.0
         best_px = 0.0
         best_usd = 0.0
@@ -137,16 +149,17 @@ def compute_trapped_oi_and_washout(
 
         if best_px > 0 and cur_px > 0:
             usd_tag = f"${best_usd / 1e6:.1f}M" if best_usd >= 1_000_000 else f"${best_usd / 1e3:.0f}K"
+            px_str = _fmt_clean_price(best_px)
             if cur_px <= best_px * 0.9945:
                 trapped_regime = "TRAPPED_LONGS_UNDERWATER"
                 trapped_px = round(best_px, 8)
                 trapped_usd = round(best_usd, 2)
-                trapped_lbl = f"🪤 Trapped Longs @ {best_px:.5g} ({usd_tag} OI underwater)"
+                trapped_lbl = f"🪤 Trapped Longs @ {px_str} ({usd_tag} OI underwater)"
             elif cur_px >= best_px * 1.0055:
                 trapped_regime = "TRAPPED_SHORTS_UNDERWATER"
                 trapped_px = round(best_px, 8)
                 trapped_usd = round(best_usd, 2)
-                trapped_lbl = f"🪤 Trapped Shorts @ {best_px:.5g} ({usd_tag} OI underwater)"
+                trapped_lbl = f"🪤 Trapped Shorts @ {px_str} ({usd_tag} OI underwater)"
 
     if oi_delta_1h_pct <= -2.2 or oi_delta_15m_pct <= -1.2:
         washout_regime = "OI_FLUSH_WASHOUT"
@@ -465,10 +478,12 @@ class BinanceFuturesClient:
         oi_hist_5m_task = self._get(
             "/futures/data/openInterestHist",
             params={"symbol": sym, "period": "5m", "limit": 3},
+            allow_when_heavy=include_deep_capital,
         )
         oi_hist_1d_task = self._get(
             "/futures/data/openInterestHist",
             params={"symbol": sym, "period": "1d", "limit": 30},
+            allow_when_heavy=include_deep_capital,
         )
         taker_task = self._get(
             "/futures/data/takerlongshortRatio",
@@ -499,29 +514,44 @@ class BinanceFuturesClient:
         oi_delta_1h_pct = 0.0
         oi_delta_1h_usd = 0.0
         hist = results[1] if isinstance(results[1], list) else []
+        now_ms_oi = int(now * 1000)
+        implied_px_1h = 0.0
         if hist:
             latest_val = float(hist[-1].get("sumOpenInterestValue", 0.0) or 0.0)
             latest_coins = float(hist[-1].get("sumOpenInterest", oi_coins) or oi_coins)
-            oi_usdt = latest_val
+            last_hist_ts = int(hist[-1].get("timestamp", 0) or 0)
+            implied_px_1h = (latest_val / latest_coins) if (latest_coins > 0 and latest_val > 0) else 0.0
+            if oi_coins > 0 and implied_px_1h > 0:
+                oi_usdt = oi_coins * implied_px_1h
+            else:
+                oi_usdt = latest_val
             if oi_coins <= 0:
                 oi_coins = latest_coins
-            if len(hist) >= 2:
-                prev_15m = float(hist[-2].get("sumOpenInterest", 0.0) or 0.0)
-                if prev_15m > 0:
-                    oi_delta_15m_pct = ((latest_coins - prev_15m) / prev_15m) * 100.0
-            idx_1h = max(0, len(hist) - 5)
+            # v6.0: Compare live `oi_coins` against most recent 15m/1h anchor so intra-bar flushes/surges show immediately!
+            live_is_newer = oi_coins > 0 and last_hist_ts > 0 and (now_ms_oi - last_hist_ts) >= 180_000
+            cur_15m_c = oi_coins if live_is_newer else latest_coins
+            if live_is_newer:
+                ref_15m = latest_coins
+            elif len(hist) >= 2:
+                ref_15m = float(hist[-2].get("sumOpenInterest", 0.0) or 0.0)
+            else:
+                ref_15m = 0.0
+            if ref_15m > 0:
+                oi_delta_15m_pct = ((cur_15m_c - ref_15m) / ref_15m) * 100.0
+            idx_1h = max(0, len(hist) - (4 if live_is_newer else 5))
             prev_1h = float(hist[idx_1h].get("sumOpenInterest", 0.0) or 0.0)
-            implied_px_1h = (latest_val / latest_coins) if (latest_coins > 0 and latest_val > 0) else 0.0
             if prev_1h > 0:
-                oi_delta_1h_pct = ((latest_coins - prev_1h) / prev_1h) * 100.0
+                oi_delta_1h_pct = ((cur_15m_c - prev_1h) / prev_1h) * 100.0
                 if implied_px_1h > 0:
                     # Price-neutral capital flow ($) so % and $ always share the exact same sign!
-                    oi_delta_1h_usd = (latest_coins - prev_1h) * implied_px_1h
+                    oi_delta_1h_usd = (cur_15m_c - prev_1h) * implied_px_1h
 
         hist_5m = results[3] if isinstance(results[3], list) else []
         if len(hist_5m) >= 2:
-            c5_now = float(hist_5m[-1].get("sumOpenInterest", 0.0) or 0.0)
-            c5_prev = float(hist_5m[-2].get("sumOpenInterest", 0.0) or 0.0)
+            c5_last = float(hist_5m[-1].get("sumOpenInterest", 0.0) or 0.0)
+            ts5_last = int(hist_5m[-1].get("timestamp", 0) or 0)
+            c5_now = oi_coins if (oi_coins > 0 and ts5_last > 0 and (now_ms_oi - ts5_last) >= 90_000) else c5_last
+            c5_prev = c5_last if (c5_now != c5_last and c5_last > 0) else float(hist_5m[-2].get("sumOpenInterest", 0.0) or 0.0)
             if c5_prev > 0:
                 oi_delta_5m_pct = ((c5_now - c5_prev) / c5_prev) * 100.0
             if oi_usdt <= 0:
@@ -538,9 +568,13 @@ class BinanceFuturesClient:
         oi_30d_low_usd = oi_usdt
         hist_1d = results[4] if isinstance(results[4], list) else []
         if hist_1d:
-            # Filter (val, coin) pairs together so indices always refer to the exact same date
+            # Filter (val, coin, ts_ms) tuples together so indices always refer to the exact same date
             pairs_1d = [
-                (float(x.get("sumOpenInterestValue", 0.0) or 0.0), float(x.get("sumOpenInterest", 0.0) or 0.0))
+                (
+                    float(x.get("sumOpenInterestValue", 0.0) or 0.0),
+                    float(x.get("sumOpenInterest", 0.0) or 0.0),
+                    int(x.get("timestamp", 0) or 0),
+                )
                 for x in hist_1d
                 if float(x.get("sumOpenInterestValue", 0.0) or 0.0) > 0 and float(x.get("sumOpenInterest", 0.0) or 0.0) > 0
             ]
@@ -552,19 +586,29 @@ class BinanceFuturesClient:
             if oi_usdt <= 0 and cur_val > 0:
                 oi_usdt = cur_val
             if len(pairs_1d) >= 2 and cur_c > 0:
-                p24_v, p24_c = pairs_1d[-2]
-                oi_delta_24h_pct = ((cur_c - p24_c) / p24_c) * 100.0
-                oi_delta_24h_usd = (cur_c - p24_c) * implied_px if implied_px > 0 else (cur_val - p24_v)
+                p_today_v, p_today_c, ts_today = pairs_1d[-1]
+                p_yest_v, p_yest_c, _ = pairs_1d[-2]
+                if ts_today > 0 and now_ms_oi >= ts_today:
+                    # v6.0 True Rolling 24H Interpolation between today 00:00 UTC and yesterday 00:00 UTC (fixes 48h off-by-one!)
+                    age_h = min(24.0, max(0.0, (now_ms_oi - ts_today) / 3_600_000.0))
+                    w_yest = (24.0 - age_h) / 24.0
+                    p24_c = (1.0 - w_yest) * p_today_c + w_yest * p_yest_c
+                    p24_v = (1.0 - w_yest) * p_today_v + w_yest * p_yest_v
+                else:
+                    p24_v, p24_c = p_yest_v, p_yest_c
+                if p24_c > 0:
+                    oi_delta_24h_pct = ((cur_c - p24_c) / p24_c) * 100.0
+                    oi_delta_24h_usd = (cur_c - p24_c) * implied_px if implied_px > 0 else (cur_val - p24_v)
             if len(pairs_1d) >= 8 and cur_c > 0:
-                p7_v, p7_c = pairs_1d[-8]
+                p7_v, p7_c, _ = pairs_1d[-8]
                 oi_delta_7d_pct = ((cur_c - p7_c) / p7_c) * 100.0
                 oi_delta_7d_usd = (cur_c - p7_c) * implied_px if implied_px > 0 else (cur_val - p7_v)
             elif len(pairs_1d) == 7 and cur_c > 0:
-                p7_v, p7_c = pairs_1d[0]
+                p7_v, p7_c, _ = pairs_1d[0]
                 oi_delta_7d_pct = ((cur_c - p7_c) / p7_c) * 100.0
                 oi_delta_7d_usd = (cur_c - p7_c) * implied_px if implied_px > 0 else (cur_val - p7_v)
             if len(pairs_1d) >= 3 and cur_c > 0:
-                p30_v, p30_c = pairs_1d[0]
+                p30_v, p30_c, _ = pairs_1d[0]
                 oi_delta_30d_pct = ((cur_c - p30_c) / p30_c) * 100.0
                 oi_30d_high_usd = max(max(vals_1d), cur_val)
                 oi_30d_low_usd = min(min(vals_1d), cur_val)
@@ -644,9 +688,15 @@ class BinanceFuturesClient:
                 spot_perp_regime = "SPOT_LED_DUMP"
                 spot_perp_label = f"🔴 Spot+Perp Synced Selling ({100 - spot_buy_pct_1h:.0f}% Sellers)"
 
-        whale_oi_intel = compute_trapped_oi_and_washout(hist, oi_delta_15m_pct, oi_delta_1h_pct)
+        whale_oi_intel = compute_trapped_oi_and_washout(
+            hist,
+            oi_delta_15m_pct,
+            oi_delta_1h_pct,
+            live_price=implied_px_1h,
+        )
 
         snapshot: Dict[str, Any] = {
+            "funding_interval_hours": self.get_symbol_funding_interval(sym),
             "open_interest_coins": oi_coins,
             "open_interest_usdt": round(oi_usdt, 2),
             "oi_delta_5m_pct": round(oi_delta_5m_pct, 3),
@@ -768,9 +818,12 @@ class BinanceFuturesClient:
                     "spot": spot_info,
                 }
             )
-            self._deep_cap_cache[sym] = (now, snapshot)
+            # Only cache deep capital if core 1d/15m OI history didn't fail under transient throttle
+            if not isinstance(results[1], Exception) and not isinstance(results[4], Exception):
+                self._deep_cap_cache[sym] = (now, snapshot)
 
-        self._deriv_cache[sym] = (now, snapshot)
+        if not isinstance(results[1], Exception):
+            self._deriv_cache[sym] = (now, snapshot)
         return snapshot
 
     async def _get_cached_ls_ratios(self, symbol: str) -> Dict[str, Any]:
@@ -812,8 +865,21 @@ class BinanceFuturesClient:
             pass
         return out
 
-    async def _resolve_spot_symbol(self, futures_symbol: str) -> Optional[str]:
-        """Resolve Futures symbol (including 1000PEPEUSDT -> PEPEUSDT) against cached Binance Spot exchangeInfo."""
+    @staticmethod
+    def _extract_contract_multiplier(sym: str) -> Tuple[str, float]:
+        for pfx, mult in (
+            ("1000000", 1_000_000.0),
+            ("100000", 100_000.0),
+            ("10000", 10_000.0),
+            ("1000", 1_000.0),
+            ("1M", 1_000_000.0),
+        ):
+            if sym.startswith(pfx) and len(sym) > len(pfx) + 4 and sym not in ("1000SATSUSDT",):
+                return sym[len(pfx) :], mult
+        return sym, 1.0
+
+    async def _resolve_spot_symbol_and_scale(self, futures_symbol: str) -> Tuple[Optional[str], float]:
+        """Resolve Futures symbol (e.g. 1000PEPEUSDT -> ('PEPEUSDT', 1000.0)) against cached Binance Spot exchangeInfo."""
         sym = futures_symbol.upper()
         now = time.time()
         if self._spot_symbols is None or (now - self._spot_symbols_ts) > 21600.0:
@@ -835,13 +901,18 @@ class BinanceFuturesClient:
                                 self._spot_symbols_ts = now
                 except Exception:
                     pass
+        stripped, mult = self._extract_contract_multiplier(sym)
         if self._spot_symbols:
             if sym in self._spot_symbols:
-                return sym
-            if sym.startswith("1000") and sym[4:] in self._spot_symbols:
-                return sym[4:]
-            return None
-        return sym[4:] if (sym.startswith("1000") and sym not in ("1000SATSUSDT",)) else sym
+                return sym, 1.0
+            if mult > 1.0 and stripped in self._spot_symbols:
+                return stripped, mult
+            return None, 1.0
+        return (stripped, mult) if mult > 1.0 else (sym, 1.0)
+
+    async def _resolve_spot_symbol(self, futures_symbol: str) -> Optional[str]:
+        spot_sym, _ = await self._resolve_spot_symbol_and_scale(futures_symbol)
+        return spot_sym
 
     async def _fetch_spot_1h_flow_safe(self, symbol: str) -> Dict[str, Any]:
         """Fetch Binance Spot 1H Taker Buy/Sell CVD % on 4 CLOSED 15m bars (aligned with Perp takerlongshortRatio)."""
@@ -889,10 +960,10 @@ class BinanceFuturesClient:
             return {"has_spot_flow": False, "spot_buy_pct_1h": 50.0}
 
     async def _fetch_spot_24h_safe(self, symbol: str) -> Dict[str, Any]:
-        """Fetch live Spot 24h capital volume for the same base asset if listed on Binance Spot."""
+        """Fetch live Spot 24h capital volume & contract-scaled Spot price if listed on Binance Spot."""
         if time.time() < self._spot_rate_limit_until:
             return {"has_spot": False, "spot_volume_24h_usd": 0.0}
-        spot_sym = await self._resolve_spot_symbol(symbol)
+        spot_sym, scale_mult = await self._resolve_spot_symbol_and_scale(symbol)
         if not spot_sym:
             return {"has_spot": False, "spot_volume_24h_usd": 0.0}
         try:
@@ -903,20 +974,35 @@ class BinanceFuturesClient:
                     if resp.status != 200:
                         return {"has_spot": False, "spot_volume_24h_usd": 0.0}
                     d = await resp.json()
+                    raw_spot_px = float(d.get("lastPrice", 0.0) or 0.0)
                     return {
                         "has_spot": True,
-                        "spot_price": float(d.get("lastPrice", 0.0) or 0.0),
+                        "spot_price": raw_spot_px * scale_mult,
+                        "spot_raw_price": raw_spot_px,
+                        "spot_scale_mult": scale_mult,
                         "spot_volume_24h_usd": round(float(d.get("quoteVolume", 0.0) or 0.0), 2),
                         "spot_trades_24h": int(d.get("count", 0) or 0),
                     }
         except Exception:
             return {"has_spot": False, "spot_volume_24h_usd": 0.0}
 
-    async def get_orderbook_snapshot(self, symbol: str, limit: int = 50) -> Dict[str, Any]:
-        """Fetch Top-50 depth (same 2 API weight as limit=10/20) + 5bps-bucketed resting Whale Bid/Ask Walls."""
+    async def get_orderbook_snapshot(self, symbol: str, limit: int = 500) -> Dict[str, Any]:
+        """
+        Fetch deep orderbook (default 500 levels, cached 12s, covering +-1.5% depth on BTC/ETH & alts)
+        + Top-10 OBI + 5bps-bucketed resting Whale Bid/Ask Walls.
+        """
         sym = symbol.upper()
         req_lim = int(limit)
-        eff_lim = max(5, min(50, req_lim))
+        valid_bins = (5, 10, 20, 50, 100, 500, 1000)
+        eff_lim = next((b for b in valid_bins if b >= req_lim), 500)
+        now = time.time()
+        ob_cache: Dict[Tuple[str, int], Tuple[float, Dict[str, Any]]] = getattr(self, "_ob_snap_cache", {})
+        if not hasattr(self, "_ob_snap_cache"):
+            self._ob_snap_cache = ob_cache
+        if eff_lim >= 100:
+            hit = ob_cache.get((sym, eff_lim))
+            if hit and (now - hit[0]) < 12.0:
+                return hit[1]
         dp = await self._get("/fapi/v1/depth", params={"symbol": sym, "limit": eff_lim}, allow_when_heavy=True)
 
         bids_all: List[Tuple[float, float]] = []
@@ -958,21 +1044,33 @@ class BinanceFuturesClient:
         max_ask_wall = max(sig_ask_walls, key=lambda x: x["usd"]) if sig_ask_walls else (
             {"price": round(max_ask_pair[0], 8), "usd": round(max_ask_pair[1], 2)} if max_ask_pair else None
         )
-        obi_slice = min(req_lim, 10)
+        obi_slice = min(eff_lim, 10)
+        bid_10_u = sum(p * q for p, q in bids_all[:obi_slice])
+        ask_10_u = sum(p * q for p, q in asks_all[:obi_slice])
+        tot_10_u = bid_10_u + ask_10_u
+        obi_val = round(((bid_10_u - ask_10_u) / tot_10_u), 4) if tot_10_u > 0 else 0.0
+        obi_state = "BID_WALL" if obi_val >= 0.25 else ("ASK_WALL" if obi_val <= -0.25 else "BALANCED")
 
-        return {
+        res_ob = {
             "best_bid": best_bid,
             "best_ask": best_ask,
+            "obi": obi_val,
+            "obi_state": obi_state,
+            "bid_10_usd": round(bid_10_u, 2),
+            "ask_10_usd": round(ask_10_u, 2),
             "bids": bids_all[:obi_slice],
             "asks": asks_all[:obi_slice],
-            "bids_full": bids_all,
-            "asks_full": asks_all,
+            "bids_full": bids_all[:100],
+            "asks_full": asks_all[:100],
             "median_level_usd": round(med_u, 2),
             "significant_bid_walls": sig_bid_walls,
             "significant_ask_walls": sig_ask_walls,
             "largest_bid_wall": max_bid_wall,
             "largest_ask_wall": max_ask_wall,
         }
+        if eff_lim >= 100 and (bids_all or asks_all):
+            ob_cache[(sym, eff_lim)] = (now, res_ob)
+        return res_ob
 
 
 async def connect_binance_stream(
@@ -1094,25 +1192,24 @@ class ActiveExecutionStream:
             sym_lower = self.symbol.lower()
             target_sym = self.symbol
             self._switch_evt.clear()
-            streams = f"{sym_lower}@kline_15m/{sym_lower}@kline_1h/{sym_lower}@markPrice@1s/{sym_lower}@aggTrade"
+            # v6.0: Tab 1 only subscribes to 15m/1h klines + 1s markPrice (zero 24/7 @aggTrade task churn; Tab 2 handles @aggTrade on-demand!)
+            streams = f"{sym_lower}@kline_15m/{sym_lower}@kline_1h/{sym_lower}@markPrice@1s"
             try:
                 session = await self.client.ensure_session()
                 ws, connected_url = await connect_binance_stream(session, streams)
                 logger.info("ActiveExecutionStream connected (%s) -> %s", target_sym, connected_url)
                 backoff = 1.0
+                sw_task = asyncio.create_task(self._switch_evt.wait())
                 try:
                     while not self._stop_evt.is_set() and not self._switch_evt.is_set():
                         recv_task = asyncio.create_task(ws.receive())
-                        sw_task = asyncio.create_task(self._switch_evt.wait())
                         done, pending = await asyncio.wait(
                             {recv_task, sw_task},
                             return_when=asyncio.FIRST_COMPLETED,
                         )
-                        for p in pending:
-                            p.cancel()
-                        if pending:
-                            await asyncio.gather(*pending, return_exceptions=True)
                         if sw_task in done:
+                            recv_task.cancel()
+                            await asyncio.gather(recv_task, return_exceptions=True)
                             break
                         msg = recv_task.result()
                         if msg.type == aiohttp.WSMsgType.TEXT:
@@ -1121,6 +1218,9 @@ class ActiveExecutionStream:
                         elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
                             break
                 finally:
+                    if not sw_task.done():
+                        sw_task.cancel()
+                        await asyncio.gather(sw_task, return_exceptions=True)
                     await ws.close()
             except asyncio.CancelledError:
                 break

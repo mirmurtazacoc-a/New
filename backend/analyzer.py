@@ -751,19 +751,25 @@ def detect_whale_reversals(
                     ask_absorption = (win_delta_sum <= 0.0) or (bar_delta < 0.0)
                     has_rejection = (upper_wick_r >= 0.36) or bear_engulf or (cl < op and (lvl - cl) >= 0.15 * atr_val)
                     if ask_absorption and has_rejection:
-                        sc = 56
+                        sc = 60
                         confs: List[str] = []
                         if trap_bars >= 2:
                             sc += 8
                             confs.append(f"{trap_bars}-Bar UTAD Trap")
                         else:
                             confs.append("Top SFP Sweep")
-                        if ask_absorption:
-                            sc += 10
+                        if win_delta_sum < 0.0 and bar_delta < 0.0:
+                            sc += 8
+                            confs.append("Strong Ask Absorption (-Delta)")
+                        else:
+                            sc += 4
                             confs.append("Ask Absorption (-Delta)")
-                        if win_rvol >= 1.6:
+                        if win_rvol >= 2.35:
                             sc += 7
                             confs.append(f"{win_rvol:.1f}x Climax Vol")
+                        elif win_rvol >= 1.95:
+                            sc += 3
+                            confs.append(f"{win_rvol:.1f}x Sweep Vol")
                         if upper_wick_r >= 0.42 or bear_engulf:
                             sc += 6
                             confs.append("Bearish Engulf" if bear_engulf else f"{int(upper_wick_r * 100)}% Rejection Wick")
@@ -859,19 +865,25 @@ def detect_whale_reversals(
                     bid_absorption = (win_delta_sum >= 0.0) or (bar_delta > 0.0)
                     has_reclaim = (lower_wick_r >= 0.36) or bull_engulf or (cl > op and (cl - lvl) >= 0.15 * atr_val)
                     if bid_absorption and has_reclaim:
-                        sc = 56
+                        sc = 60
                         confs = []
                         if trap_bars >= 2:
                             sc += 8
                             confs.append(f"{trap_bars}-Bar Wyckoff Spring")
                         else:
                             confs.append("Bottom SFP Sweep")
-                        if bid_absorption:
-                            sc += 10
+                        if win_delta_sum > 0.0 and bar_delta > 0.0:
+                            sc += 8
+                            confs.append("Strong Bid Absorption (+Delta)")
+                        else:
+                            sc += 4
                             confs.append("Bid Absorption (+Delta)")
-                        if win_rvol >= 1.6:
+                        if win_rvol >= 2.35:
                             sc += 7
                             confs.append(f"{win_rvol:.1f}x Flush Vol")
+                        elif win_rvol >= 1.95:
+                            sc += 3
+                            confs.append(f"{win_rvol:.1f}x Sweep Vol")
                         if lower_wick_r >= 0.42 or bull_engulf:
                             sc += 6
                             confs.append("Bullish Engulf" if bull_engulf else f"{int(lower_wick_r * 100)}% Reclaim Wick")
@@ -947,7 +959,24 @@ def detect_whale_reversals(
                 last_bot_i = i
                 events.append(matched_bot)
 
-    events = events[-6:]
+    # v6.0 Post-Signal Price Invalidation: retire any historical TOP/BOTTOM reversal whose invalidation_px was broken by subsequent bars!
+    n_c = len(candles)
+    valid_events: List[Dict[str, Any]] = []
+    for ev in events:
+        ev_idx = int(ev.get("index", 0))
+        inv_px = float(ev.get("invalidation_px") or 0.0)
+        if inv_px > 0 and ev_idx + 1 < n_c:
+            if ev["signal"] == "TOP_REVERSAL":
+                post_hi = max(float(candles[k]["high"]) for k in range(ev_idx + 1, n_c))
+                if post_hi >= inv_px:
+                    continue
+            elif ev["signal"] == "BOTTOM_REVERSAL":
+                post_lo = min(float(candles[k]["low"]) for k in range(ev_idx + 1, n_c))
+                if post_lo <= inv_px:
+                    continue
+        valid_events.append(ev)
+
+    events = valid_events[-6:]
     recent_active = [ev for ev in events if ev["bars_ago"] <= 5 and ev["score"] >= 68]
     active = max(recent_active, key=lambda e: (e["index"], e["score"])) if recent_active else None
     if not active:
@@ -982,7 +1011,12 @@ def enrich_whale_reversal_with_intel(
     """Enrich structural UTAD/Spring/Climax reversal with institutional derivatives, Spot-vs-Perp, OI washout & Top-50 walls."""
     rev = dict(base_rev or {})
     sig = str(rev.get("signal", "NONE"))
-    if sig not in ("TOP_REVERSAL", "BOTTOM_REVERSAL"):
+    inv_live = float(rev.get("invalidation_px") or 0.0)
+    if (
+        sig not in ("TOP_REVERSAL", "BOTTOM_REVERSAL")
+        or (sig == "TOP_REVERSAL" and inv_live > 0 and price >= inv_live)
+        or (sig == "BOTTOM_REVERSAL" and inv_live > 0 and price <= inv_live)
+    ):
         return {
             "signal": "NONE",
             "kind": "NONE",
@@ -1892,11 +1926,11 @@ def analyze_liquidity_map(
     short_pools = _cluster_stop_pools(unmitigated_sh, "SHORT_LIQ")
     long_pools = _cluster_stop_pools(unmitigated_sl, "LONG_LIQ")
 
-    # 3. Estimate Leveraged Liquidation Clusters (anchored to high-volume OI accumulation nodes & Session VWAP)
+    # 3. Estimate Leveraged Liquidation Clusters (anchored to high-volume OI accumulation nodes & full-day Session VWAP)
     recent_slice = min(n, 48 if timeframe in ("15m", "1h") else 60)
     sub_closes = closes[-recent_slice:]
     sub_vols = vols[-recent_slice:]
-    vwap_arr = compute_session_vwap(candles[-recent_slice:])
+    vwap_arr = compute_session_vwap(candles)
     session_vwap_px = float(vwap_arr[-1]) if len(vwap_arr) and not np.isnan(vwap_arr[-1]) else float(np.mean(sub_closes))
     vol_weights = np.maximum(sub_vols, 1e-9)
     vw_anchor = float(np.sum(sub_closes * vol_weights) / np.sum(vol_weights))
@@ -2118,6 +2152,28 @@ def analyze_timeframe(
     sweeps = detect_liquidity_sweeps(smc_candles, sh, sl, vol_sma20[: len(smc_candles)])
     bos_events, structure_trend = detect_bos_choch(smc_candles, sh, sl, confirm_bars=3)
     fvgs = detect_fvgs(smc_candles, max_zones=6)
+    # v6.0: Trim/retire FVGs mitigated >=75% by the live forming candle so snapshot & live kline_tick never 30s-flicker!
+    if smc_candles is not candles and fvgs:
+        live_c = candles[-1]
+        l_hi = float(live_c["high"])
+        l_lo = float(live_c["low"])
+        trimmed_fvgs: List[Dict[str, Any]] = []
+        for f in fvgs:
+            ft = float(f["top"])
+            fb = float(f["bottom"])
+            orig = max(float(f.get("orig_size") or (ft - fb)), 1e-12)
+            if f["direction"] == "BULL" and l_lo < ft:
+                nt = max(fb, min(ft, l_lo))
+                if (nt - fb) < 0.25 * orig:
+                    continue
+                f = {**f, "top": nt, "mid": (fb + nt) / 2.0, "orig_size": orig}
+            elif f["direction"] == "BEAR" and l_hi > fb:
+                nb = min(ft, max(fb, l_hi))
+                if (ft - nb) < 0.25 * orig:
+                    continue
+                f = {**f, "bottom": nb, "mid": (nb + ft) / 2.0, "orig_size": orig}
+            trimmed_fvgs.append(f)
+        fvgs = trimmed_fvgs
 
     if lightweight:
         ma7 = ma25 = ma99 = vwap = np.full(1, np.nan, dtype=float)
@@ -2148,12 +2204,44 @@ def analyze_timeframe(
     else:
         prior_vol_baseline = float(vol_sma20[-1]) if not np.isnan(vol_sma20[-1]) and vol_sma20[-1] > 0 else float(vols[-1])
     rvol_now = float(vols[-1]) / max(prior_vol_baseline, 1e-12)
-    # Also check just-closed bar RVOL so early seconds of a new 15m candle retain fresh breakout detection
+    # Also check just-closed bar RVOL & time-paced live RVOL so early seconds of a new candle never collapse to 0.02x
+    # AND pair `vol_spike_dir` strictly with the bar that produced the volume spike (fixes polarity inversion!)
     rvol_prev_closed = 0.0
     if len(vols) >= 23:
         prev_baseline = float(np.mean(vols[-22:-2]))
         rvol_prev_closed = float(vols[-2]) / max(prev_baseline, 1e-12)
-    effective_rvol = max(rvol_now, rvol_prev_closed)
+    is_forming_last = not bool(candles[-1].get("is_closed", True))
+    tf_sec = 3600.0 if str(timeframe).lower() == "1h" else (900.0 if str(timeframe).lower() == "15m" else 300.0)
+    paced_rvol_now = rvol_now
+    if is_forming_last:
+        b_open_s = float(candles[-1].get("time") or 0.0)
+        if b_open_s > 1e11:
+            b_open_s /= 1000.0
+        raw_elapsed = (time.time() - b_open_s) if b_open_s > 0 else tf_sec
+        if 0.0 <= raw_elapsed <= tf_sec * 1.15:
+            elapsed_s = raw_elapsed
+        else:
+            # Historical/replay bar with is_closed=False: infer elapsed fraction from raw RVOL
+            elapsed_s = max(5.0, min(tf_sec * 0.90, rvol_now * tf_sec))
+        if 45.0 <= elapsed_s < tf_sec:
+            paced_rvol_now = min(8.0, rvol_now / max(0.12, elapsed_s / tf_sec))
+        rvol_display = max(
+            paced_rvol_now if elapsed_s >= 45.0 else 0.0,
+            rvol_now,
+            rvol_prev_closed if (elapsed_s < tf_sec * 0.35 or rvol_now < 0.20) else 0.0,
+        )
+    else:
+        rvol_display = rvol_now
+    effective_rvol = max(rvol_now, paced_rvol_now if rvol_now >= 0.45 else 0.0, rvol_prev_closed)
+    vol_spike_flag = bool(effective_rvol >= 2.5)
+    vol_spike_dir = "NONE"
+    if vol_spike_flag:
+        if rvol_now >= 2.5 or (paced_rvol_now >= 2.5 and rvol_now >= 0.45):
+            vol_spike_dir = "BULL" if float(candles[-1]["close"]) >= float(candles[-1]["open"]) else "BEAR"
+        elif len(candles) >= 2 and rvol_prev_closed >= 2.5:
+            vol_spike_dir = "BULL" if float(candles[-2]["close"]) >= float(candles[-2]["open"]) else "BEAR"
+        else:
+            vol_spike_dir = "BULL" if bar_change_pct >= 0 else "BEAR"
     atr_pct = (atr_now / max(last_close, 1e-12)) * 100.0
 
     # Pre-Breakout Volatility Compression / Coil Detector (predicts expansion BEFORE the move!)
@@ -2199,7 +2287,8 @@ def analyze_timeframe(
         if lightweight
         else compute_session_vwap_bands(candles)
     )
-    adx_chop = compute_adx_and_chop(highs, lows, closes, period=14)
+    n_smc = len(smc_candles)
+    adx_chop = compute_adx_and_chop(highs[:n_smc], lows[:n_smc], closes[:n_smc], period=14)
     # Event-Anchored VWAP (AVWAP) from the most recent major structural swing pivot
     anchor_pivs = sorted(sh[-2:] + sl[-2:], key=lambda p: int(p["index"]))
     avwap_val = compute_anchored_vwap(candles, int(anchor_pivs[-1]["index"])) if anchor_pivs else None
@@ -2263,9 +2352,11 @@ def analyze_timeframe(
             "rsi14": 50.0 if np.isnan(rsi14[-1]) else round(float(rsi14[-1]), 2),
             "atr14": atr_now,
             "atr_pct": round(atr_pct, 3),
-            "rvol": round(rvol_now, 2),
+            "rvol": round(rvol_display, 2),
+            "rvol_raw": round(rvol_now, 2),
             "effective_rvol": round(effective_rvol, 2),
-            "vol_spike": bool(effective_rvol >= 2.5),
+            "vol_spike": vol_spike_flag,
+            "vol_spike_dir": vol_spike_dir,
             "local_breakout": local_breakout,
             "coil_squeeze": coil_squeeze,
             "bbw_pct": bbw_pct,
@@ -2366,14 +2457,18 @@ def analyze_90d_cycle_and_bottoms(
             high_90d = float(d_high_bar["high"])
             high_ts = _bar_ms(d_high_bar) or high_ts
 
+    if px > 0:
+        low_90d = min(low_90d, px)
+        high_90d = max(high_90d, px)
+
     days_since_low = round(max(0.0, (now_ms - low_ts) / 86_400_000.0), 1)
     days_since_high = round(max(0.0, (now_ms - high_ts) / 86_400_000.0), 1)
 
     # 30-day & 7-day sub-cycles
     src_30d = k4[-180:] if len(k4) >= 18 else k1d[-30:]
     src_7d = k4[-42:] if len(k4) >= 6 else k1d[-7:]
-    low_30d = float(min(float(c["low"]) for c in src_30d)) if src_30d else low_90d
-    high_30d = float(max(float(c["high"]) for c in src_30d)) if src_30d else high_90d
+    low_30d = min(px, float(min(float(c["low"]) for c in src_30d))) if (src_30d and px > 0) else (float(min(float(c["low"]) for c in src_30d)) if src_30d else low_90d)
+    high_30d = max(px, float(max(float(c["high"]) for c in src_30d))) if (src_30d and px > 0) else (float(max(float(c["high"]) for c in src_30d)) if src_30d else high_90d)
     low_7d = float(min(float(c["low"]) for c in src_7d)) if src_7d else low_30d
     high_7d = float(max(float(c["high"]) for c in src_7d)) if src_7d else high_30d
 
@@ -2531,7 +2626,8 @@ def analyze_90d_cycle_and_bottoms(
             ma7_4h = float(m7[-1])
         if not np.isnan(m25[-1]):
             ma25_4h = float(m25[-1])
-        chg_12h_pct = (px - float(c4[-4])) / max(float(c4[-4]), 1e-12) * 100.0
+        ref_12h = float(k4[-4].get("open", c4[-4])) if len(k4) >= 4 else float(c4[0])
+        chg_12h_pct = (px - ref_12h) / max(ref_12h, 1e-12) * 100.0
         recent_swing_low = float(np.min(l4[-36:])) if len(l4) >= 36 else float(np.min(l4))
         # Higher low in last 3 bars vs prior 12-bar swing low
         if len(l4) >= 15:
@@ -2548,8 +2644,12 @@ def analyze_90d_cycle_and_bottoms(
     capital_inflow_bull = oi_d24 >= 2.0 or oi_d1h >= 0.8 or taker_r >= 1.05 or sm_bias in ("WHALES_LONG_VS_CROWD", "WHALES_NET_LONG")
     turning_up_now = (px >= ma7_4h and chg_12h_pct >= 0.6) or higher_low_turn or (px > ma25_4h and chg_12h_pct > 0)
 
+    range_90d_pct = (rng_90 / max(low_90d, 1e-12)) * 100.0
+    max_floor_dist_pct = min(11.0, max(2.5, range_90d_pct * 0.30))
     near_accum_floor = bool(
-        accumulation_floor and -2.5 <= float(accumulation_floor["distance_pct"]) <= 12.5
+        cycle_pos_90d <= 45.0
+        and accumulation_floor
+        and -2.5 <= float(accumulation_floor["distance_pct"]) <= max_floor_dist_pct
     )
 
     going_up_from_price: Optional[float] = None
@@ -2560,9 +2660,15 @@ def analyze_90d_cycle_and_bottoms(
             going_up_from_price = float(recent_swing_low if recent_swing_low <= px else low_7d)
     going_up_gain_pct = round((px - going_up_from_price) / max(going_up_from_price, 1e-12) * 100.0, 2) if going_up_from_price else 0.0
 
-    # Classify Multi-Month Cycle Phase & Bottom Reversal Score (0–99)
+    # v6.0 Classify Multi-Month Cycle Phase: check CYCLE_TOP_EXHAUSTION (>=85%) FIRST so narrow-range 90D highs
+    # are NEVER misclassified as REVERSING_UP_FROM_LOW (+22pt 4:1 LONG-bias fix!)
     rev_score = 45
-    if (cycle_pos_90d <= 35.0 or near_accum_floor) and turning_up_now:
+    if cycle_pos_90d >= 85.0:
+        cycle_phase = "CYCLE_TOP_EXHAUSTION"
+        cycle_badge = "⚠️ 90D CYCLE HIGH SUPPLY"
+        rev_score = 22
+        rev_summary = f"At {cycle_pos_90d:.0f}% of {history_days:.0f}D range ({dd_from_high_90d:+.1f}% from peak) — avoid late FOMO longs."
+    elif (cycle_pos_90d <= 35.0 or near_accum_floor) and turning_up_now:
         cycle_phase = "REVERSING_UP_FROM_LOW"
         cycle_badge = "🟢 REVERSING UP FROM 90D LOW"
         rev_score = 74
@@ -2585,11 +2691,6 @@ def analyze_90d_cycle_and_bottoms(
         cycle_badge = "🚀 BREAKING UP FROM 90D BASE"
         rev_score = 71 + (7 if px >= poc_90d else 2) + (6 if capital_inflow_bull else 0)
         rev_summary = f"Expanding +{gain_from_low_90d:.1f}% off {history_days:.0f}D low & holding above 4H MA25 ({cycle_pos_90d:.0f}% cycle)."
-    elif cycle_pos_90d >= 85.0:
-        cycle_phase = "CYCLE_TOP_EXHAUSTION"
-        cycle_badge = "⚠️ 90D CYCLE HIGH SUPPLY"
-        rev_score = 22
-        rev_summary = f"At {cycle_pos_90d:.0f}% of {history_days:.0f}D range ({dd_from_high_90d:+.1f}% from peak) — avoid late FOMO longs."
     elif px >= ma25_4h:
         cycle_phase = "MID_CYCLE_UPTREND"
         cycle_badge = "📈 90D MID-CYCLE UPTREND"
@@ -2935,7 +3036,7 @@ def adjust_levels_for_orderbook_walls(
         if blocking_asks:
             heavy_a = max(blocking_asks, key=lambda x: float(x.get("usd", 0.0) or 0.0))
             cand_tp1 = float(heavy_a["price"]) - 2.0 * tick
-            if cand_tp1 >= entry + 0.90 * risk and cand_tp1 < new_tp1:
+            if cand_tp1 >= entry + 1.05 * risk and cand_tp1 < new_tp1:
                 new_tp1 = cand_tp1
                 tp1_front_ran = True
                 if not wall_note:
@@ -2966,7 +3067,7 @@ def adjust_levels_for_orderbook_walls(
         if blocking_bids:
             heavy_b = max(blocking_bids, key=lambda x: float(x.get("usd", 0.0) or 0.0))
             cand_tp1 = float(heavy_b["price"]) + 2.0 * tick
-            if cand_tp1 <= entry - 0.90 * risk and cand_tp1 > new_tp1:
+            if cand_tp1 <= entry - 1.05 * risk and cand_tp1 > new_tp1:
                 new_tp1 = cand_tp1
                 tp1_front_ran = True
                 if not wall_note:
@@ -2994,34 +3095,44 @@ def analyze_silent_macro(
     90-120D multi-month cycle bottoms/reversals, 90D walk-forward accuracy, and nearest 4H/1D S/R bands.
     Never emits raw 4H/1D candles.
     """
-    # 1D Macro Bias
+    # 1D Macro Bias (run structural pivots/BOS/SR strictly on CLOSED 1D candles so intrabar wicks never fake macro BOS!)
     bias_1d = "RANGE"
     zones_1d: List[Dict[str, Any]] = []
-    if klines_1d:
-        c1d = np.array([float(c["close"]) for c in klines_1d], dtype=float)
+    klines_1d_closed = (
+        klines_1d[:-1]
+        if (klines_1d and len(klines_1d) >= 12 and not bool(klines_1d[-1].get("is_closed", True)))
+        else klines_1d
+    )
+    if klines_1d_closed:
+        c1d = np.array([float(c["close"]) for c in klines_1d_closed], dtype=float)
         ma7_1d = compute_sma(c1d, 7)
         ma25_1d = compute_sma(c1d, 25)
-        sh1d, sl1d = detect_pivots(klines_1d, left=2, right=2)
-        _, struct_1d = detect_bos_choch(klines_1d, sh1d, sl1d)
+        sh1d, sl1d = detect_pivots(klines_1d_closed, left=2, right=2)
+        _, struct_1d = detect_bos_choch(klines_1d_closed, sh1d, sl1d)
         m25 = float(ma25_1d[-1]) if not np.isnan(ma25_1d[-1]) else float(c1d[-1])
         m7 = float(ma7_1d[-1]) if not np.isnan(ma7_1d[-1]) else float(c1d[-1])
         if current_price > m25 * 1.01 and (m7 >= m25 or struct_1d == "UPTREND"):
             bias_1d = "BULLISH"
         elif current_price < m25 * 0.99 and (m7 <= m25 or struct_1d == "DOWNTREND"):
             bias_1d = "BEARISH"
-        zones_1d = cluster_sr_zones(klines_1d, timeframe="1D", max_zones=6)
+        zones_1d = cluster_sr_zones(klines_1d_closed, timeframe="1D", max_zones=6)
 
-    # 4H Structure & MA(25)/MA(99) Overextension
+    # 4H Structure & MA(25)/MA(99) Overextension (strictly CLOSED 4H candles for pivots/BOS/SR!)
     trend_4h = "RANGE"
     stretch_ma25_pct = 0.0
     stretch_ma99_pct = 0.0
     zones_4h: List[Dict[str, Any]] = []
-    if klines_4h:
-        c4h = np.array([float(c["close"]) for c in klines_4h], dtype=float)
+    klines_4h_closed = (
+        klines_4h[:-1]
+        if (klines_4h and len(klines_4h) >= 12 and not bool(klines_4h[-1].get("is_closed", True)))
+        else klines_4h
+    )
+    if klines_4h_closed:
+        c4h = np.array([float(c["close"]) for c in klines_4h_closed], dtype=float)
         ma25_4h = compute_sma(c4h, 25)
         ma99_4h = compute_sma(c4h, 99)
-        sh4h, sl4h = detect_pivots(klines_4h, left=2, right=2)
-        _, trend_4h = detect_bos_choch(klines_4h, sh4h, sl4h)
+        sh4h, sl4h = detect_pivots(klines_4h_closed, left=2, right=2)
+        _, trend_4h = detect_bos_choch(klines_4h_closed, sh4h, sl4h)
         if not np.isnan(ma25_4h[-1]) and ma25_4h[-1] > 0:
             stretch_ma25_pct = ((current_price - float(ma25_4h[-1])) / float(ma25_4h[-1])) * 100.0
         if not np.isnan(ma99_4h[-1]) and ma99_4h[-1] > 0:
@@ -3031,10 +3142,20 @@ def analyze_silent_macro(
                 trend_4h = "UPTREND"
             elif stretch_ma25_pct < -1.5:
                 trend_4h = "DOWNTREND"
-        zones_4h = cluster_sr_zones(klines_4h, timeframe="4H", max_zones=8)
+        zones_4h = cluster_sr_zones(klines_4h_closed, timeframe="4H", max_zones=8)
 
-    # Select ONLY nearest relevant 4H & 1D Ceiling (Resistance) and Floor (Support) + any active band
-    all_macro_zones = zones_4h + zones_1d
+    # Select ONLY nearest relevant 4H & 1D Ceiling (Resistance) and Floor (Support) + any active band (using live distance_pct!)
+    all_macro_zones: List[Dict[str, Any]] = []
+    for z_raw in (zones_4h + zones_1d):
+        z_copy = dict(z_raw)
+        if current_price > 0:
+            if z_copy["bottom"] > current_price:
+                z_copy["distance_pct"] = round(((float(z_copy["bottom"]) - current_price) / current_price) * 100.0, 2)
+            elif z_copy["top"] < current_price:
+                z_copy["distance_pct"] = round(((float(z_copy["top"]) - current_price) / current_price) * 100.0, 2)
+            else:
+                z_copy["distance_pct"] = round(((float(z_copy["mid"]) - current_price) / current_price) * 100.0, 2)
+        all_macro_zones.append(z_copy)
     ceilings = [z for z in all_macro_zones if z["bottom"] > current_price]
     floors = [z for z in all_macro_zones if z["top"] < current_price]
     inside = [z for z in all_macro_zones if z["bottom"] <= current_price <= z["top"]]
@@ -3050,8 +3171,8 @@ def analyze_silent_macro(
     if floors:
         projected_zones.extend(floors[:2])
 
-    nearest_ceiling = ceilings[0] if ceilings else (inside[0] if inside else None)
-    nearest_floor = floors[0] if floors else (inside[0] if inside else None)
+    nearest_ceiling = ceilings[0] if ceilings else ({**inside[0], "distance_pct": round(max(0.0, (float(inside[0]["top"]) - current_price) / max(current_price, 1e-12) * 100.0), 2)} if inside else None)
+    nearest_floor = floors[0] if floors else ({**inside[0], "distance_pct": round(min(0.0, (float(inside[0]["bottom"]) - current_price) / max(current_price, 1e-12) * 100.0), 2)} if inside else None)
 
     # BTC Correlation & Idiosyncratic Beta-Adjusted Relative Strength (RS Z-Score vs BTC)
     btc_sync = "BTC ANCHOR"
@@ -3129,6 +3250,7 @@ def analyze_silent_macro(
         "pwh": wk_lvls["pwh"],
         "pwl": wk_lvls["pwl"],
         "in_macro_zone": len(inside) > 0,
+        "active_inside_zone": inside[0] if inside else None,
         "nearest_ceiling": nearest_ceiling,
         "nearest_floor": nearest_floor,
         "projected_zones": projected_zones,
@@ -3160,6 +3282,7 @@ def evaluate_derivatives_traps(
 
     basis_pct = ((mark_price - index_price) / index_price * 100.0) if index_price > 0 else 0.0
     mins_to_funding = max(0.0, (next_funding_ms - now_ms) / 60000.0) if next_funding_ms > 0 else 999.0
+    fund_8h_eq = equiv_8h_funding(funding_rate_pct, funding_interval_hours)
 
     flags: List[Dict[str, str]] = []
     codes: List[str] = []
@@ -3169,31 +3292,32 @@ def evaluate_derivatives_traps(
             codes.append(code)
             flags.append({"code": code, "label": label, "severity": severity, "detail": detail})
 
-    if abs(funding_rate_pct) >= config.EXTREME_FUNDING_PCT:
+    if abs(fund_8h_eq) >= config.EXTREME_FUNDING_PCT:
         _add(
             "EXTREME_FUNDING",
-            f"EXTREME FUNDING ({funding_rate_pct:+.3f}%)",
+            f"EXTREME FUNDING ({funding_rate_pct:+.3f}% / {int(funding_interval_hours or 8)}h)",
             "danger",
-            "Crowded positioning: funding exceeds +/-0.10% threshold.",
+            f"Crowded positioning: 8h-equiv funding ({fund_8h_eq:+.3f}%) exceeds +/-0.10% threshold.",
         )
 
-    if abs(funding_rate_pct) >= config.EXTREME_FUNDING_PCT and oi_delta_1h_pct >= 1.0:
+    if abs(fund_8h_eq) >= config.EXTREME_FUNDING_PCT and oi_delta_1h_pct >= 1.0:
         _add(
             "SQUEEZE_ALERT",
             "SQUEEZE ALERT",
             "danger",
-            f"Extreme funding ({funding_rate_pct:+.3f}%) paired with rising 1H OI ({oi_delta_1h_pct:+.1f}%).",
+            f"Extreme 8h-equiv funding ({fund_8h_eq:+.3f}%) paired with rising 1H OI ({oi_delta_1h_pct:+.1f}%).",
         )
 
-    if abs(funding_rate_pct) >= 0.08 and 0.0 < mins_to_funding <= config.FUNDING_WHIPSAW_MINUTES:
+    if abs(fund_8h_eq) >= 0.08 and 0.0 < mins_to_funding <= config.FUNDING_WHIPSAW_MINUTES:
         _add(
             "FUNDING_WHIPSAW",
             f"FUNDING WHIPSAW ({mins_to_funding:.0f}m)",
             "danger",
             "Settlement < 15m away on elevated funding; beware pre/post-:00 flush.",
         )
-    elif 0.0 < mins_to_funding <= 18.0 and (
-        abs(funding_rate_pct) >= 0.055 or (int(funding_interval_hours or 8) <= 4 and abs(funding_rate_pct) >= 0.032)
+    if 0.0 < mins_to_funding <= 18.0 and (
+        (int(funding_interval_hours or 8) <= 4 and abs(funding_rate_pct) >= 0.025)
+        or (abs(fund_8h_eq) >= 0.055 and "FUNDING_WHIPSAW" not in codes)
     ):
         _add(
             "FUNDING_SETTLEMENT_TRAP",
@@ -3218,14 +3342,14 @@ def evaluate_derivatives_traps(
             "Price dropping alongside Open Interest contraction (longs capitulating).",
         )
 
-    if funding_rate_pct <= config.SQUEEZE_FUNDING_NEG_PCT and (
+    if fund_8h_eq <= config.SQUEEZE_FUNDING_NEG_PCT and (
         oi_delta_1h_pct >= 1.5 or basis_pct <= -0.4 or price_change_1h_pct >= 1.5
     ):
         _add(
             "SHORT_SQUEEZE_RISK",
             "SHORT SQUEEZE RISK",
             "warning",
-            "Heavily negative funding with firm price/OI; aggressive shorts trapped.",
+            "Heavily negative 8h-equiv funding with firm price/OI; aggressive shorts trapped.",
         )
 
     if (
@@ -3241,6 +3365,8 @@ def evaluate_derivatives_traps(
 
     return {
         "basis_pct": round(basis_pct, 4),
+        "funding_8h_equiv_pct": round(fund_8h_eq, 4),
+        "funding_interval_hours": int(funding_interval_hours or 8),
         "mins_to_funding": round(mins_to_funding, 1),
         "flags": flags,
         "flag_codes": codes,
@@ -3255,13 +3381,15 @@ def recommend_isolated_leverage(
     atr_15m_pct: float,
     funding_rate_pct: float,
     trap_codes: List[str],
+    funding_interval_hours: int = 8,
 ) -> int:
-    """Auto-throttle isolated leverage to 2x-3x when volatility or funding is extreme."""
-    if atr_15m_pct > 3.0 or abs(funding_rate_pct) >= config.EXTREME_FUNDING_PCT:
+    """Auto-throttle isolated leverage to 2x-3x when volatility or 8h-equiv funding is extreme."""
+    fund_8h = equiv_8h_funding(funding_rate_pct, funding_interval_hours)
+    if atr_15m_pct > 3.0 or abs(fund_8h) >= config.EXTREME_FUNDING_PCT:
         return 2
     if "FUNDING_WHIPSAW" in trap_codes or "SQUEEZE_ALERT" in trap_codes or "BASIS_DIVERGENCE" in trap_codes:
         return 3
-    if atr_15m_pct > 1.8 or abs(funding_rate_pct) >= 0.05:
+    if atr_15m_pct > 1.8 or abs(fund_8h) >= 0.05:
         return 3
     if atr_15m_pct > 1.1:
         return 4
@@ -3279,8 +3407,10 @@ def calculate_position_size(
     funding_interval_hours: int = 8,
     trap_codes: Optional[List[str]] = None,
     leverage_override: Optional[int] = None,
+    min_qty: float = 0.0,
+    min_notional: float = 0.0,
 ) -> Dict[str, Any]:
-    """Deterministic Isolated Margin Position Sizer with liquidation safety buffer."""
+    """Deterministic Isolated Margin Position Sizer with exact LONG/SHORT liquidation formula & minNotional validation."""
     trap_codes = trap_codes or []
     if account_balance <= 0 or entry_price <= 0 or stop_loss <= 0 or entry_price == stop_loss:
         return {
@@ -3293,7 +3423,12 @@ def calculate_position_size(
     stop_dist = abs(entry_price - stop_loss)
     stop_dist_pct = (stop_dist / entry_price) * 100.0
 
-    rec_lev = recommend_isolated_leverage(atr_15m_pct, funding_rate_pct, trap_codes)
+    rec_lev = recommend_isolated_leverage(
+        atr_15m_pct,
+        funding_rate_pct,
+        trap_codes,
+        funding_interval_hours=funding_interval_hours,
+    )
     lev = int(leverage_override) if leverage_override and 1 <= leverage_override <= 20 else rec_lev
 
     raw_qty = risk_usd / stop_dist
@@ -3316,25 +3451,37 @@ def calculate_position_size(
     est_round_trip_fee_usd = notional_usdt * 0.0008  # Blended Maker/Taker round-trip estimate (0.08%)
     total_risk_with_fees_usd = actual_risk_usd + est_round_trip_fee_usd
 
-    # Tiered isolated maintenance margin buffer (realistic altcoin MMR scales up with leverage)
-    mmr_pct = 0.60 if lev <= 5 else (1.25 if lev <= 10 else 2.25)
-    est_liq_dist_pct = max(0.2, ((100.0 / max(lev, 1)) - mmr_pct) / (1.0 + mmr_pct / 100.0))
+    # Exact Isolated Liquidation formula: (1/L - MMR - clearance) / (1 - MMR) for LONG, / (1 + MMR) for SHORT
+    mmr_pct = 0.80 if lev <= 5 else (1.50 if lev <= 10 else 2.50)
+    clearance_pct = 0.35
     if side == "LONG":
+        est_liq_dist_pct = max(0.2, ((100.0 / max(lev, 1)) - mmr_pct - clearance_pct) / max(0.2, 1.0 - mmr_pct / 100.0))
         est_liq_price = entry_price * (1.0 - est_liq_dist_pct / 100.0)
     else:
+        est_liq_dist_pct = max(0.2, ((100.0 / max(lev, 1)) - mmr_pct - clearance_pct) / (1.0 + mmr_pct / 100.0))
         est_liq_price = entry_price * (1.0 + est_liq_dist_pct / 100.0)
 
     safety_buffer_pct = round(est_liq_dist_pct - stop_dist_pct, 2)
     liq_safe = safety_buffer_pct >= max(stop_dist_pct * 0.35, 1.5)
 
     # Funding impact per hour (positive = cost paid, negative = rebate earned)
-    # Longs pay when funding > 0; Shorts pay when funding < 0
     interval_h = max(int(funding_interval_hours), 1)
     signed_rate = funding_rate_pct if side == "LONG" else -funding_rate_pct
     hourly_funding_usd = notional_usdt * (signed_rate / 100.0) / float(interval_h)
 
-    return {
-        "valid": qty_coins > 0,
+    below_min_qty = bool(min_qty > 0 and qty_coins < min_qty - 1e-12)
+    below_min_notional = bool(min_notional > 0 and notional_usdt < min_notional - 1e-6)
+    err_msg: Optional[str] = None
+    if qty_coins <= 0:
+        err_msg = f"Position size rounded to 0 (below stepSize {step_size}); increase equity or risk %."
+    elif below_min_qty:
+        err_msg = f"Qty {qty_coins:.6g} below exchange minQty ({min_qty})."
+    elif below_min_notional:
+        err_msg = f"Notional ${notional_usdt:.2f} below exchange minNotional (${min_notional:.2f})."
+
+    res_sz: Dict[str, Any] = {
+        "valid": err_msg is None,
+        "below_exchange_min": bool(below_min_qty or below_min_notional),
         "side": side,
         "risk_usd": round(actual_risk_usd, 2),
         "total_risk_with_fees_usd": round(total_risk_with_fees_usd, 2),
@@ -3353,6 +3500,9 @@ def calculate_position_size(
         "capped_by_margin": capped_by_margin,
         "hourly_funding_usd": round(hourly_funding_usd, 4),
     }
+    if err_msg:
+        res_sz["error"] = err_msg
+    return res_sz
 
 
 # ---------------------------------------------------------------------------
@@ -3371,17 +3521,28 @@ def generate_master_verdict(
     squeeze_intel: Optional[Dict[str, Any]] = None,
     ob_walls: Optional[Dict[str, Any]] = None,
     funding_vel_1h_pct: float = 0.0,
+    primary_tf: str = "15m",
 ) -> Dict[str, Any]:
-    """Deterministic 0-100 Confluence Scoring & Play A / Play B Execution Card Builder."""
-    s15 = tf_15m.get("summary", {})
+    """
+    Deterministic 0-100 Confluence Scoring & Play A / Play B Execution Card Builder.
+    v6.0: Supports native `primary_tf="15m"` AND `primary_tf="1h"` so switching to the 1H chart
+    computes true 1H-ATR, 1H-OB/FVG/SR levels, 1H walk-forward backtests, and 1H leverage!
+    """
+    is_1h_mode = str(primary_tf or "15m").lower() == "1h" and bool(tf_1h.get("summary"))
+    tf_exec = tf_1h if is_1h_mode else tf_15m
+    tf_lbl = "1H" if is_1h_mode else "15m"
+    tf_code = "1h" if is_1h_mode else "15m"
+    s15 = tf_exec.get("summary", {})
     s1h = tf_1h.get("summary", {})
-    st15 = tf_15m.get("structure", {})
+    st15 = tf_exec.get("structure", {})
 
-    price = float(s15.get("last_close", 0.0) or 0.0)
-    atr15 = float(s15.get("atr14", price * 0.006) or price * 0.006)
+    price = float(s15.get("last_close", tf_15m.get("summary", {}).get("last_close", 0.0)) or 0.0)
+    atr15 = float(s15.get("atr14", price * (0.011 if is_1h_mode else 0.006)) or price * (0.011 if is_1h_mode else 0.006))
     atr15_pct = float(s15.get("atr_pct", 1.0) or 1.0)
     trap_codes = traps.get("flag_codes", [])
-    rec_lev = recommend_isolated_leverage(atr15_pct, funding_rate_pct, trap_codes)
+    fund_iv_h = int(deriv.get("funding_interval_hours", traps.get("funding_interval_hours", 8)) or 8)
+    fund_8h_v = equiv_8h_funding(funding_rate_pct, fund_iv_h)
+    rec_lev = recommend_isolated_leverage(atr15_pct, funding_rate_pct, trap_codes, funding_interval_hours=fund_iv_h)
 
     # Directional sub-scores (Long vs Short out of 100)
     long_pts = 25
@@ -3414,23 +3575,26 @@ def generate_master_verdict(
         else:
             short_pts += 8
 
-    # 3) 15m SMC Execution Triggers: Recency-weighted Sweeps, BOS/CHoCH, FVGs, RSI Div (up to 32 pts)
-    n_bars = len(tf_15m.get("candles", []))
+    # 3) Execution SMC Triggers: Recency-weighted Sweeps (tracked for deduplication!), BOS/CHoCH, FVGs, RSI Div
+    n_bars = len(tf_exec.get("candles", []))
     sweeps = st15.get("sweeps", [])
+    sweep_long_scored = 0
+    sweep_short_scored = 0
     if sweeps:
-        # Weight recent sweeps (within last 8 bars) at 100%, older ones at 35% so stale signals don't cancel fresh setups
         for sw in sweeps[-2:]:
             age = max(0, (n_bars - 1) - int(sw.get("index", n_bars - 1)))
             w = 1.0 if age <= 8 else (0.55 if age <= 16 else 0.25)
-            pts = int(round(15 * w))
+            pts = int(round(13 * w))
             if sw["direction"] == "LONG":
-                long_pts += pts
+                sweep_long_scored = max(sweep_long_scored, pts)
                 if age <= 10:
-                    reasons.append(f"Fresh 15m {sw['label']}")
+                    reasons.append(f"Fresh {tf_lbl} {sw['label']}")
             else:
-                short_pts += pts
+                sweep_short_scored = max(sweep_short_scored, pts)
                 if age <= 10:
-                    reasons.append(f"Fresh 15m {sw['label']}")
+                    reasons.append(f"Fresh {tf_lbl} {sw['label']}")
+        long_pts += sweep_long_scored
+        short_pts += sweep_short_scored
 
     bos_list = st15.get("bos_choch", [])
     if bos_list:
@@ -3496,31 +3660,33 @@ def generate_master_verdict(
         short_pts += 7
 
     if s15.get("vol_spike"):
-        if s15.get("bar_change_pct", 0) > 0:
+        vs_dir = str(s15.get("vol_spike_dir", "NONE"))
+        if vs_dir == "BULL" or (vs_dir == "NONE" and s15.get("bar_change_pct", 0) > 0):
             long_pts += 6
-        else:
+        elif vs_dir == "BEAR" or (vs_dir == "NONE" and s15.get("bar_change_pct", 0) < 0):
             short_pts += 6
 
-    # 4b) Institutional Whale Short / Long Liquidity Map & Magnet Draw (up to 12 pts)
+    # 4b) Institutional Whale Short / Long Liquidity Map & Magnet Draw (deduplicated against Step-3 sweep points!)
     oi_delta_1h = float(deriv.get("oi_delta_1h_pct", 0.0) or 0.0)
     s_liq_15m = float((squeeze_intel or {}).get("short_liq_15m_usd", deriv.get("short_liq_15m_usd", 0.0)) or 0.0)
     l_liq_15m = float((squeeze_intel or {}).get("long_liq_15m_usd", deriv.get("long_liq_15m_usd", 0.0)) or 0.0)
     candles_15m_raw = tf_15m.get("candles", [])
     candles_1h_raw = tf_1h.get("candles", [])
+    candles_exec_raw = tf_exec.get("candles", [])
     smc_15m_raw = candles_15m_raw[:-1] if (len(candles_15m_raw) >= 12 and not bool(candles_15m_raw[-1].get("is_closed", True))) else candles_15m_raw
     smc_1h_raw = candles_1h_raw[:-1] if (len(candles_1h_raw) >= 12 and not bool(candles_1h_raw[-1].get("is_closed", True))) else candles_1h_raw
-    liq_15m = analyze_liquidity_map(
+    liq_15m_only = analyze_liquidity_map(
         smc_15m_raw,
         current_price=price,
-        atr_val=atr15,
+        atr_val=float(tf_15m.get("summary", {}).get("atr14", atr15) or atr15),
         timeframe="15m",
-        funding_rate_pct=funding_rate_pct,
+        funding_rate_pct=fund_8h_v,
         oi_delta_1h_pct=oi_delta_1h,
         short_liq_15m_usd=s_liq_15m,
         long_liq_15m_usd=l_liq_15m,
     )
-    if isinstance(st15, dict):
-        st15["liquidity_map"] = liq_15m
+    if isinstance(tf_15m.get("structure"), dict) and candles_15m_raw:
+        tf_15m["structure"]["liquidity_map"] = liq_15m_only
 
     atr1h = float(s1h.get("atr14", atr15 * 2.0) or atr15 * 2.0)
     liq_1h = analyze_liquidity_map(
@@ -3528,7 +3694,7 @@ def generate_master_verdict(
         current_price=price,
         atr_val=atr1h,
         timeframe="1h",
-        funding_rate_pct=funding_rate_pct,
+        funding_rate_pct=fund_8h_v,
         oi_delta_1h_pct=oi_delta_1h,
         short_liq_15m_usd=s_liq_15m,
         long_liq_15m_usd=l_liq_15m,
@@ -3536,16 +3702,19 @@ def generate_master_verdict(
     if isinstance(tf_1h.get("structure"), dict) and candles_1h_raw:
         tf_1h["structure"]["liquidity_map"] = liq_1h
 
+    liq_15m = liq_1h if is_1h_mode else liq_15m_only
     draw_pts = int(liq_15m.get("draw_bias_pts", 0))
     if draw_pts > 0:
-        long_pts += draw_pts
-        if liq_1h.get("liquidity_draw") == "SHORT_LIQ_MAGNET_UP":
-            long_pts += 4
+        eff_draw = max(3, draw_pts // 2) if sweep_long_scored >= 8 else draw_pts
+        long_pts += eff_draw
+        if not is_1h_mode and liq_1h.get("liquidity_draw") == "SHORT_LIQ_MAGNET_UP":
+            long_pts += 3
         reasons.append(liq_15m["draw_summary"])
     elif draw_pts < 0:
-        short_pts += abs(draw_pts)
-        if liq_1h.get("liquidity_draw") == "LONG_LIQ_MAGNET_DOWN":
-            short_pts += 4
+        eff_draw = max(3, abs(draw_pts) // 2) if sweep_short_scored >= 8 else abs(draw_pts)
+        short_pts += eff_draw
+        if not is_1h_mode and liq_1h.get("liquidity_draw") == "LONG_LIQ_MAGNET_DOWN":
+            short_pts += 3
         reasons.append(liq_15m["draw_summary"])
 
     # 5) Derivatives Traps & Overextension Penalties
@@ -3639,11 +3808,9 @@ def generate_master_verdict(
     overlay_long = 0
     overlay_short = 0
 
-    if len(candles_15m_raw) >= 5 and float(candles_15m_raw[-5].get("close", 0.0) or 0.0) > 0:
-        chg_1h_rolling = (
-            (float(candles_15m_raw[-1]["close"]) - float(candles_15m_raw[-5]["close"]))
-            / float(candles_15m_raw[-5]["close"])
-        ) * 100.0
+    if len(candles_15m_raw) >= 5 and float(candles_15m_raw[-5].get("open", candles_15m_raw[-5].get("close", 0.0)) or 0.0) > 0:
+        ref_1h_px = float(candles_15m_raw[-5].get("open", candles_15m_raw[-5]["close"]))
+        chg_1h_rolling = ((float(candles_15m_raw[-1]["close"]) - ref_1h_px) / ref_1h_px) * 100.0
     else:
         chg_1h_rolling = float(s1h.get("bar_change_pct", 0.0) or 0.0)
     oi_quad = classify_price_oi_quadrant(chg_1h_rolling, oi_delta_1h)
@@ -3794,21 +3961,23 @@ def generate_master_verdict(
         price=price,
         atr=atr15,
         deriv=deriv,
-        funding_rate_pct=funding_rate_pct,
+        funding_rate_pct=fund_8h_v,
         ob_walls=ob_walls,
         vwap_z=vwap_z,
     )
     wr_sig = whale_rev_intel.get("signal", "NONE")
     wr_score = int(whale_rev_intel.get("score", 0) or 0)
     if wr_sig == "TOP_REVERSAL" and wr_score >= 68:
-        boost = 8 if wr_score >= 80 else 6
+        raw_boost = 8 if wr_score >= 80 else 6
+        boost = max(3, raw_boost - 4) if sweep_short_scored >= 8 else raw_boost
         short_pts += boost
-        long_pts -= 10
+        long_pts -= 8
         reasons.insert(0, f"🐋 {whale_rev_intel.get('badge', 'WHALE TOP REVERSAL')} ({wr_score}): {whale_rev_intel.get('summary', '')}")
     elif wr_sig == "BOTTOM_REVERSAL" and wr_score >= 68:
-        boost = 8 if wr_score >= 80 else 6
+        raw_boost = 8 if wr_score >= 80 else 6
+        boost = max(3, raw_boost - 4) if sweep_long_scored >= 8 else raw_boost
         long_pts += boost
-        short_pts -= 10
+        short_pts -= 8
         reasons.insert(0, f"🐋 {whale_rev_intel.get('badge', 'WHALE BOTTOM REVERSAL')} ({wr_score}): {whale_rev_intel.get('summary', '')}")
 
     # v4.0 ADX(14) + CHOP(14) Regime Routing:
@@ -3863,17 +4032,20 @@ def generate_master_verdict(
         return round(steps * tick_size, prec)
 
     # --- Play A (Long Setup) ---
+    # v6.0: Strictly filter LONG pullback zones so bottom <= price (never place a passive Limit BUY above live market price!)
+    eff_tick = tick_size if tick_size > 0 else max(price * 1e-6, 1e-8)
     bull_fvgs_below = [
         f for f in fvgs_15m
-        if f["direction"] == "BULL" and f["top"] <= price * 1.003 and abs(price - f["mid"]) <= 1.75 * atr15
+        if f["direction"] == "BULL" and f["bottom"] <= price and abs(price - f["mid"]) <= 1.75 * atr15
     ]
     bull_obs_below = [
         b for b in obs_15m
-        if b["direction"] == "BULL" and b["mid"] <= price * 1.003 and abs(price - b["mid"]) <= 1.80 * atr15
+        if b["direction"] == "BULL" and b["bottom"] <= price and abs(price - b["mid"]) <= 1.80 * atr15
     ]
-    sup_15m = [z for z in zones_15m if z["mid"] <= price * 1.002 and abs(price - z["mid"]) <= 1.75 * atr15]
+    sup_15m = [z for z in zones_15m if z["bottom"] <= price and abs(price - z["mid"]) <= 1.75 * atr15]
     macro_floor = macro.get("nearest_floor")
     macro_ceil = macro.get("nearest_ceiling")
+    active_inside_z = macro.get("active_inside_zone")
 
     ma7_15 = float(s15.get("ma7") or price)
     ma25_15 = float(s15.get("ma25") or price)
@@ -3883,38 +4055,42 @@ def generate_master_verdict(
     if bull_obs_below and (not bull_fvgs_below or abs(price - bull_obs_below[0]["mid"]) <= abs(price - bull_fvgs_below[-1]["mid"])):
         anchor_a = bull_obs_below[0]
         a_entry_low = anchor_a["bottom"]
-        a_entry_high = anchor_a["top"]
-        a_trigger = f"15m pullback into {anchor_a['label']} ({_round_tick(a_entry_low)}–{_round_tick(a_entry_high)}) + hold"
+        a_entry_high = min(anchor_a["top"], price)
+        a_trigger = f"{tf_lbl} pullback into {anchor_a['label']} ({_round_tick(a_entry_low)}–{_round_tick(a_entry_high)}) + hold"
     elif bull_fvgs_below:
         anchor_a = bull_fvgs_below[-1]
         a_entry_low = anchor_a["bottom"]
-        a_entry_high = anchor_a["top"]
-        a_trigger = f"15m pullback into Bull FVG ({_round_tick(a_entry_low)}–{_round_tick(a_entry_high)}) + bullish hold"
+        a_entry_high = min(anchor_a["top"], price)
+        a_trigger = f"{tf_lbl} pullback into Bull FVG ({_round_tick(a_entry_low)}–{_round_tick(a_entry_high)}) + bullish hold"
     elif sup_15m:
         anchor_a = sorted(sup_15m, key=lambda z: abs(price - z["mid"]))[0]
         a_entry_low = anchor_a["bottom"]
-        a_entry_high = anchor_a["top"]
-        a_trigger = f"Sweep & 15m close above {_round_tick(anchor_a['bottom'])} support shelf"
-    elif macro_floor and abs(price - float(macro_floor["mid"])) <= 1.85 * atr15:
+        a_entry_high = min(anchor_a["top"], price)
+        a_trigger = f"Sweep & {tf_lbl} close above {_round_tick(anchor_a['bottom'])} support shelf"
+    elif macro_floor and float(macro_floor["bottom"]) <= price and abs(price - float(macro_floor["mid"])) <= 1.85 * atr15:
         a_entry_low = macro_floor["bottom"]
-        a_entry_high = macro_floor["top"]
-        a_trigger = f"Retest of {macro_floor['timeframe']} Floor ({_round_tick(a_entry_high)}) + 15m CHoCH ↑"
+        a_entry_high = min(macro_floor["top"], price)
+        a_trigger = f"Retest of {macro_floor['timeframe']} Floor ({_round_tick(a_entry_high)}) + {tf_lbl} CHoCH ↑"
     elif bull_trend_pocket_ok:
         dyn_sup = min(price - 0.15 * atr15, max(price - 1.15 * atr15, 0.55 * ma7_15 + 0.45 * min(ma25_15, vwap_15_val)))
         a_entry_low = dyn_sup - 0.22 * atr15
-        a_entry_high = min(price, dyn_sup + 0.18 * atr15)
-        a_trigger = f"15m EMA/VWAP trend-pullback pocket ({_round_tick(a_entry_low)}–{_round_tick(a_entry_high)}) + hold"
+        a_entry_high = min(price - eff_tick, dyn_sup + 0.18 * atr15)
+        a_trigger = f"{tf_lbl} EMA/VWAP trend-pullback pocket ({_round_tick(a_entry_low)}–{_round_tick(a_entry_high)}) + hold"
     else:
         a_entry_low = price - 0.85 * atr15
         a_entry_high = price - 0.35 * atr15
-        a_trigger = f"15m pullback hold above {_round_tick(a_entry_low)} + BOS ↑"
+        a_trigger = f"{tf_lbl} pullback hold above {_round_tick(a_entry_low)} + BOS ↑"
 
-    # v5.2 Non-chasing midpoint retest anchor + noise-safe altcoin stop floor (>=0.78% alts, >=0.45% low-vol mega-majors)
-    if price > a_entry_high and (a_entry_high - a_entry_low) > tick_size:
-        a_entry_mid = min(price - 0.28 * atr15, 0.50 * a_entry_low + 0.50 * a_entry_high)
+    a_entry_high = max(a_entry_low, min(a_entry_high, price - eff_tick)) if price > eff_tick * 4 else a_entry_high
+    a_entry_low = min(a_entry_low, a_entry_high)
+    # v6.0 Strict Maker-Side Limit Anchor: passive LONG Limit BUY is NEVER placed above live market price!
+    if price > a_entry_high and (a_entry_high - a_entry_low) > eff_tick:
+        a_entry_mid = min(price - 0.20 * atr15, 0.50 * a_entry_low + 0.50 * a_entry_high)
         a_entry_mid = max(a_entry_low, min(a_entry_high, a_entry_mid))
     else:
-        a_entry_mid = (a_entry_low + min(price, a_entry_high)) / 2.0 if a_entry_low <= price <= a_entry_high else (a_entry_low + a_entry_high) / 2.0
+        a_entry_mid = (a_entry_low + min(price - eff_tick, a_entry_high)) / 2.0
+    if price > eff_tick * 4:
+        a_entry_mid = min(a_entry_mid, price - eff_tick)
     a_atr_ratio = atr15 / max(a_entry_mid, 1e-12)
     a_atr_floor_pct = (
         max(0.0045, min(0.0068, a_atr_ratio * 1.15))
@@ -3950,12 +4126,13 @@ def generate_master_verdict(
                     a_sl = min(a_sl, cand_sl)
                     a_sl_protected = True
                     a_sl_guard = f"Protected below {lp['leverage_tag']} Long Liq ({_round_tick(lp['price'])})"
-    # Verify final a_sl does not sit right inside a deeper liquidation pool
-    if any(abs(a_sl - float(lp["price"])) <= 0.12 * atr15 for lp in long_liq_pools):
+    # Verify final a_sl sits below ALL relevant long stop pools between a_sl - 0.12*atr and a_entry_low
+    a_liq_collision = any(abs(a_sl - float(lp["price"])) <= 0.12 * atr15 for lp in long_liq_pools)
+    if a_liq_collision:
         a_sl_protected = False
         a_sl_guard = "Caution: Deeper Long Liq Pool near SL"
 
-    a_risk = max(a_entry_mid - a_sl, tick_size)
+    a_risk = max(a_entry_mid - a_sl, eff_tick)
 
     res_above = sorted([z for z in zones_15m if z["mid"] > a_entry_mid + 0.9 * a_risk], key=lambda z: z["mid"])
     a_tp1 = res_above[0]["bottom"] if res_above else (a_entry_mid + 1.5 * a_risk)
@@ -3976,34 +4153,47 @@ def generate_master_verdict(
 
     a_target_magnet_lbl = "2.5R Structural Extension"
     macro_compressed_a = False
-    if macro_ceil and macro_ceil["bottom"] > a_entry_mid:
-        if macro_ceil["bottom"] >= a_entry_mid + 2.0 * a_risk:
-            a_tp2 = macro_ceil["bottom"]
-            a_target_magnet_lbl = f"{macro_ceil['timeframe']} Ceiling ({_round_tick(a_tp2)})"
+    # v6.0: Also check if price/entry is ALREADY inside an active multi-touch 4H/1D resistance wall!
+    eff_ceil_a = macro_ceil if (macro_ceil and macro_ceil["bottom"] > a_entry_mid) else None
+    if (
+        eff_ceil_a is None
+        and active_inside_z
+        and float(active_inside_z.get("top", 0)) > a_entry_mid
+        and (float(active_inside_z["top"]) - a_entry_mid) < 1.95 * a_risk
+        and macro["bias_1d"] != "BULLISH"
+        and macro["trend_4h"] != "UPTREND"
+        and int(active_inside_z.get("touches", 2) or 2) >= 2
+    ):
+        eff_ceil_a = {**active_inside_z, "bottom": float(active_inside_z["top"])}
+
+    if eff_ceil_a and eff_ceil_a["bottom"] > a_entry_mid:
+        if eff_ceil_a["bottom"] >= a_entry_mid + 2.0 * a_risk:
+            a_tp2 = eff_ceil_a["bottom"]
+            a_target_magnet_lbl = f"{eff_ceil_a['timeframe']} Ceiling ({_round_tick(a_tp2)})"
         elif (
-            macro_ceil["bottom"] >= a_entry_mid + 1.15 * a_risk
+            eff_ceil_a["bottom"] >= a_entry_mid + 1.15 * a_risk
             and higher_macro_ceils
             and has_bull_15m_trigger
             and (macro["bias_1d"] == "BULLISH" or macro["trend_4h"] == "UPTREND" or long_pts >= 64)
         ):
-            a_tp1 = macro_ceil["bottom"]
+            a_tp1 = eff_ceil_a["bottom"]
             a_tp2 = higher_macro_ceils[0]["bottom"]
             a_target_magnet_lbl = f"{higher_macro_ceils[0]['timeframe']} Liquidity Shelf"
         elif (
-            macro_ceil["bottom"] >= a_entry_mid + 1.2 * a_risk
+            eff_ceil_a["bottom"] >= a_entry_mid + 1.2 * a_risk
             and has_bull_15m_trigger
             and macro["bias_1d"] == "BULLISH"
             and macro["trend_4h"] == "UPTREND"
-            and macro_ceil.get("touches", 2) <= 1
+            and eff_ceil_a.get("touches", 2) <= 1
         ):
-            a_tp1 = macro_ceil["bottom"]
+            a_tp1 = eff_ceil_a["bottom"]
             a_tp2 = a_entry_mid + 2.45 * a_risk
             a_target_magnet_lbl = "HTF Breakout Short-Liq Extension"
         else:
-            a_tp2 = macro_ceil["bottom"]
+            a_tp2 = eff_ceil_a["bottom"]
             macro_compressed_a = True
-            a_target_magnet_lbl = f"Capped by {macro_ceil['timeframe']} Resistance"
-        a_tp1 = min(a_tp1, a_entry_mid + 0.58 * max(tick_size, a_tp2 - a_entry_mid))
+            a_target_magnet_lbl = f"Capped by {eff_ceil_a['timeframe']} Resistance"
+        a_tp1 = min(a_tp1, a_entry_mid + 0.58 * max(eff_tick, a_tp2 - a_entry_mid))
     elif len(res_above) >= 2 and res_above[1]["mid"] >= a_entry_mid + 2.0 * a_risk:
         a_tp2 = res_above[1]["mid"]
         a_target_magnet_lbl = "15m Resistance Cluster"
@@ -4039,41 +4229,56 @@ def generate_master_verdict(
     wall_adj_a = adjust_levels_for_orderbook_walls("LONG", a_entry_mid, a_sl, a_tp1, a_tp2, atr15, tick_size, b_walls_15, a_walls_15)
     a_sl = wall_adj_a["sl"]
     a_tp1 = wall_adj_a["tp1"]
-    a_risk = max(a_entry_mid - a_sl, tick_size)
-    if wall_adj_a["sl_wall_guarded"]:
+    a_liq_collision = any(abs(a_sl - float(lp["price"])) <= 0.12 * atr15 for lp in long_liq_pools)
+    if wall_adj_a["sl_wall_guarded"] and not a_liq_collision:
         a_sl_protected = True
         a_sl_guard = wall_adj_a["wall_note"]
     elif wall_adj_a["tp1_front_ran"] and wall_adj_a["wall_note"]:
         a_sl_guard = f"{a_sl_guard} • {wall_adj_a['wall_note']}"
 
-    a_rr = round((a_tp2 - a_entry_mid) / max(a_risk, 1e-12), 2)
+    # v6.0 Tick-Round FIRST so coarse-tick altcoins validate R:R on exact executable tick prices!
+    a_entry_r = _round_tick(a_entry_mid)
+    a_sl_r = _round_tick(a_sl)
+    if a_sl_r >= a_entry_r:
+        a_sl_r = _round_tick(a_entry_r - eff_tick)
+    a_tp1_r = _round_tick(a_tp1)
+    a_tp2_r = _round_tick(a_tp2)
+    a_risk = max(a_entry_r - a_sl_r, eff_tick)
+    a_rr = round((a_tp2_r - a_entry_r) / max(a_risk, 1e-12), 2)
     a_valid = a_rr >= config.MIN_RR_RATIO
-    a_dist_atr = abs(price - a_entry_mid) / max(atr15, 1e-12)
-    a_exec_label = "ENTER NOW (IN ZONE)" if (a_valid and a_dist_atr <= 0.45) else ("ARMED LIMIT" if a_valid else f"REJECTED (R:R {a_rr:.2f} < 1:2.0)")
+    a_dist_atr = abs(price - a_entry_r) / max(atr15, 1e-12)
+    a_is_dom = long_pts >= short_pts + 6 and long_pts >= 50
+    a_exec_label = (
+        "ENTER NOW (IN ZONE)"
+        if (a_valid and a_dist_atr <= 0.45 and a_is_dom)
+        else ("ARMED LIMIT" if (a_valid and long_pts >= short_pts) else ("COUNTER-TREND LIMIT" if a_valid else f"REJECTED (R:R {a_rr:.2f} < 1:2.0)"))
+    )
+    a_be_px = _round_tick(max(a_entry_r, a_entry_r * 1.0008))
 
     play_a = {
         "id": "PLAY_A",
-        "title": "Play A — Long Setup",
+        "title": f"Play A — {tf_lbl} Long Setup",
+        "timeframe": tf_code,
         "side": "LONG",
         "valid": a_valid,
         "status": a_exec_label,
         "trigger": a_trigger,
         "entry_zone": [_round_tick(a_entry_low), _round_tick(a_entry_high)],
-        "entry_price": _round_tick(a_entry_mid),
+        "entry_price": a_entry_r,
         "entry_ladder": {
             "e1_label": "100% Core Entry",
             "e1_weight": 1.0,
-            "e1_price": _round_tick(a_entry_mid),
+            "e1_price": a_entry_r,
             "e2_label": "Deep Reserve (0%)",
             "e2_weight": 0.0,
-            "e2_price": _round_tick(max(a_sl + 0.40 * a_risk, min(a_entry_mid, a_entry_low))),
+            "e2_price": a_entry_r,
         },
-        "stop_loss": _round_tick(a_sl),
-        "tp1": _round_tick(a_tp1),
-        "tp2": _round_tick(a_tp2),
+        "stop_loss": a_sl_r,
+        "tp1": a_tp1_r,
+        "tp2": a_tp2_r,
         "rr_ratio": a_rr,
         "max_leverage": rec_lev,
-        "invalidation": f"Mark price 15m close below {_round_tick(a_sl)}",
+        "invalidation": f"Mark price {tf_lbl} close below {a_sl_r}",
         "liquidity": {
             "short_liq_above": (
                 {
@@ -4101,63 +4306,68 @@ def generate_master_verdict(
             "liquidity_draw": liq_15m["liquidity_draw"],
         },
         "management": {
-            "entry_plan": f"Scale Maker bids {_round_tick(a_entry_low)}–{_round_tick(a_entry_high)}",
-            "be_lock_price": _round_tick(a_tp1),
-            "tp1_plan": f"Take 50% at {_round_tick(a_tp1)} (Short Liq) & move SL → Breakeven",
-            "trail_trigger_price": _round_tick(a_entry_mid + 1.45 * a_risk),
-            "tp2_plan": f"Trail 50% runner into {_round_tick(a_tp2)} ({a_target_magnet_lbl})",
-            "time_stop_label": "Max 20×15m bars (5h) if flat",
-            "early_abort": "Abort on 15m Bear CHoCH or >2.5% OI long flush",
+            "entry_plan": f"Place Maker Limit BUY @ {a_entry_r} ({_round_tick(a_entry_low)}–{_round_tick(a_entry_high)})",
+            "be_lock_price": a_be_px,
+            "be_trigger_price": a_tp1_r,
+            "tp1_plan": f"Take 50% at {a_tp1_r} (Short Liq) & move SL → {a_be_px} (BE)",
+            "trail_trigger_price": _round_tick(a_entry_r + 1.45 * a_risk),
+            "tp2_plan": f"Trail 50% runner into {a_tp2_r} ({a_target_magnet_lbl})",
+            "time_stop_label": "Max 16×1H bars (16h) if flat" if is_1h_mode else "Max 20×15m bars (5h) if flat",
+            "early_abort": f"Abort on {tf_lbl} Bear CHoCH or >2.5% OI long flush",
         },
     }
 
     # --- Play B (Short Setup) ---
+    # v6.0: Strictly filter SHORT bounce zones so top >= price (never place a passive Limit SELL below live market price!)
     bear_fvgs_above = [
         f for f in fvgs_15m
-        if f["direction"] == "BEAR" and f["bottom"] >= price * 0.997 and abs(f["mid"] - price) <= 1.75 * atr15
+        if f["direction"] == "BEAR" and f["top"] >= price and abs(f["mid"] - price) <= 1.75 * atr15
     ]
     bear_obs_above = [
         b for b in obs_15m
-        if b["direction"] == "BEAR" and b["mid"] >= price * 0.997 and abs(b["mid"] - price) <= 1.80 * atr15
+        if b["direction"] == "BEAR" and b["top"] >= price and abs(b["mid"] - price) <= 1.80 * atr15
     ]
-    res_15m = [z for z in zones_15m if z["mid"] >= price * 0.998 and abs(z["mid"] - price) <= 1.75 * atr15]
+    res_15m = [z for z in zones_15m if z["top"] >= price and abs(z["mid"] - price) <= 1.75 * atr15]
     bear_trend_pocket_ok = s15.get("trend") == "DOWNTREND" or s1h.get("trend") == "DOWNTREND"
 
     if bear_obs_above and (not bear_fvgs_above or abs(bear_obs_above[0]["mid"] - price) <= abs(bear_fvgs_above[-1]["mid"] - price)):
         anchor_b = bear_obs_above[0]
-        b_entry_low = anchor_b["bottom"]
+        b_entry_low = max(anchor_b["bottom"], price)
         b_entry_high = anchor_b["top"]
-        b_trigger = f"15m retest of {anchor_b['label']} ({_round_tick(b_entry_low)}–{_round_tick(b_entry_high)}) + rejection"
+        b_trigger = f"{tf_lbl} retest of {anchor_b['label']} ({_round_tick(b_entry_low)}–{_round_tick(b_entry_high)}) + rejection"
     elif bear_fvgs_above:
         anchor_b = bear_fvgs_above[-1]
-        b_entry_low = anchor_b["bottom"]
+        b_entry_low = max(anchor_b["bottom"], price)
         b_entry_high = anchor_b["top"]
-        b_trigger = f"15m retest of Bear FVG ({_round_tick(b_entry_low)}–{_round_tick(b_entry_high)}) + rejection wick"
+        b_trigger = f"{tf_lbl} retest of Bear FVG ({_round_tick(b_entry_low)}–{_round_tick(b_entry_high)}) + rejection wick"
     elif res_15m:
         anchor_b = sorted(res_15m, key=lambda z: abs(z["mid"] - price))[0]
-        b_entry_low = anchor_b["bottom"]
+        b_entry_low = max(anchor_b["bottom"], price)
         b_entry_high = anchor_b["top"]
-        b_trigger = f"Liquidity sweep & 15m close back below {_round_tick(anchor_b['top'])}"
-    elif macro_ceil and abs(float(macro_ceil["mid"]) - price) <= 1.85 * atr15:
-        b_entry_low = macro_ceil["bottom"]
+        b_trigger = f"Liquidity sweep & {tf_lbl} close back below {_round_tick(anchor_b['top'])}"
+    elif macro_ceil and float(macro_ceil["top"]) >= price and abs(float(macro_ceil["mid"]) - price) <= 1.85 * atr15:
+        b_entry_low = max(macro_ceil["bottom"], price)
         b_entry_high = macro_ceil["top"]
-        b_trigger = f"Rejection at {macro_ceil['timeframe']} Ceiling ({_round_tick(b_entry_low)}) + 15m CHoCH ↓"
+        b_trigger = f"Rejection at {macro_ceil['timeframe']} Ceiling ({_round_tick(b_entry_low)}) + {tf_lbl} CHoCH ↓"
     elif bear_trend_pocket_ok:
         dyn_res = max(price + 0.15 * atr15, min(price + 1.15 * atr15, 0.55 * ma7_15 + 0.45 * max(ma25_15, vwap_15_val)))
-        b_entry_low = max(price, dyn_res - 0.18 * atr15)
+        b_entry_low = max(price + eff_tick, dyn_res - 0.18 * atr15)
         b_entry_high = dyn_res + 0.22 * atr15
-        b_trigger = f"15m EMA/VWAP trend-bounce pocket ({_round_tick(b_entry_low)}–{_round_tick(b_entry_high)}) + rejection"
+        b_trigger = f"{tf_lbl} EMA/VWAP trend-bounce pocket ({_round_tick(b_entry_low)}–{_round_tick(b_entry_high)}) + rejection"
     else:
         b_entry_low = price + 0.30 * atr15
         b_entry_high = price + 0.75 * atr15
-        b_trigger = f"15m lower-high rejection below {_round_tick(b_entry_high)} + BOS ↓"
+        b_trigger = f"{tf_lbl} lower-high rejection below {_round_tick(b_entry_high)} + BOS ↓"
 
-    # v5.2 Non-chasing midpoint retest anchor for SHORT + noise-safe altcoin stop floor (>=0.78% alts, >=0.45% mega-majors)
-    if price < b_entry_low and (b_entry_high - b_entry_low) > tick_size:
-        b_entry_mid = max(price + 0.28 * atr15, 0.50 * b_entry_low + 0.50 * b_entry_high)
+    b_entry_low = min(b_entry_high, max(b_entry_low, price + eff_tick)) if price > 0 else b_entry_low
+    b_entry_high = max(b_entry_low, b_entry_high)
+    if price < b_entry_low and (b_entry_high - b_entry_low) > eff_tick:
+        b_entry_mid = max(price + 0.20 * atr15, 0.50 * b_entry_low + 0.50 * b_entry_high)
         b_entry_mid = max(b_entry_low, min(b_entry_high, b_entry_mid))
     else:
-        b_entry_mid = (max(price, b_entry_low) + b_entry_high) / 2.0 if b_entry_low <= price <= b_entry_high else (b_entry_low + b_entry_high) / 2.0
+        b_entry_mid = (max(price + eff_tick, b_entry_low) + b_entry_high) / 2.0
+    if price > 0:
+        b_entry_mid = max(b_entry_mid, price + eff_tick)
     b_atr_ratio = atr15 / max(b_entry_mid, 1e-12)
     b_atr_floor_pct = (
         max(0.0045, min(0.0068, b_atr_ratio * 1.15))
@@ -4223,34 +4433,46 @@ def generate_master_verdict(
 
     b_target_magnet_lbl = "2.5R Structural Extension"
     macro_compressed_b = False
-    if macro_floor and macro_floor["top"] < b_entry_mid:
-        if macro_floor["top"] <= b_entry_mid - 2.0 * b_risk:
-            b_tp2 = macro_floor["top"]
-            b_target_magnet_lbl = f"{macro_floor['timeframe']} Floor ({_round_tick(b_tp2)})"
+    eff_floor_b = macro_floor if (macro_floor and macro_floor["top"] < b_entry_mid) else None
+    if (
+        eff_floor_b is None
+        and active_inside_z
+        and 0 < float(active_inside_z.get("bottom", 0)) < b_entry_mid
+        and (b_entry_mid - float(active_inside_z["bottom"])) < 1.95 * b_risk
+        and macro["bias_1d"] != "BEARISH"
+        and macro["trend_4h"] != "DOWNTREND"
+        and int(active_inside_z.get("touches", 2) or 2) >= 2
+    ):
+        eff_floor_b = {**active_inside_z, "top": float(active_inside_z["bottom"])}
+
+    if eff_floor_b and eff_floor_b["top"] < b_entry_mid:
+        if eff_floor_b["top"] <= b_entry_mid - 2.0 * b_risk:
+            b_tp2 = eff_floor_b["top"]
+            b_target_magnet_lbl = f"{eff_floor_b['timeframe']} Floor ({_round_tick(b_tp2)})"
         elif (
-            macro_floor["top"] <= b_entry_mid - 1.15 * b_risk
+            eff_floor_b["top"] <= b_entry_mid - 1.15 * b_risk
             and lower_macro_floors
             and has_bear_15m_trigger
             and (macro["bias_1d"] == "BEARISH" or macro["trend_4h"] == "DOWNTREND" or short_pts >= 64)
         ):
-            b_tp1 = macro_floor["top"]
+            b_tp1 = eff_floor_b["top"]
             b_tp2 = lower_macro_floors[0]["top"]
             b_target_magnet_lbl = f"{lower_macro_floors[0]['timeframe']} Liquidity Shelf"
         elif (
-            macro_floor["top"] <= b_entry_mid - 1.2 * b_risk
+            eff_floor_b["top"] <= b_entry_mid - 1.2 * b_risk
             and has_bear_15m_trigger
             and macro["bias_1d"] == "BEARISH"
             and macro["trend_4h"] == "DOWNTREND"
-            and macro_floor.get("touches", 2) <= 1
+            and eff_floor_b.get("touches", 2) <= 1
         ):
-            b_tp1 = macro_floor["top"]
+            b_tp1 = eff_floor_b["top"]
             b_tp2 = b_entry_mid - 2.45 * b_risk
             b_target_magnet_lbl = "HTF Breakdown Long-Liq Extension"
         else:
-            b_tp2 = macro_floor["top"]
+            b_tp2 = eff_floor_b["top"]
             macro_compressed_b = True
-            b_target_magnet_lbl = f"Capped by {macro_floor['timeframe']} Support"
-        b_tp1 = max(b_tp1, b_entry_mid - 0.58 * max(tick_size, b_entry_mid - b_tp2))
+            b_target_magnet_lbl = f"Capped by {eff_floor_b['timeframe']} Support"
+        b_tp1 = max(b_tp1, b_entry_mid - 0.58 * max(eff_tick, b_entry_mid - b_tp2))
     elif len(sup_below) >= 2 and sup_below[1]["mid"] <= b_entry_mid - 2.0 * b_risk:
         b_tp2 = sup_below[1]["mid"]
         b_target_magnet_lbl = "15m Support Cluster"
@@ -4282,41 +4504,55 @@ def generate_master_verdict(
     wall_adj_b = adjust_levels_for_orderbook_walls("SHORT", b_entry_mid, b_sl, b_tp1, b_tp2, atr15, tick_size, b_walls_15, a_walls_15)
     b_sl = wall_adj_b["sl"]
     b_tp1 = wall_adj_b["tp1"]
-    b_risk = max(b_sl - b_entry_mid, tick_size)
-    if wall_adj_b["sl_wall_guarded"]:
+    b_liq_collision = any(abs(b_sl - float(sp["price"])) <= 0.12 * atr15 for sp in short_liq_pools)
+    if wall_adj_b["sl_wall_guarded"] and not b_liq_collision:
         b_sl_protected = True
         b_sl_guard = wall_adj_b["wall_note"]
     elif wall_adj_b["tp1_front_ran"] and wall_adj_b["wall_note"]:
         b_sl_guard = f"{b_sl_guard} • {wall_adj_b['wall_note']}"
 
-    b_rr = round((b_entry_mid - b_tp2) / max(b_risk, 1e-12), 2)
+    b_entry_r = _round_tick(b_entry_mid)
+    b_sl_r = _round_tick(b_sl)
+    if b_sl_r <= b_entry_r:
+        b_sl_r = _round_tick(b_entry_r + eff_tick)
+    b_tp1_r = _round_tick(b_tp1)
+    b_tp2_r = _round_tick(b_tp2)
+    b_risk = max(b_sl_r - b_entry_r, eff_tick)
+    b_rr = round((b_entry_r - b_tp2_r) / max(b_risk, 1e-12), 2)
     b_valid = b_rr >= config.MIN_RR_RATIO
-    b_dist_atr = abs(price - b_entry_mid) / max(atr15, 1e-12)
-    b_exec_label = "ENTER NOW (IN ZONE)" if (b_valid and b_dist_atr <= 0.45) else ("ARMED LIMIT" if b_valid else f"REJECTED (R:R {b_rr:.2f} < 1:2.0)")
+    b_dist_atr = abs(price - b_entry_r) / max(atr15, 1e-12)
+    b_is_dom = short_pts >= long_pts + 6 and short_pts >= 50
+    b_exec_label = (
+        "ENTER NOW (IN ZONE)"
+        if (b_valid and b_dist_atr <= 0.45 and b_is_dom)
+        else ("ARMED LIMIT" if (b_valid and short_pts >= long_pts) else ("COUNTER-TREND LIMIT" if b_valid else f"REJECTED (R:R {b_rr:.2f} < 1:2.0)"))
+    )
+    b_be_px = _round_tick(min(b_entry_r, b_entry_r * 0.9992))
 
     play_b = {
         "id": "PLAY_B",
-        "title": "Play B — Short Setup",
+        "title": f"Play B — {tf_lbl} Short Setup",
+        "timeframe": tf_code,
         "side": "SHORT",
         "valid": b_valid,
         "status": b_exec_label,
         "trigger": b_trigger,
         "entry_zone": [_round_tick(b_entry_low), _round_tick(b_entry_high)],
-        "entry_price": _round_tick(b_entry_mid),
+        "entry_price": b_entry_r,
         "entry_ladder": {
             "e1_label": "100% Core Entry",
             "e1_weight": 1.0,
-            "e1_price": _round_tick(b_entry_mid),
+            "e1_price": b_entry_r,
             "e2_label": "Deep Reserve (0%)",
             "e2_weight": 0.0,
-            "e2_price": _round_tick(min(b_sl - 0.40 * b_risk, max(b_entry_mid, b_entry_high))),
+            "e2_price": b_entry_r,
         },
-        "stop_loss": _round_tick(b_sl),
-        "tp1": _round_tick(b_tp1),
-        "tp2": _round_tick(b_tp2),
+        "stop_loss": b_sl_r,
+        "tp1": b_tp1_r,
+        "tp2": b_tp2_r,
         "rr_ratio": b_rr,
         "max_leverage": rec_lev,
-        "invalidation": f"Mark price 15m close above {_round_tick(b_sl)}",
+        "invalidation": f"Mark price {tf_lbl} close above {b_sl_r}",
         "liquidity": {
             "short_liq_above": (
                 {
@@ -4344,24 +4580,25 @@ def generate_master_verdict(
             "liquidity_draw": liq_15m["liquidity_draw"],
         },
         "management": {
-            "entry_plan": f"Scale Maker asks {_round_tick(b_entry_low)}–{_round_tick(b_entry_high)}",
-            "be_lock_price": _round_tick(b_tp1),
-            "tp1_plan": f"Take 50% at {_round_tick(b_tp1)} (Long Liq) & move SL → Breakeven",
-            "trail_trigger_price": _round_tick(b_entry_mid - 1.45 * b_risk),
-            "tp2_plan": f"Trail 50% runner into {_round_tick(b_tp2)} ({b_target_magnet_lbl})",
-            "time_stop_label": "Max 20×15m bars (5h) if flat",
-            "early_abort": "Abort on 15m Bull CHoCH or short-squeeze cascade",
+            "entry_plan": f"Place Maker Limit SELL @ {b_entry_r} ({_round_tick(b_entry_low)}–{_round_tick(b_entry_high)})",
+            "be_lock_price": b_be_px,
+            "be_trigger_price": b_tp1_r,
+            "tp1_plan": f"Take 50% at {b_tp1_r} (Long Liq) & move SL → {b_be_px} (BE)",
+            "trail_trigger_price": _round_tick(b_entry_r - 1.45 * b_risk),
+            "tp2_plan": f"Trail 50% runner into {b_tp2_r} ({b_target_magnet_lbl})",
+            "time_stop_label": "Max 16×1H bars (16h) if flat" if is_1h_mode else "Max 20×15m bars (5h) if flat",
+            "early_abort": f"Abort on {tf_lbl} Bull CHoCH or short-squeeze cascade",
         },
     }
 
-    # Walk-Forward Bayesian Prediction Calibration for both plays (v5.0: Archetype-Matched Simulation)
+    # Walk-Forward Bayesian Prediction Calibration for both plays (v6.0: Execution-TF & Blended-RR Matched)
     from backend.signal_predictor import (
         calibrate_setup_prediction,
         classify_setup_archetype,
         walk_forward_backtest,
     )
 
-    candles_15m = tf_15m.get("candles", [])
+    candles_15m = tf_exec.get("candles", [])
     candles_15m_closed = (
         candles_15m[:-1]
         if (len(candles_15m) >= 12 and not bool(candles_15m[-1].get("is_closed", True)))
@@ -4369,24 +4606,25 @@ def generate_master_verdict(
     )
     arch_a = classify_setup_archetype(
         side="LONG",
-        structure=tf_15m.get("structure", {}),
+        structure=st15,
         summary=s15,
-        funding_rate_pct=funding_rate_pct,
+        funding_rate_pct=fund_8h_v,
         in_macro_zone=bool(macro.get("in_macro_zone")),
         squeeze_phase=sq_phase,
         cycle_phase=cyc_phase,
     )
     arch_b = classify_setup_archetype(
         side="SHORT",
-        structure=tf_15m.get("structure", {}),
+        structure=st15,
         summary=s15,
-        funding_rate_pct=funding_rate_pct,
+        funding_rate_pct=fund_8h_v,
         in_macro_zone=bool(macro.get("in_macro_zone")),
         squeeze_phase=sq_phase,
         cycle_phase=cyc_phase,
     )
-    wf_long = walk_forward_backtest(candles_15m_closed, side="LONG", archetype=arch_a, horizon_bars=20)
-    wf_short = walk_forward_backtest(candles_15m_closed, side="SHORT", archetype=arch_b, horizon_bars=20)
+    wf_horizon = 16 if is_1h_mode else 20
+    wf_long = walk_forward_backtest(candles_15m_closed, side="LONG", archetype=arch_a, horizon_bars=wf_horizon, symbol=symbol)
+    wf_short = walk_forward_backtest(candles_15m_closed, side="SHORT", archetype=arch_b, horizon_bars=wf_horizon, symbol=symbol)
     rvol15 = float(s15.get("effective_rvol", s15.get("rvol", 1.0)) or 1.0)
 
     sq_a_adj = (
@@ -4432,7 +4670,6 @@ def generate_master_verdict(
         if isinstance(ob_walls, dict) or isinstance(deriv, dict)
         else 0.0
     )
-    fund_8h_v = equiv_8h_funding(funding_rate_pct, int(deriv.get("funding_interval_hours", 8) or 8))
     alpha_ctx_base = {
         "adx14": s15.get("adx14"),
         "chop14": s15.get("chop14"),
@@ -4442,8 +4679,11 @@ def generate_master_verdict(
         "rs_zscore": macro.get("rs_zscore", 0.0),
         "trapped_oi_regime": trapped_oi_reg,
         "spot_perp_regime": sp_regime,
+        "basis_pct": traps.get("basis_pct", 0.0),
         "cross_ex_regime": str(mex_15.get("regime", "NEUTRAL")),
     }
+    a_tp1_rr = round((a_tp1_r - a_entry_r) / max(a_risk, 1e-12), 2)
+    b_tp1_rr = round((b_entry_r - b_tp1_r) / max(b_risk, 1e-12), 2)
 
     play_a["prediction"] = calibrate_setup_prediction(
         confluence_score=long_pts,
@@ -4456,15 +4696,16 @@ def generate_master_verdict(
         trap_codes=trap_codes,
         side="LONG",
         funding_rate_pct=fund_8h_v,
-        liquidity_bonus_logit=a_liq_logit,
+        liquidity_bonus_logit=a_liq_logit * 0.65,
         symbol=symbol,
-        timeframe="15m",
+        timeframe=tf_code,
         archetype=arch_a,
         liquidity_context=play_a["liquidity"],
         obi=obi_15_v,
         squeeze_intel=sq,
         wf_macro_90d=macro.get("wf_90d_long"),
         alpha_context={**alpha_ctx_base, "archetype": arch_a},
+        tp1_rr=a_tp1_rr,
     )
     play_b["prediction"] = calibrate_setup_prediction(
         confluence_score=short_pts,
@@ -4477,15 +4718,16 @@ def generate_master_verdict(
         trap_codes=trap_codes,
         side="SHORT",
         funding_rate_pct=fund_8h_v,
-        liquidity_bonus_logit=b_liq_logit,
+        liquidity_bonus_logit=b_liq_logit * 0.65,
         symbol=symbol,
-        timeframe="15m",
+        timeframe=tf_code,
         archetype=arch_b,
         liquidity_context=play_b["liquidity"],
         obi=obi_15_v,
         squeeze_intel=sq,
         wf_macro_90d=macro.get("wf_90d_short"),
         alpha_context={**alpha_ctx_base, "archetype": arch_b},
+        tp1_rr=b_tp1_rr,
     )
 
     # 6-Point Institutional Pre-Trade Confidence Checklist for Manual Execution
@@ -4576,22 +4818,34 @@ def generate_master_verdict(
             {"id": "edge", "label": "Backtest & AI Edge Confirmed", "ok": bool(edge_ok), "detail": edge_detail},
         ]
         passed_cnt = sum(1 for c in checks if c["ok"])
-        hard_blocked = (not flow_safe) or (not risk_ok)
+        side_pts = long_pts if is_long_p else short_pts
+        opp_pts = short_pts if is_long_p else long_pts
+        opposing_dominates = opp_pts >= side_pts + 6
+        is_dom_side = side_pts >= opp_pts + 6 and side_pts >= 50
+        hard_blocked = (not flow_safe) or (not risk_ok) or opposing_dominates
 
-        if passed_cnt == 6 and not hard_blocked:
+        if passed_cnt == 6 and not hard_blocked and is_dom_side:
             tier = "SNIPER_READY"
             badge = "🟢 6/6 SNIPER CONFIDENCE"
-        elif passed_cnt == 5 and not hard_blocked:
+        elif passed_cnt >= 5 and not hard_blocked and is_dom_side:
             tier = "HIGH_CONFIDENCE"
-            badge = "🟢 5/6 HIGH CONFIDENCE"
+            badge = f"🟢 {passed_cnt}/6 HIGH CONFIDENCE"
         elif passed_cnt >= 4 and not hard_blocked:
             tier = "PATIENCE_LIMIT"
-            badge = "🟡 4/6 LIMIT ORDER ONLY"
+            badge = f"🟡 {passed_cnt}/6 LIMIT ORDER ONLY"
         else:
             tier = "WAIT"
-            badge = f"🔴 {passed_cnt}/6 WAIT — DO NOT FORCE"
+            badge = (
+                "🔴 COUNTER-TREND — OPPOSING BIAS"
+                if opposing_dominates
+                else f"🔴 {passed_cnt}/6 WAIT — DO NOT FORCE"
+            )
 
-        first_blocker = next((c for c in checks if not c["ok"]), None)
+        first_blocker = (
+            {"label": "Opposing Confluence Dominates", "detail": f"{opp_pts} vs {side_pts} pts"}
+            if opposing_dominates
+            else next((c for c in checks if not c["ok"]), None)
+        )
         side_verb = "Limit BUY" if is_long_p else "Limit SELL"
         if tier in ("SNIPER_READY", "HIGH_CONFIDENCE"):
             if abs_dist_pct <= 0.30:
@@ -4619,31 +4873,37 @@ def generate_master_verdict(
 
     play_a["checklist"] = _build_checklist(play_a, wf_long, macro.get("wf_90d_long"))
     play_b["checklist"] = _build_checklist(play_b, wf_short, macro.get("wf_90d_short"))
+    if play_a["status"] == "ENTER NOW (IN ZONE)" and play_a["checklist"]["tier"] == "WAIT":
+        play_a["status"] = "ARMED LIMIT" if play_a["valid"] else play_a["status"]
+    if play_b["status"] == "ENTER NOW (IN ZONE)" and play_b["checklist"]["tier"] == "WAIT":
+        play_b["status"] = "ARMED LIMIT" if play_b["valid"] else play_b["status"]
 
-    # Final Verdict Resolution (Actionable & Decisive!)
+    # Final Verdict Resolution (v6.0 Unified with Checklist & Never Flips Backward Against Dominant Confluence!)
     dominant_score = max(long_pts, short_pts)
     spread = abs(long_pts - short_pts)
 
     if "FUNDING_WHIPSAW" in trap_codes:
         verdict = "HIGH-RISK SQUEEZE"
-    elif "SQUEEZE_ALERT" in trap_codes and funding_rate_pct <= -0.10 and play_a["valid"] and long_pts >= short_pts:
+    elif "SQUEEZE_ALERT" in trap_codes and fund_8h_v <= -0.10 and play_a["valid"] and long_pts >= short_pts:
         verdict = "SQUEEZE LONG"
     elif dominant_score < 50 or spread < 6:
         verdict = "WAIT / NO-TRADE"
     elif long_pts >= short_pts:
         if play_a["valid"]:
-            verdict = "EXECUTE LONG" if a_dist_atr <= 0.45 else "LONG BIAS"
-        elif play_b["valid"] and short_pts >= 56:
-            verdict = "SHORT BIAS"
+            if play_a["checklist"]["tier"] == "WAIT":
+                verdict = "LONG BIAS" if play_a["checklist"]["passed"] >= 3 else "WAIT / NO-TRADE"
+            else:
+                verdict = "EXECUTE LONG" if a_dist_atr <= 0.45 else "LONG BIAS"
         else:
-            verdict = "WAIT / NO-TRADE"
+            verdict = "WAIT (AT HTF RESISTANCE)" if macro_compressed_a else "WAIT / NO-TRADE"
     else:
         if play_b["valid"]:
-            verdict = "EXECUTE SHORT" if b_dist_atr <= 0.45 else "SHORT BIAS"
-        elif play_a["valid"] and long_pts >= 56:
-            verdict = "LONG BIAS"
+            if play_b["checklist"]["tier"] == "WAIT":
+                verdict = "SHORT BIAS" if play_b["checklist"]["passed"] >= 3 else "WAIT / NO-TRADE"
+            else:
+                verdict = "EXECUTE SHORT" if b_dist_atr <= 0.45 else "SHORT BIAS"
         else:
-            verdict = "WAIT / NO-TRADE"
+            verdict = "WAIT (AT HTF SUPPORT)" if macro_compressed_b else "WAIT / NO-TRADE"
 
     maj_short = liq_15m.get("major_short_magnet") or nearest_short_liq
     maj_long = liq_15m.get("major_long_magnet") or nearest_long_liq
@@ -4675,6 +4935,8 @@ def generate_master_verdict(
 
     return {
         "symbol": symbol,
+        "timeframe": tf_code,
+        "primary_tf": tf_code,
         "confluence_score": dominant_score,
         "long_score": long_pts,
         "short_score": short_pts,

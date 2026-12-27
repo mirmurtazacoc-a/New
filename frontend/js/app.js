@@ -241,12 +241,12 @@
       });
 
       // Play A / Play B tabs + Live Dollar Payoff Preview + Global 1-Click Copy
-      document.getElementById('tab-play-a')?.addEventListener('click', () => this.selectPlay('A', true));
-      document.getElementById('tab-play-b')?.addEventListener('click', () => this.selectPlay('B', true));
-      document.getElementById('btn-apply-play')?.addEventListener('click', () => this.selectPlay(this.selectedPlay, true));
+      document.getElementById('tab-play-a')?.addEventListener('click', () => this.selectPlay('A', true, true));
+      document.getElementById('tab-play-b')?.addEventListener('click', () => this.selectPlay('B', true, true));
+      document.getElementById('btn-apply-play')?.addEventListener('click', () => this.selectPlay(this.selectedPlay, true, true));
       for (const id of ['calc-equity', 'calc-risk-pct']) {
         document.getElementById(id)?.addEventListener('input', () => {
-          if (this.snapshot?.verdict) this.selectPlay(this.selectedPlay, false);
+          if (this._activeSwingVerdict()) this.selectPlay(this.selectedPlay, false, false);
         });
       }
       document.addEventListener('click', (e) => {
@@ -530,8 +530,21 @@
           const prec = this.snapshot.meta?.pricePrecision ?? 4;
           const st = swingTf === '1h' ? this.snapshot.tf_1h?.structure : this.snapshot.tf_15m?.structure;
           this._renderSmcVpSidebar(st, prec, swingTf === '1h' ? '1H' : '15m');
+          window.PerpPulseRiskCalc.updateSymbolContext(this.snapshot, target);
+          const activeV = this._activeSwingVerdict();
+          if (activeV) {
+            this._renderVerdict(activeV, true);
+          }
         }
       }
+    }
+
+    _activeSwingVerdict() {
+      if (!this.snapshot) return null;
+      if (this.activeTab === 'tf1h' && this.snapshot.verdict_1h) {
+        return this.snapshot.verdict_1h;
+      }
+      return this.snapshot.verdict || null;
     }
 
     async _fetchScalpSnapshot(symbol, fitCharts = true) {
@@ -566,19 +579,18 @@
       this._renderQuickWatchlist();
 
       try {
-        const snapPromise = fetch(`/api/snapshot?symbol=${encodeURIComponent(sym)}`).then((r) =>
-          r.json().then((d) => ({ ok: r.ok, data: d }))
-        );
-        const scalpPromise =
-          this._isScalpActive() ? this._fetchScalpSnapshot(sym, true) : Promise.resolve();
-
-        const [{ ok, data }] = await Promise.all([snapPromise, scalpPromise]);
+        const res = await fetch(`/api/snapshot?symbol=${encodeURIComponent(sym)}`);
+        const data = await res.json();
         if (reqSeq !== this._switchSeq || this.activeSymbol !== sym) return;
-        if (!ok || data.error) {
+        if (!res.ok || data.error) {
           this._showToast(`Symbol Error: ${data.error || 'Failed loading symbol'}`);
           return;
         }
         this._applySnapshot(data, true);
+        // Server's switch_active_symbol pushes scalp_snapshot over WS when Tab 2 is active; only REST-fetch if WS did not populate it
+        if (this._isScalpActive() && window.PerpPulseScalpTab.snapshot?.symbol !== sym) {
+          await this._fetchScalpSnapshot(sym, true);
+        }
       } catch (err) {
         console.error('Snapshot fetch failed:', err);
       }
@@ -702,9 +714,9 @@
       this._renderSmcVpSidebar(is1h ? snap.tf_1h?.structure : snap.tf_15m?.structure, prec, is1h ? '1H' : '15m');
       this._renderCoinIntel(snap, prec);
 
-      // Charts + Verdict + Calculator
-      window.PerpPulseRiskCalc.updateSymbolContext(snap);
-      this._renderVerdict(snap.verdict, isSymbolSwitch);
+      // Charts + Verdict + Calculator (timeframe-matched: 1H verdict on tf1h, 15m verdict on tf15m)
+      window.PerpPulseRiskCalc.updateSymbolContext(snap, this.activeTab);
+      this._renderVerdict(this._activeSwingVerdict(), isSymbolSwitch);
       window.PerpPulseCharts.loadSnapshot(snap, isSymbolSwitch);
     }
 
@@ -1096,17 +1108,17 @@
       if (autoSelectDominant) {
         this.selectedPlay = verdict.short_score > verdict.long_score ? 'B' : 'A';
       }
-      this.selectPlay(this.selectedPlay, autoSelectDominant);
+      this.selectPlay(this.selectedPlay, autoSelectDominant, false);
     }
 
-    selectPlay(playKey, fillCalculator = false) {
+    selectPlay(playKey, fillCalculator = false, clearPin = false) {
       this.selectedPlay = playKey;
       const tabA = document.getElementById('tab-play-a');
       const tabB = document.getElementById('tab-play-b');
       tabA.className = 'play-tab' + (playKey === 'A' ? ' active-long' : '');
       tabB.className = 'play-tab' + (playKey === 'B' ? ' active-short' : '');
 
-      const v = this.snapshot?.verdict;
+      const v = this._activeSwingVerdict();
       if (!v) return;
       const play = playKey === 'A' ? v.play_a : v.play_b;
       if (!play) return;
@@ -1130,8 +1142,10 @@
       const entryNum = Number(play.entry_price || 0);
       const e1Num = Number(lad?.e1_price || 0);
       const e2Num = Number(lad?.e2_price || 0);
-      const hasDeepE2 = e2Num > 0 && Math.abs(e2Num - entryNum) > 1e-12;
-      const hasLegacyE1 = !hasDeepE2 && e1Num > 0 && Math.abs(e1Num - entryNum) > 1e-12;
+      const e2Weight = Number(lad?.e2_weight ?? 0);
+      const e1Weight = Number(lad?.e1_weight ?? 1);
+      const hasDeepE2 = e2Weight > 0.01 && e2Num > 0 && Math.abs(e2Num - entryNum) > 1e-12;
+      const hasLegacyE1 = !hasDeepE2 && e1Weight < 0.99 && e1Num > 0 && Math.abs(e1Num - entryNum) > 1e-12;
       const entryStr = fmtP(entryNum);
       const e1Str = hasLegacyE1 ? fmtP(e1Num) : entryStr;
       const e2Str = hasDeepE2 ? fmtP(e2Num) : entryStr;
@@ -1199,21 +1213,30 @@
           .join('');
       }
 
-      // Compute exact $ Risk, $ TP1, and $ TP2 based on user's Account Equity & Risk % inputs
+      // Compute exact after-fee & margin-capped $ Risk, $ TP1, and $ TP2 matching RiskCalculatorUI
       const eqIn = parseFloat(document.getElementById('calc-equity')?.value || '1000');
       const rkIn = parseFloat(document.getElementById('calc-risk-pct')?.value || '1');
       const elR = document.getElementById('mp-risk-usd');
       const elT1 = document.getElementById('mp-tp1-usd');
       const elT2 = document.getElementById('mp-tp2-usd');
       if (Number.isFinite(eqIn) && eqIn > 0 && Number.isFinite(rkIn) && rkIn > 0) {
-        const riskBudget = eqIn * (rkIn / 100.0);
-        const stopDist = Math.abs(Number(play.entry_price) - Number(play.stop_loss));
-        if (stopDist > 0) {
-          const tp1R = Math.abs(Number(play.tp1) - Number(play.entry_price)) / stopDist;
-          const tp2R = Math.abs(Number(play.tp2) - Number(play.entry_price)) / stopDist;
-          const blendTp2Usd = riskBudget * (0.5 * tp1R + 0.5 * tp2R);
-          const tp1HalfUsd = riskBudget * (0.5 * tp1R);
-          if (elR) elR.textContent = `-$${riskBudget.toFixed(2)}`;
+        const riskBudget = eqIn * (Math.max(rkIn, 0.05) / 100.0);
+        const stopDist = Math.abs(entryNum - Number(play.stop_loss));
+        if (stopDist > 0 && entryNum > 0) {
+          const levMp = Math.max(1, Number(play.max_leverage || window.PerpPulseRiskCalc?.recommendLeverage?.() || 3));
+          const feePerCoin = entryNum * 0.0008;
+          const effLossPerCoin = stopDist + feePerCoin;
+          let rawQty = riskBudget / effLossPerCoin;
+          const maxNotional = eqIn * 0.95 * levMp;
+          if (rawQty * entryNum > maxNotional) rawQty = maxNotional / entryNum;
+          const stepMp = Number(this.snapshot?.meta?.stepSize || 0);
+          const qtyMp = stepMp > 0 ? Math.floor((rawQty + 1e-12) / stepMp) * stepMp : rawQty;
+          const actualRiskMp = qtyMp * stopDist + qtyMp * entryNum * 0.0008;
+          const tp1Dist = Math.abs(Number(play.tp1) - entryNum);
+          const tp2Dist = Math.abs(Number(play.tp2) - entryNum);
+          const tp1HalfUsd = Math.max(0, 0.5 * qtyMp * (tp1Dist - feePerCoin));
+          const blendTp2Usd = Math.max(0, 0.5 * qtyMp * (tp1Dist - feePerCoin) + 0.5 * qtyMp * (tp2Dist - feePerCoin));
+          if (elR) elR.textContent = `-$${actualRiskMp.toFixed(2)}`;
           if (elT1) elT1.textContent = `+$${tp1HalfUsd.toFixed(2)} (50%)`;
           if (elT2) elT2.textContent = `+$${blendTp2Usd.toFixed(2)} total`;
         } else {
@@ -1266,7 +1289,7 @@
           : 'Scale 50% TP1 -> Move SL to Breakeven -> Trail 50% Runner to TP2';
       }
 
-      window.PerpPulseCharts.setSelectedPlay(playKey);
+      window.PerpPulseCharts.setSelectedPlay(playKey, clearPin);
       if (fillCalculator) {
         window.PerpPulseRiskCalc.fillFromPlay(play);
       }
@@ -1367,6 +1390,13 @@
               this.snapshot.ticker.last_price = c.close;
               const prec = this.snapshot.meta?.pricePrecision ?? 4;
               this._renderTopTicker(this.snapshot.ticker, prec);
+              const actV = this._activeSwingVerdict();
+              const actPlay = actV ? (this.selectedPlay === 'A' ? actV.play_a : actV.play_b) : null;
+              const distElLive = document.getElementById('play-entry-dist');
+              if (actPlay && distElLive && Number(c.close) > 0) {
+                const dPct = ((Number(actPlay.entry_price) - Number(c.close)) / Number(c.close)) * 100;
+                distElLive.textContent = Math.abs(dPct) <= 0.25 ? 'IN ZONE NOW' : `${dPct >= 0 ? '+' : ''}${dPct.toFixed(2)}%`;
+              }
               const ci = this.snapshot.coin_intel;
               if (ci) {
                 if (ci.open_interest_coins > 0) {
@@ -1417,7 +1447,11 @@
                   aprEl.className = `v mono ${apr >= 35 ? 'bear-txt' : apr <= -15 ? 'bull-txt' : ''}`;
                 }
               }
-              if (td.traps) this._renderTrapPills(td.traps, this.snapshot.squeeze_intel);
+              if (td.traps) {
+                this.snapshot.traps = td.traps;
+                this._renderTrapPills(td.traps, this.snapshot.squeeze_intel);
+              }
+              window.PerpPulseRiskCalc.updateSymbolContext(this.snapshot, this.activeTab);
             }
           } else if (msg.type === 'predictions_update') {
             window.PerpPulsePredictionsTab.update(msg.data);

@@ -146,6 +146,14 @@
 
       const redraw = () => this._scheduleRedraw(panel);
       chart.timeScale().subscribeVisibleLogicalRangeChange(redraw);
+      if (stage) {
+        stage.addEventListener('wheel', redraw, { passive: true });
+        stage.addEventListener('pointermove', (ev) => {
+          if (ev.buttons !== 0) redraw();
+        }, { passive: true });
+        stage.addEventListener('pointerup', redraw, { passive: true });
+        stage.addEventListener('dblclick', redraw, { passive: true });
+      }
 
       const ro = new ResizeObserver((entries) => {
         for (const entry of entries) {
@@ -313,7 +321,8 @@
       p5.chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
         if (!this.isActive || !this.showCvd || this._syncing || !range) return;
         if (this.splitMode || this.activeTf !== '5m') return;
-        const mapped = mapLogicalRange(range, p5.tfData?.candles, 300, pCvd.data, 180);
+        const cvdSec = this._cvdBarSec();
+        const mapped = cvdSec === 300 ? range : mapLogicalRange(range, p5.tfData?.candles, 300, pCvd.data, cvdSec);
         this._withSyncLock(() => {
           pCvd.chart.timeScale().setVisibleLogicalRange(mapped);
         });
@@ -323,7 +332,8 @@
         if (!this.isActive || !this.showCvd || this._syncing || !range) return;
         this._withSyncLock(() => {
           if (this.activeTf === '5m' && !this.splitMode) {
-            const mapped = mapLogicalRange(range, pCvd.data, 180, p5.tfData?.candles, 300);
+            const cvdSec = this._cvdBarSec();
+            const mapped = cvdSec === 300 ? range : mapLogicalRange(range, pCvd.data, cvdSec, p5.tfData?.candles, 300);
             p5.chart.timeScale().setVisibleLogicalRange(mapped);
           } else {
             p3.chart.timeScale().setVisibleLogicalRange(range);
@@ -338,11 +348,12 @@
         try {
           const show3 = this.splitMode || this.activeTf === '3m';
           const show5 = this.splitMode || this.activeTf === '5m';
+          const cvdSec = this._cvdBarSec();
           if (param && param.time) {
             if (srcKey !== 'cvd' && this.showCvd) {
-              const t3 = Math.floor(param.time / 180) * 180;
-              const cvdBar = (this.cvdPanel?.data || []).find((b) => b.time === t3);
-              if (cvdBar) pCvd.chart.setCrosshairPosition(cvdBar.value, t3, pCvd.series);
+              const tCvd = Math.floor(param.time / cvdSec) * cvdSec;
+              const cvdBar = (this.cvdPanel?.data || []).find((b) => b.time === tCvd);
+              if (cvdBar) pCvd.chart.setCrosshairPosition(cvdBar.value, tCvd, pCvd.series);
             }
             if (srcKey !== '5m' && show5) {
               const t5 = Math.floor(param.time / 300) * 300;
@@ -457,6 +468,57 @@
       });
     }
 
+    _activeVerdict() {
+      if (!this.snapshot) return null;
+      if (this.activeTf === '5m' && this.snapshot.verdict_5m) {
+        return this.snapshot.verdict_5m;
+      }
+      return this.snapshot.verdict_3m || this.snapshot.verdict || null;
+    }
+
+    _activeCvdPkg() {
+      if (!this.snapshot) return null;
+      if (this.activeTf === '5m' && !this.splitMode && this.snapshot.cvd_5m?.series?.length) {
+        return this.snapshot.cvd_5m;
+      }
+      return this.snapshot.cvd || null;
+    }
+
+    _cvdBarSec() {
+      return this.activeTf === '5m' && !this.splitMode && this.snapshot?.cvd_5m?.series?.length ? 300 : 180;
+    }
+
+    _populateCvdFromActive(fitCharts = false) {
+      if (!this.snapshot || !this.cvdPanel) return;
+      const cvdPkg = this._activeCvdPkg();
+      const cvdPts = (cvdPkg?.series || []).map((pt) => ({ time: pt.time, value: pt.value }));
+      this.cvdPanel.data = cvdPts;
+      this._withSyncLock(() => {
+        this.cvdPanel.series.setData(cvdPts);
+        if (fitCharts && cvdPts.length) {
+          const cvdRect = this.cvdPanel.stage?.getBoundingClientRect();
+          if (cvdRect && cvdRect.width > 0 && cvdRect.height > 0) {
+            const lastIdx = cvdPts.length - 1;
+            this.cvdPanel.chart.timeScale().setVisibleLogicalRange({
+              from: Math.max(0, lastIdx - 96),
+              to: lastIdx + 8,
+            });
+            this.cvdPanel._needsInitialFit = false;
+          } else {
+            this.cvdPanel._needsInitialFit = true;
+          }
+        }
+      });
+      const div = cvdPkg?.meta?.divergence || 'NONE';
+      const divEl = document.getElementById('hdr-cvd-div');
+      if (divEl) {
+        divEl.textContent = div === 'NONE' ? 'CVD IN-GEAR' : div.replace('_', ' ');
+        divEl.className =
+          'smc-mini-tag ' +
+          (div === 'BULL_ABSORPTION' ? 'badge-bull' : div === 'BEAR_EXHAUSTION' ? 'badge-bear' : 'badge-neutral');
+      }
+    }
+
     setTimeframeMode(tf, splitMode = null) {
       if (tf === '3m' || tf === '5m') {
         this.activeTf = tf;
@@ -472,6 +534,12 @@
         const prec = this.snapshot.meta?.pricePrecision ?? 4;
         const activeStruct = this.activeTf === '5m' ? this.snapshot.tf_5m?.structure : this.snapshot.tf_3m?.structure;
         this._renderMicroSmcVpSidebar(activeStruct, prec, this.activeTf);
+        this._populateCvdFromActive(true);
+        const activeV = this._activeVerdict();
+        if (activeV) {
+          this._renderVerdict(activeV, true);
+        }
+        this.recalculateSizer();
       }
     }
 
@@ -564,34 +632,8 @@
       this._populatePricePanel(this.panels['3m'], snap.tf_3m, prec, minMove, fitCharts);
       this._populatePricePanel(this.panels['5m'], snap.tf_5m, prec, minMove, fitCharts);
 
-      // Populate CVD sub-pane under sync lock
-      const cvdPts = (snap.cvd?.series || []).map((pt) => ({ time: pt.time, value: pt.value }));
-      this.cvdPanel.data = cvdPts;
-      this._withSyncLock(() => {
-        this.cvdPanel.series.setData(cvdPts);
-        if (fitCharts && cvdPts.length) {
-          const cvdRect = this.cvdPanel.stage?.getBoundingClientRect();
-          if (cvdRect && cvdRect.width > 0 && cvdRect.height > 0) {
-            const lastIdx = cvdPts.length - 1;
-            this.cvdPanel.chart.timeScale().setVisibleLogicalRange({
-              from: Math.max(0, lastIdx - 96),
-              to: lastIdx + 8,
-            });
-            this.cvdPanel._needsInitialFit = false;
-          } else {
-            this.cvdPanel._needsInitialFit = true;
-          }
-        }
-      });
-
-      const div = snap.cvd?.meta?.divergence || 'NONE';
-      const divEl = document.getElementById('hdr-cvd-div');
-      if (divEl) {
-        divEl.textContent = div === 'NONE' ? 'CVD IN-GEAR' : div.replace('_', ' ');
-        divEl.className =
-          'smc-mini-tag ' +
-          (div === 'BULL_ABSORPTION' ? 'badge-bull' : div === 'BEAR_EXHAUSTION' ? 'badge-bear' : 'badge-neutral');
-      }
+      // Populate active timeframe CVD sub-pane (5m CVD on pure 5m mode, 3m CVD on 3m/split)
+      this._populateCvdFromActive(fitCharts);
 
       // Guardrails Strip
       const g = snap.guardrails || {};
@@ -620,14 +662,15 @@
       this._renderMicroSmcVpSidebar(activeStruct, prec, this.activeTf);
 
       // Initial Orderbook + CVD readout
+      const activeCvd = this._activeCvdPkg();
       this.updateLiveMicro({
         ...snap.orderbook,
-        cvd_live: snap.cvd?.meta?.cvd_now ?? 0,
-        bar_delta_live: snap.cvd?.meta?.delta_last_bar ?? 0,
+        cvd_live: activeCvd?.meta?.cvd_now ?? snap.cvd?.meta?.cvd_now ?? 0,
+        bar_delta_live: activeCvd?.meta?.delta_last_bar ?? snap.cvd?.meta?.delta_last_bar ?? 0,
       });
 
-      // Verdict & Play Cards
-      this._renderVerdict(snap.verdict, fitCharts);
+      // Verdict & Play Cards (timeframe-matched: 5m verdict on 5m tab, 3m verdict on 3m tab)
+      this._renderVerdict(this._activeVerdict(), fitCharts);
       this._refreshMarkersAndPlayLines();
       if (this.isActive) this.redrawAll();
     }
@@ -818,6 +861,46 @@
       };
       stepEma(panel.ema9Series, ind.ema9, 9);
       stepEma(panel.ema21Series, ind.ema21, 21);
+
+      // Trim or retire live 3m/5m FVGs as forming wicks fill >= 75% of the gap
+      const fvgs = panel.tfData.structure?.fvgs;
+      if (Array.isArray(fvgs) && fvgs.length) {
+        panel.tfData.structure.fvgs = fvgs.filter((f) => {
+          const orig = Number(f._origSize || (f.top - f.bottom) || 1e-9);
+          f._origSize = orig;
+          if (f.direction === 'BULL') {
+            if (candle.low <= f.bottom) return false;
+            if (candle.low < f.top) f.top = candle.low;
+          } else {
+            if (candle.high >= f.top) return false;
+            if (candle.high > f.bottom) f.bottom = candle.high;
+          }
+          return (f.top - f.bottom) >= 0.25 * orig;
+        });
+      }
+
+      // Step 5m CVD live when viewing pure 5m mode
+      if (interval === '5m' && this._cvdBarSec() === 300 && this.cvdPanel?.series) {
+        const qv = Number(candle.quote_volume || 0);
+        const tb = candle.taker_buy_quote !== undefined && candle.taker_buy_quote !== null ? Number(candle.taker_buy_quote) : qv * 0.5;
+        const barDelta = 2.0 * tb - qv;
+        const cvdArr = this.cvdPanel.data || [];
+        const lastPt = cvdArr.length ? cvdArr[cvdArr.length - 1] : null;
+        const prevBase =
+          lastPt && lastPt.time === candle.time
+            ? (cvdArr.length >= 2 && Math.floor(cvdArr[cvdArr.length - 2].time / 86400) === Math.floor(candle.time / 86400)
+                ? cvdArr[cvdArr.length - 2].value
+                : 0)
+            : (lastPt && Math.floor(lastPt.time / 86400) === Math.floor(candle.time / 86400) ? lastPt.value : 0);
+        const nextCvd = prevBase + barDelta;
+        this._withSyncLock(() => {
+          try {
+            this.cvdPanel.series.update({ time: candle.time, value: nextCvd });
+            if (lastPt && lastPt.time === candle.time) lastPt.value = nextCvd;
+            else cvdArr.push({ time: candle.time, value: nextCvd });
+          } catch (_) {}
+        });
+      }
       if (!this._isPanelVisible(panel)) return;
       const now = performance.now();
       if (now - (panel._lastLiveOverlayMs || 0) >= 320) {
@@ -828,6 +911,9 @@
 
     updateLiveMicro(micro) {
       if (!micro) return;
+      if (this.snapshot) {
+        this.snapshot.orderbook = { ...(this.snapshot.orderbook || {}), ...micro };
+      }
       const prec = this.snapshot?.meta?.pricePrecision ?? 4;
       if (micro.best_bid > 0) document.getElementById('sc-best-bid').textContent = Number(micro.best_bid).toFixed(prec);
       if (micro.best_ask > 0) document.getElementById('sc-best-ask').textContent = Number(micro.best_ask).toFixed(prec);
@@ -835,12 +921,23 @@
       const sp = Number(micro.spread_pct || 0);
       document.getElementById('sc-spread-pct').textContent = `${sp.toFixed(4)}%`;
       const spBadge = document.getElementById('sc-spread-badge');
+      const vBadge = document.getElementById('sc-verdict-badge');
       if (micro.spread_warning) {
         spBadge.textContent = `SPREAD > 0.04% (${sp.toFixed(3)}%)`;
         spBadge.className = 'trap-pill danger';
+        if (vBadge) {
+          vBadge.textContent = 'SPREAD BLOCKED';
+          vBadge.className = 'verdict-pill squeeze';
+        }
       } else {
         spBadge.textContent = `SPREAD OK (${sp.toFixed(3)}%)`;
         spBadge.className = 'trap-pill clear';
+        const baseV = this._activeVerdict();
+        if (vBadge && baseV && baseV.verdict !== 'SPREAD BLOCKED' && vBadge.textContent === 'SPREAD BLOCKED') {
+          vBadge.textContent = baseV.verdict;
+          vBadge.className =
+            'verdict-pill ' + (baseV.verdict.includes('LONG') ? 'long' : baseV.verdict.includes('SHORT') ? 'short' : 'neutral');
+        }
       }
 
       const bidShare = Number(micro.bid_share_pct ?? 50);
@@ -863,7 +960,7 @@
         dEl.className = micro.bar_delta_live >= 0 ? 'bull-txt' : 'bear-txt';
       }
 
-      if (micro.current_bar_time && this.cvdPanel?.series && micro.cvd_live !== undefined) {
+      if (this._cvdBarSec() === 180 && micro.current_bar_time && this.cvdPanel?.series && micro.cvd_live !== undefined) {
         const cvdArr = this.cvdPanel.data || [];
         const lastCvdT = cvdArr.length ? cvdArr[cvdArr.length - 1].time : 0;
         if (micro.current_bar_time >= lastCvdT) {
@@ -880,9 +977,19 @@
 
       const pill = document.getElementById('sc-stream-pill');
       if (pill && micro.is_streaming) {
-        const fc = micro.frame_counts || {};
-        pill.textContent = `LIVE T:${fc.aggTrade || 0} D:${fc.depth10 || 0}`;
-        pill.className = 'chip-v badge-bull mono';
+        const wallEv = micro.wall_event && micro.wall_event !== 'NONE' ? micro.wall_event : '';
+        const wBias = micro.whale_tape_bias && micro.whale_tape_bias !== 'BALANCED' ? micro.whale_tape_bias : '';
+        if (wallEv) {
+          pill.textContent = `🐋 ${wallEv.replace(/_/g, ' ')}`;
+          pill.className = 'chip-v mono ' + (wallEv.includes('ASK_WALL_EATEN') ? 'badge-bull' : 'badge-bear');
+        } else if (wBias) {
+          pill.textContent = wBias === 'WHALE_SWEEPING_ASKS' ? '🐋 WHALE BUY SWEEP' : '🐋 WHALE BID DUMP';
+          pill.className = 'chip-v mono ' + (wBias === 'WHALE_SWEEPING_ASKS' ? 'badge-bull' : 'badge-bear');
+        } else {
+          const fc = micro.frame_counts || {};
+          pill.textContent = `LIVE T:${fc.aggTrade || 0} D:${fc.depth10 || 0}`;
+          pill.className = 'chip-v badge-bull mono';
+        }
       }
     }
 
@@ -926,7 +1033,7 @@
       document.getElementById('sc-tab-a').className = 'play-tab' + (key === 'A' ? ' active-long' : '');
       document.getElementById('sc-tab-b').className = 'play-tab' + (key === 'B' ? ' active-short' : '');
 
-      const v = this.snapshot?.verdict;
+      const v = this._activeVerdict();
       if (!v) return;
       const play = key === 'A' ? v.play_a : v.play_b;
       if (!play) return;
@@ -1025,7 +1132,10 @@
       const effLossPerCoin = stopDist + feePerCoin;
 
       const targetRisk = equity * (Math.max(riskPct, 0.05) / 100.0);
-      const atrPct = this.snapshot?.tf_3m?.summary?.atr_pct ?? 0.4;
+      const atrPct =
+        (this.activeTf === '5m' ? this.snapshot?.tf_5m?.summary?.atr_pct : this.snapshot?.tf_3m?.summary?.atr_pct) ??
+        this.snapshot?.tf_3m?.summary?.atr_pct ??
+        0.4;
       const spreadPct = this.snapshot?.orderbook?.spread_pct ?? 0.01;
       const lev = spreadPct > 0.04 || atrPct > 1.2 ? 2 : atrPct > 0.7 ? 3 : 5;
 
@@ -1035,8 +1145,11 @@
 
       const step = this.snapshot?.meta?.stepSize || 0.001;
       const qPrec = this.snapshot?.meta?.quantityPrecision ?? 3;
+      const minQty = Number(this.snapshot?.meta?.minQty || 0);
+      const minNotional = Number(this.snapshot?.meta?.minNotional || 0);
       const qty = step > 0 ? Math.floor((rawQty + 1e-12) / step) * step : rawQty;
       const notional = qty * entry;
+      const belowMin = (minQty > 0 && qty + 1e-12 < minQty) || (minNotional > 0 && notional + 1e-9 < minNotional);
       const rtFeeUsd = notional * (rtFeePct / 100.0);
       const netRiskUsd = qty * stopDist + rtFeeUsd;
       const dragPct = (rtFeeUsd / Math.max(netRiskUsd, 1e-9)) * 100.0;
@@ -1051,7 +1164,9 @@
         }
       }
 
-      document.getElementById('sc-res-qty').textContent = `${qty.toFixed(qPrec)} coins`;
+      const qtyResEl = document.getElementById('sc-res-qty');
+      qtyResEl.textContent = `${qty.toFixed(qPrec)} coins` + (belowMin ? ' (Below Min!)' : '');
+      qtyResEl.className = 'mono' + (belowMin ? ' bear-txt' : '');
       document.getElementById('sc-res-notional').textContent = `$${notional.toFixed(2)} (${lev}x)`;
       document.getElementById('sc-res-fees').textContent = `$${rtFeeUsd.toFixed(2)} (${dragPct.toFixed(0)}% of 1R)`;
       document.getElementById('sc-res-netrisk').textContent = `$${netRiskUsd.toFixed(2)}`;
@@ -1069,10 +1184,10 @@
       for (const panel of Object.values(this.panels)) {
         if (!panel.tfData) continue;
         if (this.toggles.smc) {
-          const byTime = new Map();
+          const byKey = new Map();
           const sweeps = (panel.tfData.structure?.sweeps || []).slice(-4);
           for (const s of sweeps) {
-            byTime.set(s.time, {
+            byKey.set(`${s.time}_SWP_${s.direction}`, {
               time: s.time,
               position: s.direction === 'LONG' ? 'belowBar' : 'aboveBar',
               color: s.direction === 'LONG' ? '#0ecb81' : '#f6465d',
@@ -1083,7 +1198,7 @@
           const whEvents = (panel.tfData.structure?.whale_reversals?.events || []).slice(-4);
           for (const ev of whEvents) {
             const isBot = ev.signal === 'BOTTOM_REVERSAL';
-            byTime.set(ev.time, {
+            byKey.set(`${ev.time}_WH_${ev.signal}`, {
               time: ev.time,
               position: isBot ? 'belowBar' : 'aboveBar',
               color: isBot ? '#00f5d4' : '#ff4081',
@@ -1091,7 +1206,7 @@
               text: ev.marker_text || (isBot ? 'SPRING' : 'UTAD'),
             });
           }
-          panel.candleSeries.setMarkers(Array.from(byTime.values()).sort((a, b) => a.time - b.time));
+          panel.candleSeries.setMarkers(Array.from(byKey.values()).sort((a, b) => a.time - b.time));
         } else {
           panel.candleSeries.setMarkers([]);
         }
@@ -1099,13 +1214,20 @@
         for (const pl of panel.priceLines) panel.candleSeries.removePriceLine(pl);
         panel.priceLines = [];
 
-        if (this.toggles.plays && this.snapshot.verdict) {
+        const panelVerdict =
+          panel.tf === '5m' && this.snapshot.verdict_5m
+            ? this.snapshot.verdict_5m
+            : this.snapshot.verdict_3m || this.snapshot.verdict;
+        if (this.toggles.plays && panelVerdict) {
           const pinned = this.pinnedSignal && this.pinnedSignal.symbol === this.snapshot.symbol ? this.pinnedSignal : null;
-          const play = pinned || (this.selectedPlay === 'A' ? this.snapshot.verdict.play_a : this.snapshot.verdict.play_b);
+          const play = pinned || (this.selectedPlay === 'A' ? panelVerdict.play_a : panelVerdict.play_b);
           if (play) {
             const entryPx = Number(play.entry_price || 0);
             const e1Px = Number(play.entry_ladder?.e1_price || 0);
             const e2Px = Number(play.entry_ladder?.e2_price || 0);
+            const e2Weight = Number(play.entry_ladder?.e2_weight ?? (pinned ? 0.4 : 0));
+            const hasDeepE2 = e2Weight > 0.01 && e2Px > 0 && Math.abs(e2Px - entryPx) > 1e-12;
+            const hasLegacyE1 = !hasDeepE2 && Number(play.entry_ladder?.e1_weight ?? 1) < 0.99 && e1Px > 0 && Math.abs(e1Px - entryPx) > 1e-12;
             const slPx = Number(play.active_stop_loss || play.stop_loss || 0);
             const slLbl =
               pinned && play.ratchet_stage === 'LOCKED_TP1'
@@ -1114,10 +1236,10 @@
                 ? '🔒 BE SL'
                 : 'TIGHT SL';
             const defs = [];
-            if (e2Px > 0 && Math.abs(e2Px - entryPx) > 1e-12) {
+            if (hasDeepE2) {
               defs.push({ price: entryPx, color: '#00d2ff', title: `SCALP E1 (60%)`, style: LightweightCharts.LineStyle.Solid });
               defs.push({ price: e2Px, color: '#38bdf8', title: 'E2 (40% Deep)', style: LightweightCharts.LineStyle.Dotted });
-            } else if (e1Px > 0 && Math.abs(e1Px - entryPx) > 1e-12) {
+            } else if (hasLegacyE1) {
               defs.push({ price: e1Px, color: '#38bdf8', title: 'E1 (40%)', style: LightweightCharts.LineStyle.Dotted });
               defs.push({ price: entryPx, color: '#00d2ff', title: 'E2 (60%)', style: LightweightCharts.LineStyle.Solid });
             } else {
@@ -1246,8 +1368,8 @@
       if (this.toggles.smc && renderer && panel.tfData.structure?.whale_reversals) {
         renderer.drawWhaleReversals(ctx, series, timeScale, panel.tfData.structure.whale_reversals, plotW, plotH);
       }
-      if (this.toggles.liq && renderer?.drawWhaleWalls && this.snapshot?.microstructure) {
-        renderer.drawWhaleWalls(ctx, series, this.snapshot.microstructure, plotW, plotH, this.snapshot?.meta?.pricePrecision ?? 4);
+      if (this.toggles.liq && renderer?.drawWhaleWalls && this.snapshot?.orderbook) {
+        renderer.drawWhaleWalls(ctx, series, this.snapshot.orderbook, plotW, plotH, this.snapshot?.meta?.pricePrecision ?? 4);
       }
       if (this.toggles.smc && panel.tfData.structure?.bos_choch) {
         for (const ev of panel.tfData.structure.bos_choch) {

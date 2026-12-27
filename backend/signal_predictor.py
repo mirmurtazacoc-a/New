@@ -73,6 +73,7 @@ def walk_forward_backtest(
     side: str,
     archetype: str = "AUTO",
     horizon_bars: int = 20,
+    symbol: str = "",
 ) -> Dict[str, Any]:
     """
     Chronologically backtest the directional setup over historical closed candles,
@@ -85,6 +86,9 @@ def walk_forward_backtest(
         candles = candles[:-1]
     n = len(candles)
     req_family = _classify_wf_family(archetype)
+    sym_u = str(symbol or "").upper()
+    _majors = {"BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT"}
+    min_stop_pct = 0.0045 if sym_u in _majors else (0.0055 if sym_u else 0.0020)
     if n < 50:
         return {
             "sample_trades": 0,
@@ -132,7 +136,7 @@ def walk_forward_backtest(
             triggered = False
             use_resting_limit = False
             entry = float(closes[t])
-            risk = max(1.05 * atr, entry * 0.002)
+            risk = max(1.05 * atr, entry * min_stop_pct)
 
             if fam == "SWEEP_REVERSAL":
                 if is_long:
@@ -142,7 +146,7 @@ def walk_forward_backtest(
                     triggered = bool(sweep_hit or os_spring)
                     if triggered:
                         wick_risk = entry - (float(lows[t]) - 0.18 * atr)
-                        risk = max(0.85 * atr, entry * 0.002, min(1.85 * atr, wick_risk))
+                        risk = max(0.85 * atr, entry * min_stop_pct, min(1.85 * atr, wick_risk))
                 else:
                     upper_wick = highs[t] - max(opens[t], closes[t])
                     sweep_hit = highs[t] > prior_high_10 and closes[t] < prior_high_10 and (rvol >= 1.05 or upper_wick / rng >= 0.30)
@@ -150,7 +154,7 @@ def walk_forward_backtest(
                     triggered = bool(sweep_hit or ob_utad)
                     if triggered:
                         wick_risk = (float(highs[t]) + 0.18 * atr) - entry
-                        risk = max(0.85 * atr, entry * 0.002, min(1.85 * atr, wick_risk))
+                        risk = max(0.85 * atr, entry * min_stop_pct, min(1.85 * atr, wick_risk))
 
             elif fam == "COIL_BREAKOUT":
                 recent_rng_5 = float(np.mean(highs[t - 5 : t] - lows[t - 5 : t]))
@@ -163,7 +167,11 @@ def walk_forward_backtest(
 
             elif fam == "FVG_PULLBACK":
                 if is_long:
-                    has_bull_fvg = lows[t] > highs[t - 2] and (closes[t - 1] - opens[t - 1]) > 0.35 * atr
+                    has_bull_fvg = (
+                        lows[t] > highs[t - 2]
+                        and (closes[t - 1] - opens[t - 1]) > 0.35 * atr
+                        and fast_ma[t] >= slow_ma[t] * 0.998
+                    )
                     in_ema_pocket = (
                         fast_ma[t] > slow_ma[t]
                         and lows[t] <= fast_ma[t] * 1.005
@@ -177,14 +185,18 @@ def walk_forward_backtest(
                         fvg_anchor = 0.35 * float(highs[t - 2]) + 0.65 * float(lows[t])
                         entry = min(float(closes[t]), max(float(closes[t]) - 1.15 * atr, fvg_anchor))
                         raw_sl = float(highs[t - 2]) - 0.35 * atr
-                        risk = max(0.90 * atr, entry * 0.002, min(1.75 * atr, entry - raw_sl))
+                        risk = max(0.90 * atr, entry * min_stop_pct, min(1.75 * atr, entry - raw_sl))
                     elif in_ema_pocket:
                         triggered = True
                         use_resting_limit = abs(closes[t] - fast_ma[t]) > 0.12 * atr
                         entry = min(float(closes[t]), max(float(closes[t]) - 0.35 * atr, float(fast_ma[t])))
-                        risk = max(1.00 * atr, entry * 0.002)
+                        risk = max(1.00 * atr, entry * min_stop_pct)
                 else:
-                    has_bear_fvg = highs[t] < lows[t - 2] and (opens[t - 1] - closes[t - 1]) > 0.35 * atr
+                    has_bear_fvg = (
+                        highs[t] < lows[t - 2]
+                        and (opens[t - 1] - closes[t - 1]) > 0.35 * atr
+                        and fast_ma[t] <= slow_ma[t] * 1.002
+                    )
                     in_ema_pocket = (
                         fast_ma[t] < slow_ma[t]
                         and highs[t] >= fast_ma[t] * 0.995
@@ -198,12 +210,12 @@ def walk_forward_backtest(
                         fvg_anchor = 0.65 * float(highs[t]) + 0.35 * float(lows[t - 2])
                         entry = max(float(closes[t]), min(float(closes[t]) + 1.15 * atr, fvg_anchor))
                         raw_sl = float(lows[t - 2]) + 0.35 * atr
-                        risk = max(0.90 * atr, entry * 0.002, min(1.75 * atr, raw_sl - entry))
+                        risk = max(0.90 * atr, entry * min_stop_pct, min(1.75 * atr, raw_sl - entry))
                     elif in_ema_pocket:
                         triggered = True
                         use_resting_limit = abs(closes[t] - fast_ma[t]) > 0.12 * atr
                         entry = max(float(closes[t]), min(float(closes[t]) + 0.35 * atr, float(fast_ma[t])))
-                        risk = max(1.00 * atr, entry * 0.002)
+                        risk = max(1.00 * atr, entry * min_stop_pct)
 
             else:
                 if is_long:
@@ -350,10 +362,9 @@ def walk_forward_backtest(
     outcomes_r = _run_family_sim(req_family)
     matched_label = req_family
     if req_family != "AUTO" and len(outcomes_r) < 2:
-        auto_outcomes = _run_family_sim("AUTO")
-        if auto_outcomes:
-            outcomes_r = outcomes_r + auto_outcomes
-            matched_label = f"{req_family}_SPARSE_AUTO"
+        # v6.0: Never substitute unrelated trend-pullback AUTO trades into SWEEP_REVERSAL or COIL_BREAKOUT!
+        # Let sparse reversal/coil histories shrink naturally toward the neutral 0.50 Beta(3, 3) prior.
+        matched_label = f"{req_family}_SPARSE"
 
     total = len(outcomes_r)
     if total == 0:
@@ -416,21 +427,25 @@ def calibrate_setup_prediction(
     use_online_ml: bool = True,
     wf_macro_90d: Optional[Dict[str, Any]] = None,
     alpha_context: Optional[Dict[str, Any]] = None,
+    tp1_rr: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Fuse structural/order-flow confluence + Whale Short/Long Liquidity Magnet alignment
     with walk-forward Bayesian posterior AND the online self-learning calibration engine
     into a calibrated Win Probability %, Expected R, and Grade.
     """
+    is_scalp_tf = timeframe in ("3m", "5m")
     edge_spread = max(-30, min(55, confluence_score - counter_score))
-    base_logit = -0.18 + 0.024 * (confluence_score - 50) + 0.014 * edge_spread
+    base_logit = -0.22 + 0.024 * (confluence_score - 50) + 0.014 * edge_spread
+    if confluence_score < 58 or edge_spread < 12:
+        base_logit -= 0.16
     base_logit += max(-0.25, min(0.16, float(liquidity_bonus_logit)))
 
-    # Volume & timeframe-aware R:R bonuses (5m passes after-fee net_rr; 15m passes structural R:R)
+    # Volume & timeframe-aware R:R bonuses (3m/5m pass after-fee net_rr; 15m/1h pass structural R:R)
     if rvol >= 1.4:
         base_logit += 0.16
-    rr_bonus_thr = 1.85 if timeframe == "5m" else 2.30
-    rr_pen_thr = 1.45 if timeframe == "5m" else 1.80
+    rr_bonus_thr = 1.85 if is_scalp_tf else 2.30
+    rr_pen_thr = 1.45 if is_scalp_tf else 1.80
     if rr_ratio >= rr_bonus_thr:
         base_logit += 0.12
     elif rr_ratio < rr_pen_thr:
@@ -456,39 +471,46 @@ def calibrate_setup_prediction(
         base_logit -= 0.35
 
     structural_prob = 1.0 / (1.0 + math.exp(-base_logit))
-    wf_prob_intra = float(wf_stats.get("posterior_win_prob", 0.54))
+    wf_prob_intra = float(wf_stats.get("posterior_win_prob", 0.52))
     wf_n = int(wf_stats.get("sample_trades", 0) or 0)
-    wf_pf = float(wf_stats.get("profit_factor", 1.25) or 1.25)
+    wf_pf = float(wf_stats.get("profit_factor", 1.20) or 1.20)
 
     wf_90d_n = int((wf_macro_90d or {}).get("sample_trades", 0) or 0)
     wf_90d_prob = float((wf_macro_90d or {}).get("posterior_win_prob", wf_prob_intra))
-    wf_90d_pf = float((wf_macro_90d or {}).get("profit_factor", 1.25) or 1.25)
-    if wf_macro_90d and wf_90d_n >= 4:
-        w_90d = 0.60 if wf_n < 3 else 0.40
+    wf_90d_pf = float((wf_macro_90d or {}).get("profit_factor", 1.20) or 1.20)
+    fam_cal = _classify_wf_family(archetype)
+    if wf_macro_90d and wf_90d_n >= 4 and fam_cal != "SWEEP_REVERSAL":
+        # v6.0: Cap 4H 90D trend backtest influence (<=22%) and zero it on SWEEP_REVERSAL so 3-day trend sims never override 15m/1H reversals
+        w_90d = 0.22 if wf_n < 3 else 0.15
         wf_prob = (1.0 - w_90d) * wf_prob_intra + w_90d * wf_90d_prob
     else:
         wf_prob = wf_prob_intra
 
-    # Blend 58% live structural/order-flow model + 42% multi-horizon (intraday + 90D 3-month) walk-forward posterior
+    # Blend 58% live structural/order-flow model + 42% multi-horizon (intraday + 90D) walk-forward posterior
     blended_prob = max(0.32, min(0.89, 0.58 * structural_prob + 0.42 * wf_prob))
 
-    # Anti-Bleed Guard (v4.6 Golden-Era Restoration): block negative walk-forward expectancy without starving 54-60% WR 5m/15m leaders
-    if timeframe == "5m":
+    # Anti-Bleed Guard: block negative walk-forward expectancy without starving 54-60% WR leaders
+    if is_scalp_tf:
         negative_wf_edge = (wf_n >= 9 and (wf_pf < 1.03 or wf_prob_intra < 0.515)) or (wf_n >= 5 and wf_pf < 0.94)
     else:
         negative_wf_edge = (
             (wf_n >= 6 and wf_pf < 1.00)
             or (wf_n >= 3 and wf_pf < 0.92)
-            or (wf_90d_n >= 10 and wf_90d_pf < 0.91 and wf_pf < 1.05)
+            or (wf_90d_n >= 10 and wf_90d_pf < 0.91 and wf_pf < 1.05 and fam_cal != "SWEEP_REVERSAL")
         )
     if negative_wf_edge:
         blended_prob = min(blended_prob, 0.58)
 
     heuristic_win_prob_pct = round(blended_prob * 100.0, 1)
 
-    # Expected R capped at realistic 3.5R ceiling, accounting for 50% TP1 scale (~57% of TP2)
+    # Expected R capped at realistic 3.5R ceiling, accounting for exact 50% TP1 + 50% TP2 runner split
     capped_rr = min(rr_ratio, 3.5)
-    effective_win_r = 0.5 * min(1.45, capped_rr * 0.57) + 0.5 * capped_rr
+    eff_tp1_r = (
+        min(capped_rr, max(0.85, float(tp1_rr)))
+        if (tp1_rr is not None and float(tp1_rr) > 0)
+        else min(1.45, capped_rr * 0.57)
+    )
+    effective_win_r = 0.5 * eff_tp1_r + 0.5 * capped_rr
     heuristic_expected_r = round(blended_prob * effective_win_r - (1.0 - blended_prob) * 1.0, 2)
 
     win_prob_pct = heuristic_win_prob_pct
@@ -499,7 +521,7 @@ def calibrate_setup_prediction(
         ml_cal = get_online_learner().score_setup(
             symbol=symbol,
             side=side,
-            timeframe=timeframe,
+            timeframe="5m" if is_scalp_tf else ("15m" if timeframe in ("15m", "1h") else timeframe),
             heuristic_prob=blended_prob,
             heuristic_expected_r=heuristic_expected_r,
             archetype=archetype,
@@ -523,13 +545,13 @@ def calibrate_setup_prediction(
         expected_r = round(0.65 * prob_based_r + 0.35 * float(ml_cal["calibrated_expected_r"]), 2)
 
     severe_trap = "FUNDING_WHIPSAW" in trap_codes or negative_wf_edge or bool(ml_cal and ml_cal.get("quarantined"))
-    min_aplus_prob = 69.5 if timeframe == "5m" else 70.5
-    min_aplus_rr = 1.72 if timeframe == "5m" else 2.05
-    min_aplus_er = 0.52 if timeframe == "5m" else 0.62
-    min_a_prob = 63.0 if timeframe == "5m" else 62.5
-    min_a_rr = 1.55 if timeframe == "5m" else 1.95
-    min_a_er = 0.34 if timeframe == "5m" else 0.36
-    min_b_rr = 1.40 if timeframe == "5m" else 1.65
+    min_aplus_prob = 69.5 if is_scalp_tf else 70.5
+    min_aplus_rr = 1.72 if is_scalp_tf else 2.05
+    min_aplus_er = 0.52 if is_scalp_tf else 0.62
+    min_a_prob = 63.0 if is_scalp_tf else 62.5
+    min_a_rr = 1.55 if is_scalp_tf else 1.95
+    min_a_er = 0.34 if is_scalp_tf else 0.36
+    min_b_rr = 1.40 if is_scalp_tf else 1.65
     chop_aplus_ok = True
     if isinstance(alpha_context, dict) and alpha_context.get("chop14") is not None:
         chop_aplus_ok = float(alpha_context.get("chop14")) <= 61.0

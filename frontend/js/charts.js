@@ -597,8 +597,10 @@
       this.redrawAll();
     }
 
-    setSelectedPlay(playKey) {
-      this.pinnedSignal = null;
+    setSelectedPlay(playKey, clearPin = false) {
+      if (clearPin) {
+        this.pinnedSignal = null;
+      }
       this.selectedPlay = playKey;
       this._refreshMarkersAndPlayLines();
       this.redrawAll();
@@ -648,6 +650,43 @@
         arr[arr.length - 1] = candle;
       } else {
         arr.push(candle);
+      }
+      // Step live forming-bar MA(7/25/99) and intraday Session VWAP so lines never freeze between bar closes
+      const ind = panel.tfData.indicators || {};
+      const stepSma = (series, sArr, period) => {
+        if (!series || !sArr || arr.length < period) return;
+        let sum = 0;
+        for (let i = arr.length - period; i < arr.length; i++) sum += Number(arr[i].close || 0);
+        const val = sum / period;
+        try {
+          series.update({ time: candle.time, value: val });
+          if (sArr.length && sArr[sArr.length - 1].time === candle.time) sArr[sArr.length - 1].value = val;
+          else sArr.push({ time: candle.time, value: val });
+        } catch (_) {}
+      };
+      stepSma(panel.ma7Series, ind.ma7, 7);
+      stepSma(panel.ma25Series, ind.ma25, 25);
+      stepSma(panel.ma99Series, ind.ma99, 99);
+      if (panel.vwapSeries && Array.isArray(ind.vwap) && arr.length) {
+        const dayBucket = Math.floor(Number(candle.time) / 86400);
+        let pv = 0;
+        let vv = 0;
+        for (let i = arr.length - 1; i >= 0; i--) {
+          const b = arr[i];
+          if (Math.floor(Number(b.time) / 86400) !== dayBucket) break;
+          const vol = Number(b.volume || 0);
+          const tp = (Number(b.high || b.close) + Number(b.low || b.close) + Number(b.close)) / 3.0;
+          pv += tp * vol;
+          vv += vol;
+        }
+        if (vv > 0) {
+          const vwapNow = pv / vv;
+          try {
+            panel.vwapSeries.update({ time: candle.time, value: vwapNow });
+            if (ind.vwap.length && ind.vwap[ind.vwap.length - 1].time === candle.time) ind.vwap[ind.vwap.length - 1].value = vwapNow;
+            else ind.vwap.push({ time: candle.time, value: vwapNow });
+          } catch (_) {}
+        }
       }
       // Trim or retire live FVGs as forming wicks fill >=75% of the gap
       const fvgs = panel.tfData.structure?.fvgs;
@@ -773,13 +812,18 @@
         }
         panel.priceLines = [];
 
-        if (this.toggles.plays && this.snapshot.verdict) {
+        const panelVerdict =
+          panel.tf === '1h' && this.snapshot.verdict_1h ? this.snapshot.verdict_1h : this.snapshot.verdict;
+        if (this.toggles.plays && panelVerdict) {
           const pinned = this.pinnedSignal && this.pinnedSignal.symbol === this.snapshot.symbol ? this.pinnedSignal : null;
-          const play = pinned || (this.selectedPlay === 'A' ? this.snapshot.verdict.play_a : this.snapshot.verdict.play_b);
+          const play = pinned || (this.selectedPlay === 'A' ? panelVerdict.play_a : panelVerdict.play_b);
           if (play) {
             const entryPx = Number(play.entry_price || 0);
             const e1Px = Number(play.entry_ladder?.e1_price || 0);
             const e2Px = Number(play.entry_ladder?.e2_price || 0);
+            const e2Weight = Number(play.entry_ladder?.e2_weight ?? (pinned ? 0.4 : 0));
+            const hasDeepE2 = e2Weight > 0.01 && e2Px > 0 && Math.abs(e2Px - entryPx) > 1e-12;
+            const hasLegacyE1 = !hasDeepE2 && Number(play.entry_ladder?.e1_weight ?? 1) < 0.99 && e1Px > 0 && Math.abs(e1Px - entryPx) > 1e-12;
             const slPx = Number(play.active_stop_loss || play.stop_loss || 0);
             const slLbl =
               pinned && play.ratchet_stage === 'LOCKED_TP1'
@@ -788,11 +832,11 @@
                 ? '🔒 BE SL'
                 : `${pinned ? 'PIN' : this.selectedPlay} MARK SL`;
             const lines = [];
-            if (e2Px > 0 && Math.abs(e2Px - entryPx) > 1e-12) {
-              // v3.4/v3.5 Inverted Ladder: E1 (60% Core) at entryPx, E2 (40% Deep Zone) deeper toward SL
+            if (hasDeepE2) {
+              // Inverted Ladder: E1 (60% Core) at entryPx, E2 (40% Deep Zone) deeper toward SL
               lines.push({ price: entryPx, color: '#f0b90b', title: `${pinned ? 'PIN' : this.selectedPlay} E1 (60%)`, style: LightweightCharts.LineStyle.Solid });
               lines.push({ price: e2Px, color: '#38bdf8', title: 'E2 (40% Deep)', style: LightweightCharts.LineStyle.Dotted });
-            } else if (e1Px > 0 && Math.abs(e1Px - entryPx) > 1e-12) {
+            } else if (hasLegacyE1) {
               // Legacy Ladder fallback
               lines.push({ price: e1Px, color: '#38bdf8', title: 'E1 (40%)', style: LightweightCharts.LineStyle.Dotted });
               lines.push({ price: entryPx, color: '#f0b90b', title: 'E2 (60%)', style: LightweightCharts.LineStyle.Solid });

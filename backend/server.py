@@ -73,7 +73,8 @@ class PerpPulseHub:
         # Cached execution state for the currently active symbol
         self._active_snapshot: Dict[str, Any] = {}
         self._active_scalp_snapshot: Dict[str, Any] = {}
-        self._btc_1h_cache: Tuple[float, List[float]] = (0.0, [])
+        self._btc_1h_cache: Tuple[float, List[Dict[str, Any]]] = (0.0, [])
+        self._switch_epoch: int = 0
         self._radar_push_task: Optional[asyncio.Task] = None
         self._active_refresh_task: Optional[asyncio.Task] = None
         self._stop_evt = asyncio.Event()
@@ -110,14 +111,33 @@ class PerpPulseHub:
         await self.spot.close()
         await self.binance.close()
 
-    async def _get_btc_1h_closes(self) -> List[float]:
+    async def _get_btc_1h_klines(self) -> List[Dict[str, Any]]:
         now = time.time()
         if self._btc_1h_cache[1] and (now - self._btc_1h_cache[0]) < 60.0:
             return self._btc_1h_cache[1]
-        k1h = await self.binance.get_klines("BTCUSDT", "1h", limit=40)
-        closes = [float(c["close"]) for c in k1h]
-        self._btc_1h_cache = (now, closes)
-        return closes
+        k1h = await self.binance.get_klines("BTCUSDT", "1h", limit=45)
+        self._btc_1h_cache = (now, k1h)
+        return k1h
+
+    @staticmethod
+    def _align_1h_closes_by_time(
+        coin_k1h: List[Dict[str, Any]],
+        btc_k1h: List[Dict[str, Any]],
+    ) -> Tuple[List[float], List[float]]:
+        """Join closed 1H candles of coin and BTC strictly by timestamp so RS vs BTC never misaligns."""
+        c_closed = coin_k1h[:-1] if (len(coin_k1h) > 3 and not bool(coin_k1h[-1].get("is_closed", True))) else coin_k1h
+        b_closed = btc_k1h[:-1] if (len(btc_k1h) > 3 and not bool(btc_k1h[-1].get("is_closed", True))) else btc_k1h
+        btc_by_t = {int(b["time"]): float(b["close"]) for b in b_closed if "time" in b and "close" in b}
+        c_out: List[float] = []
+        b_out: List[float] = []
+        for c in c_closed:
+            t_c = int(c.get("time", 0) or 0)
+            if t_c in btc_by_t:
+                c_out.append(float(c["close"]))
+                b_out.append(btc_by_t[t_c])
+        if len(c_out) >= 6:
+            return c_out, b_out
+        return [float(c["close"]) for c in c_closed], [float(b["close"]) for b in b_closed]
 
     async def build_symbol_snapshot(self, symbol: str, force_macro: bool = False) -> Dict[str, Any]:
         """Build complete 15m/1H Execution + Silent 4H/1D Macro + Verdict package (zero 4H/1D raw candles)."""
@@ -133,13 +153,14 @@ class PerpPulseHub:
         prem_task = self.binance.get_premium_index(sym)
         t24_task = self.binance.get_ticker_24h(sym)
         deriv_task = self.binance.get_derivatives_positioning(sym, include_deep_capital=True)
-        ob_task = self.binance.get_orderbook_snapshot(sym, limit=50)
-        btc_task = self._get_btc_1h_closes()
+        ob_task = self.binance.get_orderbook_snapshot(sym, limit=500)
+        btc_task = self._get_btc_1h_klines()
 
-        k15, k1h, (k4h, k1d), prem, t24, deriv, ob_snap, btc_closes = await asyncio.gather(
+        k15, k1h, (k4h, k1d), prem, t24, deriv, ob_snap, btc_k1h = await asyncio.gather(
             k15_task, k1h_task, macro_task, prem_task, t24_task, deriv_task, ob_task, btc_task
         )
 
+        fund_hrs = max(1, int(prem.get("funding_interval_hours", deriv.get("funding_interval_hours", 8)) or 8))
         radar_st = dict(self.radar.market_state.get(sym, {}))
         mex_snap = self.multi_ex.get_symbol_consensus(
             sym,
@@ -149,10 +170,10 @@ class PerpPulseHub:
                 "oi_delta_15m_pct": float(deriv.get("oi_delta_15m_pct", 0.0) or 0.0),
                 "oi_delta_1h_pct": float(deriv.get("oi_delta_1h_pct", 0.0) or 0.0),
                 "funding_rate_pct": float(prem.get("funding_rate_pct", 0.0) or 0.0),
-                "funding_interval_hours": int(prem.get("funding_interval_hours", 8) or 8),
+                "funding_interval_hours": fund_hrs,
             },
         )
-        deriv = {**deriv, "multi_exchange": mex_snap}
+        deriv = {**deriv, "funding_interval_hours": fund_hrs, "multi_exchange": mex_snap}
 
         def _compute_symbol_pkg() -> Dict[str, Any]:
             tf_15m_loc = analyze_timeframe(k15, "15m")
@@ -162,16 +183,29 @@ class PerpPulseHub:
                 or (k15[-1]["close"] if k15 else 0.0)
                 or prem.get("mark_price", 0.0)
             )
-            coin_1h_closes_loc = [float(c["close"]) for c in k1h]
+            coin_1h_closes_loc, btc_1h_closes_loc = self._align_1h_closes_by_time(k1h, btc_k1h)
             macro_loc = analyze_silent_macro(
                 klines_4h=k4h,
                 klines_1d=k1d,
                 current_price=cur_px,
                 coin_1h_closes=coin_1h_closes_loc,
-                btc_1h_closes=btc_closes if sym != "BTCUSDT" else None,
+                btc_1h_closes=btc_1h_closes_loc if sym != "BTCUSDT" else None,
                 deriv=deriv,
             )
-            price_change_1h_loc = float(tf_1h_loc.get("summary", {}).get("bar_change_pct", 0.0) or 0.0)
+            # True rolling 60m & 15m price change (never collapses to 0.00% at top-of-hour / bar open!)
+            if len(k15) >= 5 and float(k15[-5].get("open", 0.0) or 0.0) > 0:
+                price_change_1h_loc = round(((cur_px - float(k15[-5]["open"])) / float(k15[-5]["open"])) * 100.0, 4)
+            else:
+                price_change_1h_loc = float(tf_1h_loc.get("summary", {}).get("bar_change_pct", 0.0) or 0.0)
+
+            s15_sum_loc = tf_15m_loc.get("summary", {})
+            if len(k15) >= 2 and float(k15[-2].get("open", 0.0) or 0.0) > 0 and not bool(k15[-1].get("is_closed", True)):
+                age_15_s = max(0, int(time.time()) - int(k15[-1].get("time", 0) or 0))
+                ref_15_open = float(k15[-2]["open"]) if age_15_s < 180 else float(k15[-1]["open"])
+                rolling_15m_chg = round(((cur_px - ref_15_open) / max(ref_15_open, 1e-12)) * 100.0, 4)
+            else:
+                rolling_15m_chg = float(s15_sum_loc.get("bar_change_pct", radar_st.get("change_15m_pct", 0.0)) or 0.0)
+
             traps_loc = evaluate_derivatives_traps(
                 mark_price=float(prem.get("mark_price", cur_px)),
                 index_price=float(prem.get("index_price", cur_px)),
@@ -181,9 +215,8 @@ class PerpPulseHub:
                 price_change_1h_pct=price_change_1h_loc,
                 stretch_4h_ma25_pct=float(macro_loc["stretch_4h_ma25_pct"]),
                 stretch_4h_ma99_pct=float(macro_loc["stretch_4h_ma99_pct"]),
-                funding_interval_hours=int(prem.get("funding_interval_hours", 8) or 8),
+                funding_interval_hours=fund_hrs,
             )
-            s15_sum_loc = tf_15m_loc.get("summary", {})
             sq_input_loc = {
                 **radar_st,
                 "last_price": cur_px,
@@ -191,11 +224,12 @@ class PerpPulseHub:
                 "low_24h": float(t24.get("low_24h", radar_st.get("low_24h", 0.0))),
                 "change_24h_pct": float(t24.get("change_24h_pct", radar_st.get("change_24h_pct", 0.0))),
                 "quote_volume_24h": float(t24.get("quote_volume_24h", radar_st.get("quote_volume_24h", 0.0))),
-                "change_15m_pct": float(s15_sum_loc.get("bar_change_pct", radar_st.get("change_15m_pct", 0.0))),
+                "change_15m_pct": rolling_15m_chg,
                 "rvol_15m": float(s15_sum_loc.get("effective_rvol", s15_sum_loc.get("rvol", 1.0)) or 1.0),
                 "rsi_15m": float(s15_sum_loc.get("rsi14", 50.0) or 50.0),
                 "stretch_4h_ma25_pct": float(macro_loc["stretch_4h_ma25_pct"]),
                 "funding_rate_pct": float(prem.get("funding_rate_pct", 0.0)),
+                "funding_interval_hours": fund_hrs,
                 "basis_pct": float(traps_loc["basis_pct"]),
                 "oi_delta_1h_pct": float(deriv.get("oi_delta_1h_pct", 0.0)),
             }
@@ -212,15 +246,32 @@ class PerpPulseHub:
                 squeeze_intel=sq_intel_loc,
                 funding_vel_1h_pct=float(radar_st.get("funding_vel_1h_pct", 0.0) or 0.0),
                 ob_walls=ob_snap,
+                primary_tf="15m",
+            )
+            verdict_1h_loc = generate_master_verdict(
+                symbol=sym,
+                tf_15m=tf_15m_loc,
+                tf_1h=tf_1h_loc,
+                macro=macro_loc,
+                traps=traps_loc,
+                deriv=deriv,
+                funding_rate_pct=float(prem.get("funding_rate_pct", 0.0)),
+                tick_size=float(meta.get("tickSize", 0.01)),
+                squeeze_intel=sq_intel_loc,
+                funding_vel_1h_pct=float(radar_st.get("funding_vel_1h_pct", 0.0) or 0.0),
+                ob_walls=ob_snap,
+                primary_tf="1h",
             )
             return {
                 "current_price": cur_px,
+                "price_change_1h_pct": price_change_1h_loc,
                 "tf_15m": tf_15m_loc,
                 "tf_1h": tf_1h_loc,
                 "macro": macro_loc,
                 "traps": traps_loc,
                 "squeeze_intel": sq_intel_loc,
                 "verdict": verdict_loc,
+                "verdict_1h": verdict_1h_loc,
             }
 
         pkg = await asyncio.to_thread(_compute_symbol_pkg)
@@ -231,6 +282,7 @@ class PerpPulseHub:
         traps = pkg["traps"]
         squeeze_intel = pkg["squeeze_intel"]
         verdict = pkg["verdict"]
+        verdict_1h = pkg["verdict_1h"]
 
         now_ms = int(time.time() * 1000)
         perp_vol_24h = float(t24.get("quote_volume_24h", radar_st.get("quote_volume_24h", 0.0)) or 0.0)
@@ -239,8 +291,9 @@ class PerpPulseHub:
         combined_vol_24h = round(perp_vol_24h + spot_vol_24h, 2)
         oi_coins = float(deriv.get("open_interest_coins", 0.0) or 0.0)
         oi_usdt = round(oi_coins * current_price, 2) if oi_coins > 0 else float(deriv.get("open_interest_usdt", 0.0) or 0.0)
+        # Keep derivatives.open_interest_usdt strictly synced with live oi_coins * current_price (eliminates 30s header OI flicker!)
+        deriv["open_interest_usdt"] = oi_usdt
         fund_pct = float(prem.get("funding_rate_pct", 0.0) or 0.0)
-        fund_hrs = max(1, int(prem.get("funding_interval_hours", 8) or 8))
         funding_apr_pct = round(fund_pct * (24.0 / fund_hrs) * 365.0, 2)
 
         # Deterministic Dollar-Denominated Net Taker Capital Inflow/Outflow ($) from 15m & 1H bars
@@ -344,6 +397,7 @@ class PerpPulseHub:
                 "next_funding_ms": int(prem.get("next_funding_ms", 0)),
                 "short_liq_15m_usd": float(radar_st.get("short_liq_15m_usd", 0.0)),
                 "long_liq_15m_usd": float(radar_st.get("long_liq_15m_usd", 0.0)),
+                "price_change_1h_pct": float(pkg.get("price_change_1h_pct", 0.0)),
             },
             "derivatives": deriv,
             "traps": traps,
@@ -351,6 +405,7 @@ class PerpPulseHub:
             "tf_15m": tf_15m,
             "tf_1h": tf_1h,
             "verdict": verdict,
+            "verdict_1h": verdict_1h,
             "ai_enabled": bool(config.GEMINI_API_KEY),
         }
 
@@ -380,25 +435,25 @@ class PerpPulseHub:
         k15m_task = self.binance.get_klines(sym, "15m", limit=120)
         k1h_task = self.binance.get_klines(sym, "1h", limit=100)
         macro_task = self.binance.get_macro_klines_cached(sym)
-        ob_task = self.binance.get_orderbook_snapshot(sym, limit=50)
+        ob_task = self.binance.get_orderbook_snapshot(sym, limit=500)
 
         k3m, k5m, k15m, k1h, (k4h, _), ob_raw = await asyncio.gather(
             k3m_task, k5m_task, k15m_task, k1h_task, macro_task, ob_task
         )
 
-        # Seed initial order book into stream manager ONLY when building for the active symbol
+        # Seed initial Top-10 order book into stream manager ONLY when building for the active symbol
         if sym == self.active_symbol and (self.scalp_stream.symbol != sym or not self.scalp_stream.bids_10):
             self.scalp_stream.best_bid = ob_raw["best_bid"]
             self.scalp_stream.best_ask = ob_raw["best_ask"]
-            self.scalp_stream.bids_10 = ob_raw["bids"]
-            self.scalp_stream.asks_10 = ob_raw["asks"]
+            self.scalp_stream.bids_10 = (ob_raw.get("bids") or [])[:10]
+            self.scalp_stream.asks_10 = (ob_raw.get("asks") or [])[:10]
 
-        use_stream_ob = (self.scalp_stream.symbol == sym and bool(self.scalp_stream.bids_10))
+        use_stream_ob = (self.scalp_stream.symbol == sym and self.scalp_stream.is_running and bool(self.scalp_stream.bids_10))
         ob_metrics = evaluate_orderbook_and_spread(
             best_bid=(self.scalp_stream.best_bid if use_stream_ob else 0.0) or ob_raw["best_bid"],
             best_ask=(self.scalp_stream.best_ask if use_stream_ob else 0.0) or ob_raw["best_ask"],
-            bids=(self.scalp_stream.bids_10 if use_stream_ob else None) or ob_raw["bids"],
-            asks=(self.scalp_stream.asks_10 if use_stream_ob else None) or ob_raw["asks"],
+            bids=(self.scalp_stream.bids_10 if use_stream_ob else None) or (ob_raw.get("bids") or [])[:10],
+            asks=(self.scalp_stream.asks_10 if use_stream_ob else None) or (ob_raw.get("asks") or [])[:10],
         )
         ob_metrics["significant_bid_walls"] = ob_raw.get("significant_bid_walls", [])
         ob_metrics["significant_ask_walls"] = ob_raw.get("significant_ask_walls", [])
@@ -412,27 +467,63 @@ class PerpPulseHub:
         current_price = float(k3m[-1]["close"] if k3m else (ob_metrics["best_bid"] or 0.0))
         radar_st = dict(self.radar.market_state.get(sym, {}))
         mex_scalp = self.multi_ex.get_symbol_consensus(sym, radar_st)
+        fund_iv_sc = max(1, int(radar_st.get("funding_interval_hours", self.binance.get_symbol_funding_interval(sym) or 8) or 8))
+        fund_8h_sc = float(radar_st.get("funding_rate_pct", 0.0) or 0.0) * (8.0 / float(fund_iv_sc))
 
-        def _compute_scalp_pkg() -> Tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]], Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+        def _compute_scalp_pkg() -> Dict[str, Any]:
             tf_3m_loc = analyze_scalp_timeframe(k3m, "3m")
             tf_5m_loc = analyze_scalp_timeframe(k5m, "5m")
-            cvd_s_loc, cvd_m_loc = compute_cvd_from_klines(k3m)
+            cvd_s3_loc, cvd_m3_loc = compute_cvd_from_klines(k3m)
+            cvd_s5_loc, cvd_m5_loc = compute_cvd_from_klines(k5m)
             guard_loc = analyze_silent_scalp_guardrails(k15m, k1h, k4h, current_price)
-            verdict_loc = generate_scalp_verdict(
+            verdict_3m_loc = generate_scalp_verdict(
                 symbol=sym,
                 tf_3m=tf_3m_loc,
                 tf_5m=tf_5m_loc,
-                cvd_meta=cvd_m_loc,
+                cvd_meta=cvd_m3_loc,
                 guardrails=guard_loc,
                 ob_metrics=ob_metrics,
                 tick_size=float(meta.get("tickSize", 0.01)),
-                funding_rate_pct=float(radar_st.get("funding_rate_pct", 0.0) or 0.0),
+                funding_rate_pct=fund_8h_sc,
+                primary_tf="3m",
             )
-            return tf_3m_loc, tf_5m_loc, cvd_s_loc, cvd_m_loc, guard_loc, verdict_loc
+            verdict_5m_loc = generate_scalp_verdict(
+                symbol=sym,
+                tf_3m=tf_3m_loc,
+                tf_5m=tf_5m_loc,
+                cvd_meta=cvd_m5_loc,
+                guardrails=guard_loc,
+                ob_metrics=ob_metrics,
+                tick_size=float(meta.get("tickSize", 0.01)),
+                funding_rate_pct=fund_8h_sc,
+                primary_tf="5m",
+            )
+            return {
+                "tf_3m": tf_3m_loc,
+                "tf_5m": tf_5m_loc,
+                "cvd_3m_series": cvd_s3_loc,
+                "cvd_3m_meta": cvd_m3_loc,
+                "cvd_5m_series": cvd_s5_loc,
+                "cvd_5m_meta": cvd_m5_loc,
+                "guardrails": guard_loc,
+                "verdict_3m": verdict_3m_loc,
+                "verdict_5m": verdict_5m_loc,
+            }
 
-        tf_3m, tf_5m, cvd_series, cvd_meta, guardrails, verdict = await asyncio.to_thread(_compute_scalp_pkg)
-        if sym == self.active_symbol and (not self.scalp_stream.is_running or self.scalp_stream.symbol == sym):
-            self.scalp_stream.seed_cvd_baseline(cvd_series)
+        sc_pkg = await asyncio.to_thread(_compute_scalp_pkg)
+        tf_3m = sc_pkg["tf_3m"]
+        tf_5m = sc_pkg["tf_5m"]
+        cvd_series = sc_pkg["cvd_3m_series"]
+        cvd_meta = sc_pkg["cvd_3m_meta"]
+        guardrails = sc_pkg["guardrails"]
+        verdict = sc_pkg["verdict_3m"]
+        verdict_5m = sc_pkg["verdict_5m"]
+        if sym == self.active_symbol and (
+            not self.scalp_stream.is_running
+            or self.scalp_stream.symbol != sym
+            or self.scalp_stream.current_bar_open_sec == 0
+        ):
+            self.scalp_stream.seed_cvd_baseline(cvd_series, symbol=sym)
 
         scalp_snap = {
             "symbol": sym,
@@ -444,10 +535,16 @@ class PerpPulseHub:
                 "series": cvd_series,
                 "meta": cvd_meta,
             },
+            "cvd_5m": {
+                "series": sc_pkg["cvd_5m_series"],
+                "meta": sc_pkg["cvd_5m_meta"],
+            },
             "guardrails": guardrails,  # Silent 15m/1H/4H badges & nearest zones ONLY
             "orderbook": ob_metrics,
             "multi_exchange": mex_scalp,
             "verdict": verdict,
+            "verdict_3m": verdict,
+            "verdict_5m": verdict_5m,
         }
         if sym == self.active_symbol:
             self._active_scalp_snapshot = scalp_snap
@@ -463,8 +560,11 @@ class PerpPulseHub:
     async def _refresh_and_push_scalp(self) -> None:
         try:
             if self.is_scalp_tab_active():
-                s_snap = await self.build_scalp_snapshot(self.active_symbol)
-                await self._broadcast_to_tab("scalp", {"type": "scalp_snapshot", "data": s_snap})
+                ep = self._switch_epoch
+                sym = self.active_symbol
+                s_snap = await self.build_scalp_snapshot(sym)
+                if ep == self._switch_epoch and sym == self.active_symbol and self.is_scalp_tab_active():
+                    await self._broadcast_to_tab("scalp", {"type": "scalp_snapshot", "data": s_snap})
         except Exception as exc:
             logger.debug("Scalp refresh failed: %s", exc)
 
@@ -473,14 +573,18 @@ class PerpPulseHub:
         meta_map = await self.binance.get_exchange_info()
         if sym not in meta_map:
             raise ValueError(f"Unsupported or non-trading USDT perpetual symbol: {sym}")
+        self._switch_epoch += 1
+        ep = self._switch_epoch
         self.active_symbol = sym
         await self.exec_stream.switch_symbol(sym)
         snap = await self.build_symbol_snapshot(sym)
-        await self._broadcast({"type": "snapshot", "data": snap})
-        if self.is_scalp_tab_active():
-            await self.scalp_stream.activate(sym)
-            s_snap = await self.build_scalp_snapshot(sym)
-            await self._broadcast_to_tab("scalp", {"type": "scalp_snapshot", "data": s_snap})
+        if ep == self._switch_epoch and sym == self.active_symbol:
+            await self._broadcast({"type": "snapshot", "data": snap})
+            if self.is_scalp_tab_active():
+                await self.scalp_stream.activate(sym)
+                s_snap = await self.build_scalp_snapshot(sym)
+                if ep == self._switch_epoch and sym == self.active_symbol:
+                    await self._broadcast_to_tab("scalp", {"type": "scalp_snapshot", "data": s_snap})
         return snap
 
     async def _on_exec_stream_event(self, event_type: str, data: Dict[str, Any]) -> None:
@@ -504,7 +608,10 @@ class PerpPulseHub:
                 if isinstance(ci, dict):
                     live_px_tick = float(candle["close"])
                     if float(ci.get("open_interest_coins", 0.0) or 0.0) > 0:
-                        ci["open_interest_usdt"] = round(float(ci["open_interest_coins"]) * live_px_tick, 2)
+                        live_oi_tick = round(float(ci["open_interest_coins"]) * live_px_tick, 2)
+                        ci["open_interest_usdt"] = live_oi_tick
+                        if isinstance(snap.get("derivatives"), dict):
+                            snap["derivatives"]["open_interest_usdt"] = live_oi_tick
                     c90 = ci.get("cycle_90d")
                     if isinstance(c90, dict) and c90.get("high_90d", 0) > c90.get("low_90d", 0):
                         lo90 = float(c90["low_90d"])
@@ -538,14 +645,21 @@ class PerpPulseHub:
                     if float(ci.get("open_interest_coins", 0.0) or 0.0) > 0:
                         live_oi_usdt = round(float(ci["open_interest_coins"]) * float(data["mark_price"]), 2)
                         ci["open_interest_usdt"] = live_oi_usdt
+                        if isinstance(snap.get("derivatives"), dict):
+                            snap["derivatives"]["open_interest_usdt"] = live_oi_usdt
                 f_iv_h = int(snap.get("ticker", {}).get("funding_interval_hours", 8) or 8)
+                k15_cached = snap.get("tf_15m", {}).get("candles", [])
+                if len(k15_cached) >= 5 and float(k15_cached[-5].get("open", 0.0) or 0.0) > 0:
+                    rolling_1h_chg = ((float(data["mark_price"]) - float(k15_cached[-5]["open"])) / float(k15_cached[-5]["open"])) * 100.0
+                else:
+                    rolling_1h_chg = float(snap.get("ticker", {}).get("price_change_1h_pct", snap.get("tf_1h", {}).get("summary", {}).get("bar_change_pct", 0.0)) or 0.0)
                 traps_payload = evaluate_derivatives_traps(
                     mark_price=data["mark_price"],
                     index_price=data["index_price"],
                     funding_rate_pct=data["funding_rate_pct"],
                     next_funding_ms=data["next_funding_ms"],
                     oi_delta_1h_pct=float(snap.get("derivatives", {}).get("oi_delta_1h_pct", 0.0)),
-                    price_change_1h_pct=float(snap.get("tf_1h", {}).get("summary", {}).get("bar_change_pct", 0.0)),
+                    price_change_1h_pct=rolling_1h_chg,
                     stretch_4h_ma25_pct=float(snap.get("macro", {}).get("stretch_4h_ma25_pct", 0.0)),
                     stretch_4h_ma99_pct=float(snap.get("macro", {}).get("stretch_4h_ma99_pct", 0.0)),
                     funding_interval_hours=f_iv_h,
@@ -567,17 +681,22 @@ class PerpPulseHub:
 
     async def _refresh_and_push_active(self) -> None:
         try:
-            snap = await self.build_symbol_snapshot(self.active_symbol)
-            await self._broadcast({"type": "snapshot", "data": snap})
+            ep = self._switch_epoch
+            sym = self.active_symbol
+            snap = await self.build_symbol_snapshot(sym)
+            if ep == self._switch_epoch and sym == self.active_symbol:
+                await self._broadcast({"type": "snapshot", "data": snap})
         except Exception as exc:
             logger.debug("Active refresh failed: %s", exc)
 
     async def _active_periodic_refresh(self) -> None:
-        """Refresh active symbol structure, OI, and 4H/1D silent zones every 30s."""
+        """Refresh active symbol structure, OI, 4H/1D silent zones, and active Tab 2 scalp state every 25s."""
         while not self._stop_evt.is_set():
-            await asyncio.sleep(30.0)
+            await asyncio.sleep(25.0)
             if self.ws_clients:
                 await self._refresh_and_push_active()
+                if self.is_scalp_tab_active():
+                    await self._refresh_and_push_scalp()
 
     async def _on_movers_event(self, message: Dict[str, Any]) -> None:
         mtype = message.get("type")
@@ -879,17 +998,21 @@ def create_app() -> web.Application:
         sym = str(body.get("symbol", hub.active_symbol)).upper()
         meta = hub.binance.symbols_meta.get(sym, {})
         snap = hub._active_snapshot if hub._active_snapshot.get("symbol") == sym else {}
+        tf_req = str(body.get("timeframe", "15m")).lower()
+        tf_key_rc = "tf_1h" if tf_req in ("1h", "tf1h") else "tf_15m"
         res = calculate_position_size(
             account_balance=float(body.get("account_balance", 1000.0)),
             risk_pct=float(body.get("risk_pct", config.DEFAULT_RISK_PCT)),
             entry_price=float(body.get("entry_price", 0.0)),
             stop_loss=float(body.get("stop_loss", 0.0)),
             step_size=float(body.get("step_size", meta.get("stepSize", 0.001))),
-            atr_15m_pct=float(snap.get("tf_15m", {}).get("summary", {}).get("atr_pct", 1.0)),
+            atr_15m_pct=float(body.get("atr_pct", snap.get(tf_key_rc, {}).get("summary", {}).get("atr_pct", 1.0))),
             funding_rate_pct=float(snap.get("ticker", {}).get("funding_rate_pct", 0.01)),
             funding_interval_hours=int(snap.get("ticker", {}).get("funding_interval_hours", 8)),
             trap_codes=snap.get("traps", {}).get("flag_codes", []),
             leverage_override=body.get("leverage"),
+            min_qty=float(body.get("min_qty", meta.get("minQty", 0.0)) or 0.0),
+            min_notional=float(body.get("min_notional", meta.get("minNotional", 0.0)) or 0.0),
         )
         return web.json_response(res)
 
@@ -932,6 +1055,9 @@ def create_app() -> web.Application:
         body = await request.json()
         sym = str(body.get("symbol", hub.active_symbol)).upper()
         meta = hub.binance.symbols_meta.get(sym, {})
+        sc_snap = hub._active_scalp_snapshot if hub._active_scalp_snapshot.get("symbol") == sym else {}
+        tf_sc = str(body.get("timeframe", "3m")).lower()
+        tf_sc_key = "tf_5m" if tf_sc == "5m" else "tf_3m"
         res = calculate_fee_adjusted_scalp_size(
             account_balance=float(body.get("account_balance", 1000.0)),
             risk_pct=float(body.get("risk_pct", config.SCALP_DEFAULT_RISK_PCT)),
@@ -942,6 +1068,10 @@ def create_app() -> web.Application:
             exit_mode=str(body.get("exit_mode", "TAKER")),
             bnb_discount=bool(body.get("bnb_discount", False)),
             step_size=float(body.get("step_size", meta.get("stepSize", 0.001))),
+            atr_3m_pct=float(body.get("atr_pct", sc_snap.get(tf_sc_key, {}).get("summary", {}).get("atr_pct", 0.4)) or 0.4),
+            spread_pct=float(body.get("spread_pct", sc_snap.get("orderbook", {}).get("spread_pct", 0.01)) or 0.01),
+            min_qty=float(body.get("min_qty", meta.get("minQty", 0.0)) or 0.0),
+            min_notional=float(body.get("min_notional", meta.get("minNotional", 0.0)) or 0.0),
         )
         return web.json_response(res)
 
