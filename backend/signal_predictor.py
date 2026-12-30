@@ -2406,6 +2406,10 @@ class MarketSignalPredictor:
                 return
         if side == "LONG" and sq_phase_5m == "EXHAUSTED_DOWN_LONG_NEXT" and not has_bull_struct:
             return
+        if side == "LONG" and archetype_5m == "⏳ COILING SHORT SQUEEZE":
+            # v6.4: Cure 4W-8L (-3.08R) premature 5m coiling squeeze buys — require pullback cushion + closed 5m BULL BOS + EMA bull + non-downtrend 4H!
+            if dist_atr < 0.18 or not has_bull_bos_5m or s5.get("ema_alignment") != "BULL" or trend_4h_5m == "DOWNTREND":
+                return
 
         liq_logit = 0.0
         if side == "LONG":
