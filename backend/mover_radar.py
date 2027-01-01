@@ -2140,7 +2140,7 @@ class MarketDirectionalMoverEngine:
         k = event.get("k")
         if not sym or not isinstance(k, dict):
             return
-        candle = parse_ws_kline(k)
+        candle = parse_ws_kline(k, event_ms=int(event.get("E") or 0))
         buf = self.kline_5m_buffers.get(sym)
         if buf is None:
             buf = deque(maxlen=192)
@@ -2808,17 +2808,40 @@ class MarketDirectionalMoverEngine:
             if self.outcomes_file.exists():
                 raw = json.loads(self.outcomes_file.read_text(encoding="utf-8"))
                 now_ms = int(time.time() * 1000)
-                for rec in raw.get("outcomes", []):
-                    if not isinstance(rec, dict) or not rec.get("id"):
-                        continue
+                raw_items = [
+                    rec for rec in raw.get("outcomes", [])
+                    if isinstance(rec, dict) and rec.get("id")
+                ]
+                ordered_asc = sorted(raw_items, key=lambda r: int(r.get("created_ms", 0) or 0))
+                last_res_by_dir: Dict[Tuple[str, str], int] = {}
+                purged = False
+                for rec in ordered_asc:
                     sym_r = str(rec.get("symbol", ""))
+                    dir_r = str(rec.get("direction", "LONG")).upper()
+                    st_r = str(rec.get("status", ""))
+                    c_ms = int(rec.get("created_ms", 0) or 0)
+                    res_ms = int(rec.get("resolved_ms", 0) or 0)
                     # Retire stale pre-v5.5 unfilled ARMED or non-ASCII novelty meme trackers on load
-                    if rec.get("status") == "ARMED" and (
-                        str(rec.get("engine_version", "")) not in ("5.5", "5.7", "5.8", "5.9", "6.1", "6.2", "6.3", "6.4") or not sym_r.isascii()
+                    if st_r == "ARMED" and (
+                        str(rec.get("engine_version", "")) not in ("5.5", "5.7", "5.8", "5.9", "6.1", "6.2", "6.3", "6.4", "6.5") or not sym_r.isascii()
                     ):
                         rec["status"] = "EXPIRED"
                         rec["resolved_ms"] = now_ms
+                        st_r = "EXPIRED"
+                    # v6.5 Hygiene: Purge sub-15s clock-skew phantom outcomes and <20m duplicate post-win/stop re-entry clones
+                    if st_r in ("TP2_WON", "TP1_BE_WIN", "STOPPED"):
+                        if c_ms > 0 and res_ms > 0 and 0 <= (res_ms - c_ms) < 15_000:
+                            purged = True
+                            continue
+                        prev_res = last_res_by_dir.get((sym_r, dir_r), 0)
+                        if prev_res > 0 and c_ms > 0 and 0 <= (c_ms - prev_res) < 20 * 60 * 1000:
+                            purged = True
+                            continue
+                        if res_ms > 0:
+                            last_res_by_dir[(sym_r, dir_r)] = max(prev_res, res_ms)
                     self.tracked_outcomes[rec["id"]] = rec
+                if purged and self.persist_outcomes:
+                    self._save_persisted_outcomes()
         except Exception as exc:
             logger.debug("Could not load mover_outcomes.json: %s", exc)
 
@@ -2869,18 +2892,18 @@ class MarketDirectionalMoverEngine:
                     return True
             if (
                 direction
-                and is_trend_or_coil
                 and rec.get("direction") == direction
                 and res_ms > 0
             ):
-                if st_r == "TP2_WON" and 0 <= (now_ms - res_ms) < 60 * 60 * 1000:
-                    return True
-                if (
-                    st_r == "TP1_BE_WIN"
-                    and (setup_type or "").startswith("CONTINUOUS_TREND")
-                    and 0 <= (now_ms - res_ms) < 25 * 60 * 1000
-                ):
-                    return True
+                # v6.5 Universal Same-Direction Post-Win Cooldown: prevents instant duplicate re-entries on ALL archetypes!
+                if st_r == "TP2_WON":
+                    tp2_cd_ms = (60 * 60 * 1000) if is_trend_or_coil else (30 * 60 * 1000)
+                    if 0 <= (now_ms - res_ms) < tp2_cd_ms:
+                        return True
+                if st_r == "TP1_BE_WIN":
+                    tp1_cd_ms = (25 * 60 * 1000) if (setup_type or "").startswith("CONTINUOUS_TREND") else (20 * 60 * 1000)
+                    if 0 <= (now_ms - res_ms) < tp1_cd_ms:
+                        return True
             if st_r in ("TP2_WON", "TP1_BE_WIN", "STOPPED") and res_ms > 0 and 0 <= (now_ms - res_ms) < 12 * 3600 * 1000:
                 recent_r.append(r_val)
         min_quar_losses = 3 if direction else 2
@@ -2919,7 +2942,7 @@ class MarketDirectionalMoverEngine:
             rec for rec in self.tracked_outcomes.values()
             if rec.get("status") in ("TP2_WON", "TP1_BE_WIN", "STOPPED")
         ]
-        v61_res = [rec for rec in all_res if str(rec.get("engine_version", "")) in ("6.1", "6.2", "6.3", "6.4")]
+        v61_res = [rec for rec in all_res if str(rec.get("engine_version", "")) in ("6.1", "6.2", "6.3", "6.4", "6.5")]
         pool = v61_res if (self.persist_outcomes and (v61_res or any(str(r.get("engine_version", "")) == "5.9" for r in all_res))) else all_res
         by_type: Dict[str, List[float]] = {}
         for rec in pool:
@@ -2951,7 +2974,7 @@ class MarketDirectionalMoverEngine:
                 for rec in self.tracked_outcomes.values()
                 if rec.get("setup_type") == setup_type
                 and rec.get("status") in ("TP2_WON", "TP1_BE_WIN", "STOPPED")
-                and (not self.persist_outcomes or str(rec.get("engine_version", "")) == "6.4")
+                and (not self.persist_outcomes or str(rec.get("engine_version", "")) in ("6.4", "6.5"))
             ],
             key=lambda x: int(x.get("resolved_ms") or x.get("created_ms") or 0),
             reverse=True,
@@ -3201,7 +3224,12 @@ class MarketDirectionalMoverEngine:
         wake_wait_until = int(getattr(self, "_wake_reseed_wait_until_ms", 0) or 0)
 
         def _b_open_ms(b: Dict[str, Any]) -> int:
-            return int(b.get("open_ms") or b.get("open_time") or (int(b.get("time", 0) or 0) * 1000))
+            return int(
+                b.get("local_open_ms")
+                or b.get("open_ms")
+                or b.get("open_time")
+                or (int(b.get("time", 0) or 0) * 1000)
+            )
 
         for rec in list(self.tracked_outcomes.values()):
             status = rec.get("status", "")
@@ -3256,12 +3284,14 @@ class MarketDirectionalMoverEngine:
             hi_env = px
             lo_env = px
             if ts_ms > phase_ms and hasattr(self.radar, "get_price_envelope_since"):
-                r_env = self.radar.get_price_envelope_since(sym, phase_ms, px, exclusive=True)
+                r_env = self.radar.get_price_envelope_since(sym, phase_ms, px, exclusive=True, until_ms=ts_ms)
                 hi_env = max(hi_env, float(r_env.get("high", px)))
                 lo_env = min(lo_env, float(r_env.get("low", px)))
             if kbuf and ts_ms > phase_ms:
                 for b in kbuf:
-                    if _b_open_ms(b) > phase_ms:
+                    bo = _b_open_ms(b)
+                    # v6.5 Strict Physical Causality: never include a clock-skewed candle whose open_ms > ts_ms!
+                    if phase_ms < bo <= ts_ms:
                         hi_env = max(hi_env, float(b.get("high", px) or px))
                         lo_env = min(lo_env, float(b.get("low", px) or px))
 
@@ -3317,10 +3347,12 @@ class MarketDirectionalMoverEngine:
             k = (row["symbol"], row["direction"])
             if k in open_keys or len(open_keys) >= 10:
                 continue
-            oid = f"MOV_{row['symbol']}_{row['direction']}_{ts_ms // 1000}"
+            if self._is_mover_on_loss_cooldown(row["symbol"], ts_ms, direction=d_row, setup_type=st_row):
+                continue
+            oid = f"MOV_{row['symbol']}_{row['direction']}_{ts_ms}"
             self.tracked_outcomes[oid] = {
                 "id": oid,
-                "engine_version": "6.4",
+                "engine_version": "6.5",
                 "order_kind": str(row.get("order_kind", "LIMIT")),
                 "symbol": row["symbol"],
                 "direction": row["direction"],
@@ -3353,8 +3385,8 @@ class MarketDirectionalMoverEngine:
             r for r in self.tracked_outcomes.values()
             if r.get("status") in ("TP2_WON", "TP1_BE_WIN", "STOPPED")
         ]
-        v64_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) == "6.4"]
-        v61_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) in ("6.1", "6.2", "6.3", "6.4")]
+        v64_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) in ("6.4", "6.5")]
+        v61_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) in ("6.1", "6.2", "6.3", "6.4", "6.5")]
         v59_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) == "5.9"]
         v58_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) in ("5.8", "5.9")]
         v55_resolved = [r for r in all_resolved if str(r.get("engine_version", "")) in ("5.5", "5.7", "5.8", "5.9")]

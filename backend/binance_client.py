@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import json
 import logging
 import math
@@ -46,14 +47,16 @@ def is_valid_usdt_perpetual(symbol_info: Dict[str, Any]) -> bool:
     return True
 
 
-def parse_kline_row(row: List[Any]) -> Dict[str, Any]:
-    """Normalize raw Binance /fapi/v1/klines array item into clean numeric dict."""
+def parse_kline_row(row: List[Any], clock_skew_ms: int = 0) -> Dict[str, Any]:
+    """Normalize raw Binance /fapi/v1/klines array item into clean numeric dict (with local clock-skew compensation)."""
     open_ms = int(row[0])
     close_ms = int(row[6])
     now_ms = int(time.time() * 1000)
+    local_open_ms = (open_ms - int(clock_skew_ms)) if abs(int(clock_skew_ms)) >= 1500 else open_ms
     return {
         "time": open_ms // 1000,  # UTC seconds for TradingView Lightweight Charts
         "open_ms": open_ms,
+        "local_open_ms": local_open_ms,
         "close_ms": close_ms,
         "open": float(row[1]),
         "high": float(row[2]),
@@ -64,17 +67,24 @@ def parse_kline_row(row: List[Any]) -> Dict[str, Any]:
         "trades": int(row[8]),
         "taker_buy_base": float(row[9]),
         "taker_buy_quote": float(row[10]),
-        "is_closed": now_ms > close_ms,
+        "is_closed": (now_ms + int(clock_skew_ms)) > close_ms,
     }
 
 
-def parse_ws_kline(k: Dict[str, Any]) -> Dict[str, Any]:
-    """Normalize Binance WebSocket kline object ('k') into the same dict format."""
+def parse_ws_kline(k: Dict[str, Any], event_ms: int = 0, recv_ms: Optional[int] = None) -> Dict[str, Any]:
+    """Normalize Binance WebSocket kline object ('k') into the same dict format (with local clock-skew compensation)."""
     open_ms = int(k["t"])
     close_ms = int(k["T"])
+    local_open_ms = open_ms
+    if event_ms and int(event_ms) > 0:
+        loc_now = int(recv_ms) if recv_ms is not None else int(time.time() * 1000)
+        skew = int(event_ms) - loc_now
+        if abs(skew) >= 1500:
+            local_open_ms = open_ms - skew
     return {
         "time": open_ms // 1000,
         "open_ms": open_ms,
+        "local_open_ms": local_open_ms,
         "close_ms": close_ms,
         "open": float(k["o"]),
         "high": float(k["h"]),
@@ -186,6 +196,7 @@ class BinanceFuturesClient:
         self._sem = asyncio.Semaphore(config.MAX_CONCURRENT_REST)
         self.used_weight_1m: int = 0
         self.last_weight_ts: float = 0.0
+        self.clock_skew_ms: int = 0
         self._rate_limit_until: float = 0.0
         self._spot_rate_limit_until: float = 0.0
         self._futures_data_ts: List[float] = []
@@ -261,6 +272,13 @@ class BinanceFuturesClient:
                         if weight_hdr and weight_hdr.isdigit():
                             self.used_weight_1m = int(weight_hdr)
                             self.last_weight_ts = time.time()
+                        date_hdr = resp.headers.get("Date")
+                        if date_hdr:
+                            try:
+                                srv_ms = int(email.utils.parsedate_to_datetime(date_hdr).timestamp() * 1000)
+                                self.clock_skew_ms = srv_ms - int(time.time() * 1000)
+                            except Exception:
+                                pass
 
                         if resp.status == 418:
                             retry_after = float(resp.headers.get("Retry-After", "120"))
@@ -369,7 +387,8 @@ class BinanceFuturesClient:
         )
         if not isinstance(raw, list):
             return []
-        return [parse_kline_row(r) for r in raw]
+        skew = int(getattr(self, "clock_skew_ms", 0) or 0)
+        return [parse_kline_row(r, clock_skew_ms=skew) for r in raw]
 
     async def get_macro_klines_cached(
         self, symbol: str, force: bool = False

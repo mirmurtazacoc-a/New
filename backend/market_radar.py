@@ -838,10 +838,11 @@ class MarketRadar:
         fallback_px: float,
         fallback_mark: Optional[float] = None,
         exclusive: bool = False,
+        until_ms: Optional[int] = None,
     ) -> Dict[str, float]:
         """
         Return causal `[low, high]` last-price and mark-price envelopes strictly since `since_ms`
-        using 1s WebSocket tick rings + any 15m kline bars opened at/after `since_ms`.
+        (and never from future-skewed candle `open_ms > until_ms`) using 1s WS tick rings + 15m klines.
         """
         mk = float(fallback_mark) if (fallback_mark is not None and fallback_mark > 0) else fallback_px
         hi_last = fallback_px
@@ -849,11 +850,14 @@ class MarketRadar:
         hi_mark = mk
         lo_mark = mk
         has_mark_ticks = False
+        max_ms = int(until_ms) if (until_ms is not None and until_ms > 0) else None
 
         ring = self.tick_rings.get(symbol)
         if ring and since_ms > 0:
             for t_ms, l_p, m_p in ring:
                 ok = (t_ms > since_ms) if exclusive else (t_ms >= since_ms)
+                if max_ms is not None and t_ms > max_ms:
+                    ok = False
                 if ok and l_p > 0:
                     hi_last = max(hi_last, l_p)
                     lo_last = min(lo_last, l_p)
@@ -865,8 +869,16 @@ class MarketRadar:
         kbuf_15 = self.kline_15m_buffers.get(symbol)
         if kbuf_15 and since_ms > 0:
             for b in kbuf_15:
-                b_open = int(b.get("open_ms") or b.get("open_time") or (int(b.get("time", 0) or 0) * 1000))
-                if (b_open > since_ms) if exclusive else (b_open >= since_ms):
+                b_open = int(
+                    b.get("local_open_ms")
+                    or b.get("open_ms")
+                    or b.get("open_time")
+                    or (int(b.get("time", 0) or 0) * 1000)
+                )
+                in_win = (b_open > since_ms) if exclusive else (b_open >= since_ms)
+                if max_ms is not None and b_open > max_ms:
+                    in_win = False
+                if in_win:
                     b_hi = float(b.get("high", fallback_px) or fallback_px)
                     b_lo = float(b.get("low", fallback_px) or fallback_px)
                     hi_last = max(hi_last, b_hi)
@@ -1220,7 +1232,7 @@ class MarketRadar:
         sym = str(data.get("s", "")).upper()
         if not sym or not self._is_allowed(sym):
             return
-        candle = parse_ws_kline(data.get("k", {}))
+        candle = parse_ws_kline(data.get("k", {}), event_ms=int(data.get("E") or 0))
         buf = self.kline_15m_buffers.setdefault(sym, [])
         c_time = int(candle["time"])
         if buf:

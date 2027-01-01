@@ -731,18 +731,47 @@ class MarketSignalPredictor:
         try:
             if PREDICTIONS_FILE.exists():
                 raw = json.loads(PREDICTIONS_FILE.read_text(encoding="utf-8"))
-                unfilled_seen = 0
-                for sig in raw.get("signals", []):
-                    if not isinstance(sig, dict) or not sig.get("id"):
-                        continue
+                raw_sigs = [
+                    s for s in raw.get("signals", [])
+                    if isinstance(s, dict) and s.get("id")
+                ]
+                ordered_asc = sorted(raw_sigs, key=lambda s: int(s.get("created_ms", 0) or 0))
+                last_res_by_key: Dict[Tuple[str, str, str], int] = {}
+                cleaned_sigs: List[Dict[str, Any]] = []
+                purged = False
+                for sig in ordered_asc:
                     if self._is_adverse_chased_fill(sig):
+                        purged = True
                         continue
+                    lc = str(sig.get("lifecycle", ""))
+                    if lc in ("TP2_WON", "TP1_BE_WIN", "STOPPED", "TIME_EXIT", "THESIS_ABORT"):
+                        c_ms = int(sig.get("created_ms", 0) or 0)
+                        res_ms = int(sig.get("resolved_ms", 0) or 0)
+                        # v6.5 Hygiene: Purge sub-15s clock-skew phantom fills and duplicate rapid re-entries
+                        if c_ms > 0 and res_ms > 0 and 0 <= (res_ms - c_ms) < 15_000:
+                            purged = True
+                            continue
+                        tf_s = str(sig.get("timeframe", "15m"))
+                        key_s = (str(sig.get("symbol", "")), str(sig.get("side", "LONG")).upper(), tf_s)
+                        cd_ms = (15 * 60 * 1000) if tf_s in ("3m", "5m") else (30 * 60 * 1000)
+                        prev_res = last_res_by_key.get(key_s, 0)
+                        if prev_res > 0 and c_ms > 0 and 0 <= (c_ms - prev_res) < cd_ms:
+                            purged = True
+                            continue
+                        if res_ms > 0:
+                            last_res_by_key[key_s] = max(prev_res, res_ms)
+                    cleaned_sigs.append(sig)
+
+                unfilled_seen = 0
+                for sig in sorted(cleaned_sigs, key=lambda s: int(s.get("created_ms", 0) or 0), reverse=True):
                     lc = sig.get("lifecycle")
                     if lc in ("MISSED_RUN", "EXPIRED", "INVALIDATED"):
                         unfilled_seen += 1
                         if unfilled_seen > 6:
                             continue
                     self.signals[sig["id"]] = sig
+                if purged and self.persist:
+                    self._save_persisted()
         except Exception as exc:
             logger.debug("Could not load predicted_trades.json: %s", exc)
 
@@ -1656,6 +1685,8 @@ class MarketSignalPredictor:
         bias_1d_15 = str((macro or {}).get("bias_1d", "NEUTRAL"))
         oi_wash_15 = str(dv_15.get("oi_washout_regime", "NEUTRAL"))
         now_15_cd_ms = int(time.time() * 1000)
+        if self._is_on_recent_resolution_cooldown(symbol, side, timeframe, now_15_cd_ms):
+            return
         if any(
             k in archetype.upper() for k in ("SWEEP", "CAPITULATION", "REVERSAL", "SPRING", "UTAD")
         ) and self._is_on_recent_reversal_stop_cooldown(symbol, side, timeframe, now_15_cd_ms):
@@ -2136,6 +2167,27 @@ class MarketSignalPredictor:
         self._step_single_signal(record, live_price, now_ms)
         self.signals[sig_id] = record
 
+    def _is_on_recent_resolution_cooldown(
+        self,
+        symbol: str,
+        side: str,
+        timeframe: str,
+        now_ms: int,
+    ) -> bool:
+        """v6.5 Anti-Duplicate Cooldown: prevent re-arming the same (symbol, side, timeframe) within 30m (15m TF) / 15m (5m TF) after resolution."""
+        cd_ms = (30 * 60 * 1000) if timeframe == "15m" else (15 * 60 * 1000)
+        for s_old in self.signals.values():
+            if (
+                s_old.get("symbol") == symbol
+                and s_old.get("side") == side
+                and s_old.get("timeframe") == timeframe
+                and s_old.get("lifecycle") in ("TP2_WON", "TP1_BE_WIN", "STOPPED", "TIME_EXIT", "THESIS_ABORT")
+            ):
+                res_t = int(s_old.get("resolved_ms") or s_old.get("updated_ms") or 0)
+                if res_t > 0 and 0 <= (now_ms - res_t) < cd_ms:
+                    return True
+        return False
+
     def _is_on_recent_reversal_stop_cooldown(
         self,
         symbol: str,
@@ -2368,6 +2420,8 @@ class MarketSignalPredictor:
         trend_4h_5m = str((macro or {}).get("trend_4h", "RANGE"))
         bias_1d_5m = str((macro or {}).get("bias_1d", "NEUTRAL"))
         now_5m_cd_ms = int(time.time() * 1000)
+        if self._is_on_recent_resolution_cooldown(symbol, side, "5m", now_5m_cd_ms):
+            return
         if any(
             k in archetype_5m.upper() for k in ("SWEEP", "REVERSAL", "SPRING", "UTAD")
         ) and self._is_on_recent_reversal_stop_cooldown(symbol, side, "5m", now_5m_cd_ms):
@@ -2882,7 +2936,7 @@ class MarketSignalPredictor:
 
         if hasattr(self.radar, "get_price_envelope_since"):
             r_env = self.radar.get_price_envelope_since(
-                sym, phase_ms, live_px, fallback_mark=sl_px_chk, exclusive=True
+                sym, phase_ms, live_px, fallback_mark=sl_px_chk, exclusive=True, until_ms=now_ms
             )
             env["high"] = max(env["high"], float(r_env.get("high", live_px)))
             env["low"] = min(env["low"], float(r_env.get("low", live_px)))
@@ -2894,8 +2948,13 @@ class MarketSignalPredictor:
             kbuf_5 = self.mover_engine.kline_5m_buffers.get(sym)
             if kbuf_5:
                 for b in kbuf_5:
-                    b_open = int(b.get("open_ms") or b.get("open_time") or (int(b.get("time", 0) or 0) * 1000))
-                    if b_open > phase_ms:
+                    b_open = int(
+                        b.get("local_open_ms")
+                        or b.get("open_ms")
+                        or b.get("open_time")
+                        or (int(b.get("time", 0) or 0) * 1000)
+                    )
+                    if phase_ms < b_open <= now_ms:
                         b_hi = float(b.get("high", live_px) or live_px)
                         b_lo = float(b.get("low", live_px) or live_px)
                         env["high"] = max(env["high"], b_hi)
@@ -2907,8 +2966,13 @@ class MarketSignalPredictor:
                 kbuf_15 = self.radar.kline_15m_buffers.get(sym)
                 if kbuf_15:
                     for b in kbuf_15:
-                        b_open = int(b.get("open_ms") or b.get("open_time") or (int(b.get("time", 0) or 0) * 1000))
-                        if b_open > phase_ms:
+                        b_open = int(
+                            b.get("local_open_ms")
+                            or b.get("open_ms")
+                            or b.get("open_time")
+                            or (int(b.get("time", 0) or 0) * 1000)
+                        )
+                        if phase_ms < b_open <= now_ms:
                             b_hi = float(b.get("high", live_px) or live_px)
                             b_lo = float(b.get("low", live_px) or live_px)
                             env["high"] = max(env["high"], b_hi)

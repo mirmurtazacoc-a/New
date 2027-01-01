@@ -581,14 +581,46 @@ class OnlineTradingModelLearner:
         added: List[Dict[str, Any]] = []
         purged = False
         with self._lock:
-            # On default live server startup, purge cross-engine AUTO_BOT / AGENT_8090 rows & rebuild clean manual signal ledger
+            # On default live server startup, purge cross-engine AUTO_BOT / AGENT_8090 rows, sub-15s clock-skew phantoms & rapid duplicate re-entries
             if is_default_live:
-                stale_ids = [
-                    k for k, v in self.samples_by_id.items()
-                    if v.get("source") in ("AUTO_BOT", "AGENT_8090")
-                ]
+                stale_ids = []
+                for k, v in self.samples_by_id.items():
+                    if v.get("source") in ("AUTO_BOT", "AGENT_8090"):
+                        stale_ids.append(k)
+                        continue
+                    parts_k = str(k).rsplit("_", 1)
+                    c_sec = int(parts_k[1]) if len(parts_k) == 2 and parts_k[1].isdigit() else 0
+                    res_k = int(v.get("resolved_ms", 0) or 0)
+                    if c_sec >= 1_700_000_000 and res_k > 0 and 0 <= (res_k - c_sec * 1000) < 15_000:
+                        stale_ids.append(k)
                 if stale_ids:
                     for k in stale_ids:
+                        self.samples_by_id.pop(k, None)
+                    purged = True
+                # Also deduplicate live PRED_* samples on same (symbol, side, timeframe) resolved within cooldown window
+                ordered_live = sorted(
+                    list(self.samples_by_id.items()),
+                    key=lambda kv: int(kv[1].get("resolved_ms", 0) or 0),
+                )
+                last_live_res: Dict[Any, int] = {}
+                dup_ids: List[str] = []
+                for k, v in ordered_live:
+                    if v.get("source") != "PREDICTED_TRADES":
+                        continue
+                    tf_v = str(v.get("timeframe", "15m"))
+                    cd_v = (15 * 60 * 1000) if tf_v in ("3m", "5m") else (30 * 60 * 1000)
+                    key_v = (str(v.get("symbol", "")), str(v.get("side", "LONG")).upper(), tf_v)
+                    parts_k = str(k).rsplit("_", 1)
+                    c_ms_v = (int(parts_k[1]) * 1000) if (len(parts_k) == 2 and parts_k[1].isdigit() and int(parts_k[1]) >= 1_700_000_000) else 0
+                    res_v = int(v.get("resolved_ms", 0) or 0)
+                    prev_r = last_live_res.get(key_v, 0)
+                    if prev_r > 0 and c_ms_v > 0 and 0 <= (c_ms_v - prev_r) < cd_v:
+                        dup_ids.append(k)
+                        continue
+                    if res_v > 0:
+                        last_live_res[key_v] = max(prev_r, res_v)
+                if dup_ids:
+                    for k in dup_ids:
                         self.samples_by_id.pop(k, None)
                     purged = True
 
@@ -695,6 +727,11 @@ class OnlineTradingModelLearner:
     def _build_sample_from_predicted_signal(self, sig: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         sid = str(sig.get("id", ""))
         if not sid or sig.get("realized_r") is None:
+            return None
+        # v6.5 Hygiene Guard: Skip sub-15s clock-skew phantom wick fills where explicit created_ms & resolved_ms are <15s apart
+        c_ms_sig = int(sig.get("created_ms", 0) or 0)
+        res_ms_sig = int(sig.get("resolved_ms", 0) or 0)
+        if c_ms_sig > 0 and res_ms_sig > 0 and 0 <= (res_ms_sig - c_ms_sig) < 15_000:
             return None
         # v3.1 Hygiene Guard: Skip v2.9/v3.0 saturation-era trades and v5.2 BE_085R_LOCKED (+0.03R) choked artifacts
         if str(sig.get("engine_version", "")) in ("2.9", "3.0"):
